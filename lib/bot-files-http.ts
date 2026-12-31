@@ -112,6 +112,8 @@ export const addSchema = z
     madePrompt: z.string().max(TEXT_PIECE_CHARS).nullish(),
     lengthSeconds: z.number().int().min(0).max(2147483647).nullish(),
     pages: z.number().int().min(0).max(2147483647).nullish(),
+    // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
+    uploadProven: z.boolean().nullish(),
     // Everyone else who was in the bubble or meeting room when it was put in the chat (game #1993)
     others: peopleThere,
   })
@@ -138,6 +140,8 @@ export const keepTextSchema = z
     failed: z.boolean().optional(),
   })
   .strict();
+
+export const fingerprintSchema = z.object({ ...botCall, ref: shortId, sha256: z.string().regex(/^[0-9a-f]{64}$/), sizeBytes: z.number().int().positive().max(2_000_000_000).optional() }).strict();
 
 const day = z.string().max(40).nullish();
 

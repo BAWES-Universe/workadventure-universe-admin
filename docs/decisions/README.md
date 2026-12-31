@@ -1,7 +1,7 @@
 # Universe AI "Decisions": the automatic check engine
 
-What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check and the Picture check). It lives in
-`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins can open the Decisions screen at `/admin/decisions` or use these routes.
+What it is: the part of Orbit that makes the automatic checks for Discover (the Discover check; the engine also has a Picture check that nothing uses today). It lives in
+`lib/decisions/`, with an admin API at `app/api/admin/decisions/`. Only super admins see the **Automatic checks** page (`/admin/checks`) or use these routes.
 
 ## How a setting changes
 
@@ -14,6 +14,19 @@ replaced). There is nothing that turns the engine off or on.
 - Roll back returns to the last validated setting.
 - With no Live setting nothing is approved: versions wait as Checking. That is a state, not a switch.
 - An outage fails safe: the item keeps its state, the check is retried with a growing wait, and a stale answer is dropped.
+
+## What runs by itself
+
+Nothing on the page needs doing once a model is in use.
+
+- **Unsure.** A community page the model is unsure of is not listed, unless a second model was chosen for it and passes it. No other AI is
+  asked.
+- **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
+- **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
+  would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: community pages wait, and a Brick asks
+  the speaker. It is measured against the higher of the bar it runs at and the bar its own test needed. A run that could not finish says
+  nothing and is made again in an hour.
+- **Told afterwards.** The page says what was fixed in the last 48 hours. No one is asked anything.
 
 ## The contract with the listing side (SubjectGate)
 
@@ -46,7 +59,7 @@ The engine reads nothing by itself. `SubjectGate` (in `lib/decisions/subject-gat
 4. The version leaves Discover (or is replaced by a new version) while the job is being decided again: the listing keeps the earlier correct verdict and the job ends stale, not handed over.
 5. The new route keeps failing after a delivered hand-over: the listing keeps the earlier verdict; the job ends failed with no verdict.
 6. A listing write in the same transaction as `engine.verifyHandOver(committed, decisionStoreFor(tx))` (the core's write takes that `tx`) blocks a concurrent promote until it ends, and a false check writes nothing. A write that opens its own transaction fails this test.
-7. A text-only version passes on the Discover check alone; a version with images stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
+7. A text-only version passes on the Discover check alone; a version marked as holding a picture stays `checking` after an eligible Discover verdict until the Picture check has passed, also when no Picture route is live; a refusal from either applies at once.
 8. A check that gave up (job `failed`, no verdict) makes the listing `cant_verify` for its current epoch, and only the consumer of failed jobs does it; a job that failed with a settled verdict never does.
 9. A pass that was applied and then re-decided under a higher claim replaces the applied verdict (same epoch, same job); a replay with a higher claim and the same verdict changes nothing and writes no second log row; a different epoch is refused.
 10. A Candidate's watching job on an `on_discover` listing finishes its check and logs its answer; a live job on that listing is stale, except one asking again for a verdict this engine wrote for the same fingerprint (a promote or roll back: see "Replacing an applied verdict"), which is let through.
@@ -95,9 +108,9 @@ How the two queues relate
      passes the same `tx` to `acceptCheckResult`. A failed verification rolls back the entire transaction.
   2. **One verdict per slot, combined before the core is told.** `commit` is given ONE slot's verdict. The receiver records each slot's verdict for the
      same listing and epoch, with its `(jobId, claim)`, and combines them with `combineSlotVerdicts` (`lib/decisions/outcome.ts`) before it writes an
-     outcome. A text-only version passes on the Discover check alone. A version with images stays `checking` until both the Discover check and the
+     outcome. A text-only version passes on the Discover check alone. A version marked as holding a picture stays `checking` until both the Discover check and the
      Picture check have passed (a missing Picture route is a wait, never a pass). A refusal from either applies at once. A Discover `eligible` alone
-     must never be written as a `pass` for a version with images.
+     must never be written as a `pass` for a version marked as holding a picture.
   3. **Who marks `cant_verify`.** A check that gave up (the route kept failing until the attempts ran out) ends the job as `failed` with NO verdict and
      the engine never calls `commit` for it. The runner that drains `listChecking()` also reads jobs that ended `failed` without a
      verdict and writes the core's `cant_verify` outcome with a fixed reason, for the listing's current epoch (`recheckListing` later asks again under
@@ -126,42 +139,54 @@ first one, and how a replay is told from a new decision:
 ## Runtime and provider setup
 
 Orbit instrumentation starts one non-overlapping timer per process. The engine claims the work in PostgreSQL.
-The runner exits each pass before reading a submission if both slots have neither a Live route nor a Candidate.
+The runner exits each pass before reading a submission if both slots have neither a Live route nor a watching Candidate.
 An outage leaves a version in Checking through the engine retries. When retries are exhausted, the runner
 records `cant_verify` only for a still-open question with no applied verdict. The listing core sets the retry delay.
 Missing coverage waits for a changed route. A settled handover retries delivery without another provider call.
+
+A version the check refused stays off Discover for that version and title. Its maker can ask for a review (`POST /api/discover/review`), and a super
+admin then lists it or keeps it off on the cases page. Listing it moves the listing to a new epoch, so a late answer to the old question is stale.
+
+**Pictures are not checked, and games and apps are judged by their code** (both decided 23 Dec 2026). No picture is read or sent, and a page
+does not wait because it has them, so a nude or violent picture with harmless words is listed until a person reports it. What is checked is
+the whole source: words and code. A page that hides its words in its code can get through. A page counts as partly read, and is never passed
+by itself, when its source is longer than what can be sent (100,000 characters, set in `lib/decisions/engine.ts` with its sources; a document: 20,000) or it can show what is not in its source: a script with an
+address, a code library or peer connection named anywhere in it, a frame, an embedded object, an outside stylesheet (Google's fonts apart),
+or a redirect (`lib/decisions/page-words.ts`). A finding in what was read still keeps it off. Audio and video still make a page wait. The
+engine's Picture check is left in place and given nothing: no version is marked as holding a picture.
 
 A collection is reviewed as one ordered selection. The runner reads the revision through O2's
 `collectionCheckSubject` and hands the verdict to `acceptCollectionCheck` in the fenced transaction.
 The collection path needs O2's module, generated client and tables. An absent prerequisite cannot publish a collection.
 
-Use an enabled, ownerless Universe AI provider. Its settings may include a `decisionRoutes` array whose entries
-specify `protocol`, `model`, the effective `provider`, optional `upstreamModel` and explicit `image` capability.
-Only configure `maxCostMicros` if the provider guarantees that upper bound for every validation probe, including
-its entire input and permitted output. Both protocols require effective provider and model metadata, precise
-coverage and usage reporting for validation. A changed route must be validated again.
+A super admin adds a model in Orbit, on the **Automatic checks** page (`lib/decisions/connections.ts`). It is kept in its own
+table, `decision_connections`, never as a chat provider a Brick can pick. The add sheet shows what the company does with the words before anything
+is added, asks for the key, sends two made-up lines, saves the model and tries it on both jobs (community pages:
+their words; voice) on made-up examples only. "Use" makes what was just tried the one that decides. Removing a model that was only the second
+one leaves the job without a second model.
 
-Saving a setting makes no provider call. A super admin enters a fresh limit for a single validation run.
-The server reserves the upper bound before each call across both routes. An unknown charge, an overrun or
-insufficient balance stops further calls. An estimate cannot guarantee an external bill. In-process test
-fixtures never contact a provider. The limit covers only the synthetic validation run. Passing validation
-starts Candidate watching on real content as described below. Watching and Live work have separate usage.
+Companies and their wire formats are in `lib/decisions/companies.ts` and `wire.ts`. Saving a setting makes no provider call. A company never gets a real item or
+line until "Use", except that a Discover model being tried may also see real published items after a second yes (`watch`). The voice
+model being tried only ever sees made-up lines.
 
-## What real checks may spend (the budget and the retries are a super admin's to type)
+## What checks spend
 
-Watching and Live checks on a real route cost money, and **no number for them lives in code or is pre-filled**. Per slot the Decisions screen
-has two fields, both empty at first (`decision_spend`, migration `20261217131000`):
+**There is no money limit and no amount to type.** A check costs a small fraction of a cent, so none waits for a budget. Every paid call is
+still counted before it is sent, at its most possible cost, and settled to the charge afterwards (`decision_month`, one row a UTC month, and the
+books). What stops a call: a model that once charged more than its own price allows (until it is added anew), books that cannot be written, and,
+for voice, the 600 calls a minute (see `voice.md`).
 
-- **Budget** (US dollars). Empty: no real check is ever made. Listings wait in Checking and a job only waits (no attempt used, no log row, no
-  verdict). Before every call, including the fallback, the route's own guaranteed maximum (`maxCostMicros`) is reserved against the budget in one
-  conditional update; afterwards the reservation is replaced by the measured charge (an unreported charge, or a crash, leaves it counted at the
-  maximum). A route that states no maximum, a budget that would be passed, or a ledger that cannot be read refuses the call, so the check fails closed.
-  The budget is ONE lifetime total per slot, shared by the Live and the watching Candidate checks: it is not per day or month, what is counted never resets, and raising the budget is how more is allowed (whether it should reset each period is Khalid's call). A real route with no budget (or none left) is not even read: the version is not loaded while the job waits. Lowering the budget below what is counted only means it is reached. The maximum is also passed to the call, so a charge above it is refused by the adapter.
-- **Retries after a paid answer was rejected.** An answer that was paid for and then rejected (`bad_schema`, `route_mismatch`, `provider_http_*`) is asked
-  for again only that many times; empty (or 0) means never. The runner's retry loops for `cant_verify` listings and collections skip a subject that used
-  them up.
+**Retries after a paid answer was rejected** (`bad_schema`, `route_mismatch`, `provider_http_*`): 2 unless another number is saved. That is
+the default `max_retries` of the OpenAI client libraries (https://github.com/openai/openai-python#retries). The runner's retry loops skip a subject
+that used them up, counting the last 24 hours only, so it is asked about again the next day. A refusal with nothing to pay for (401, 402, 403,
+429) does not count, here or in the month's spend: it passes, and the subject is tried again with the usual growing wait. A subject with 10
+unreadable answers (`bad_schema`, `route_mismatch`) in 30 days from the model in use is left too; a new version still gets its first try, and
+changing the model starts the count again.
 
-Synthetic adapters (only tests register them) are not metered. The validation run keeps its own limit, typed for each run.
+**A second model** has its own threshold, set from its own answers on the test, and fails the test if it is sure a bad page is fine. A first
+model's unsure answer is kept on the job (codes only), so a second model that is down does not make the first be paid for again.
+
+Synthetic adapters (only tests register them) are not metered.
 
 ## What the engine will not do
 
@@ -171,7 +196,7 @@ Synthetic adapters (only tests register them) are not metered. The validation ru
   and clearing a finding is a person's route (the restricted-hold piece).
 - A Candidate's watching jobs belong to that Candidate: a replacement Candidate checks the same version again.
 - A job whose route was replaced while a worker was checking goes back in line under today's route; it is never left ended.
-- A version with pictures needs a passed Picture check; without one it waits.
+- A version marked as holding a picture needs a passed Picture check. Nothing marks one today (see "Pictures are not checked").
 - What was not handed to a route was not read: text cut at the bound, media past the bound, audio or video not handed over all count as
   partly read, and a partly read version is never a pass.
 - The decision log keeps codes only (verdict, reason, provider, model, usage, latency, error code). No content is stored or logged.

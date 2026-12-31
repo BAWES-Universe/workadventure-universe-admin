@@ -1,9 +1,12 @@
+import { voiceKeyVersion } from '@/lib/voice-key-version';
 import type { VoiceProvider } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { borrowUniverseAi, followUniverseAi, homeOf, providersFor, voiceProfileSchema, type VoiceProfile } from '@/lib/bot-voice';
 import { readModels } from '@/lib/voice-providers';
 import { modelDoes } from '@/lib/voice-key-companies';
-import { lendModelId } from '@/lib/voice-keys';
+import { lendModelId, readLendModels } from '@/lib/voice-keys';
+import { lendAccess } from '@/lib/ai-key-lend';
+import { downFor } from '@/lib/voice-key-health';
 
 /**
  * What a bot hears voice notes with (game: every bot hears voice notes). Hearing a note is apart from talking live: a bot's Voice
@@ -40,11 +43,13 @@ export interface NoteHearing {
   reason: HearingReason | null;
   /** Who pays for hearing: the key's owner, Universe AI, or nobody when nothing hears. */
   payer: 'owner' | 'universe-ai' | null;
-  provider: { id: string; adapter: string; name: string; endpoint: string | null; region: string | null; apiKeyEncrypted: string } | null;
+  provider: { id: string; adapter: string; name: string; endpoint: string | null; region: string | null; apiKeyEncrypted: string; keyVersion?: string } | null;
   /** The listening model to hear with, as the provider lists it (the bot server picks the file variant). */
   model: string | null;
   /** A language the maker fixed for the bot, or null to follow the person. */
   language: string | null;
+  /** For a teammate on a shared Brick, heard on the holder's key: the universe whose lend covers it. */
+  lentIn?: string;
 }
 
 /** The adapters the bot server can send a file to, from `?adapters=soniox,deepgram`. Null when the bot server did not say. */
@@ -60,7 +65,7 @@ export function readAdapters(value: string | null): Set<string> | null {
 
 const NOTHING = (reason: HearingReason): NoteHearing => ({ v: 1, route: 'none', reason, payer: null, provider: null, model: null, language: null });
 
-const served = (row: VoiceProvider) => ({ id: row.id, adapter: row.adapter, name: row.name, endpoint: row.endpoint, region: row.region, apiKeyEncrypted: row.apiKeyEncrypted! });
+const served = (row: VoiceProvider) => ({ id: row.id, adapter: row.adapter, name: row.name, endpoint: row.endpoint, region: row.region, apiKeyEncrypted: row.apiKeyEncrypted!, ...(row.ownerId !== null ? { keyVersion: voiceKeyVersion(row) } : {}) });
 
 /** The first listening model a provider lists, or one it lists by this id. A talking model listens too. */
 const listeningModel = (row: VoiceProvider, id?: string) => {
@@ -90,20 +95,36 @@ export async function universeAiHearing(adapters: Set<string>, prefer?: { row: V
   return { v: 1, route: 'universe-ai', reason: null, payer: 'universe-ai', provider: served(row), model: model.id, language };
 }
 
-/** Whether an owner's key named for listening can hear a file now. Health counts here: a Down key is never tried for a note. */
-function ownerKeyCanHear(profile: VoiceProfile, row: VoiceProvider, lent: string[] | null | undefined, adapters: Set<string>): boolean {
-  if (!row.enabled || !row.recognition || !row.apiKeyEncrypted || !adapters.has(row.adapter)) return false;
-  if (row.downSince && (!row.downPart || row.downPart === 'recognition')) return false;
+/** Whether an owner's key is set up to listen for this profile: on, with a key, listing the model named, and lent with it where it is lent. */
+function ownerKeyListens(profile: VoiceProfile, row: VoiceProvider, lent: string[] | null | undefined): boolean {
+  if (!row.enabled || !row.recognition || !row.apiKeyEncrypted) return false;
   const model = listeningModel(row, profile.recognition.model);
   if (!model) return false;
   return !lent || lent.includes(lendModelId(model));
+}
+
+/** Whether an owner's key named for listening can hear a file now. Health counts here: a Down key is never tried for a note. */
+function ownerKeyCanHear(profile: VoiceProfile, row: VoiceProvider, lent: string[] | null | undefined, adapters: Set<string>): boolean {
+  return adapters.has(row.adapter) && !downFor(row, 'recognition') && ownerKeyListens(profile, row, lent);
+}
+
+/** Whether the bot's published profile has it hear voice notes on this key, one it may listen with here. Its health is not looked at. */
+export async function hearsNotesWith(botId: string, providerId: string): Promise<boolean> {
+  const home = await homeOf(botId);
+  const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
+  const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
+  const parsed = revision ? voiceProfileSchema.safeParse(revision.profile) : null;
+  if (!parsed?.success || parsed.data.recognition.providerId !== providerId) return false;
+  const { providers, lent } = await providersFor(parsed.data, home);
+  const row = providers.get(providerId);
+  return !!row && row.ownerId !== null && ownerKeyListens(parsed.data, row, lent.get(row.id));
 }
 
 /**
  * What this bot hears voice notes with now. Throws BotSettingsError(404) for a bot that isn't there (a deleted Brick, a room bot
  * with no room), as the voice routes do.
  */
-export async function botHearing(botId: string, adapters: Set<string>): Promise<NoteHearing> {
+export async function botHearing(botId: string, adapters: Set<string>, options: { noStandIn?: boolean; others?: { universeIds: string[] } } = {}): Promise<NoteHearing> {
   const home = await homeOf(botId);
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { voiceRevision: true } });
   const revision = bot?.voiceRevision != null ? await prisma.botVoiceRevision.findUnique({ where: { botId_number: { botId, number: bot.voiceRevision } } }) : null;
@@ -114,10 +135,23 @@ export async function botHearing(botId: string, adapters: Set<string>): Promise<
   const language = profile.language.mode === 'fixed' ? profile.language.code : null;
   const row = providers.get(profile.recognition.providerId);
   const unusableOwnKey = async () => {
+    // Asked not to stand in: what the owner chose hears it, or nothing does. Who pays never changes by itself
+    if (options.noStandIn) return NOTHING('own-key-unusable');
     const fallback = await universeAiHearing(adapters, undefined, language);
     return fallback.route === 'none' ? fallback : { ...fallback, reason: 'own-key-unusable' as const };
   };
   if (row && row.ownerId !== null) {
+    // A teammate on a shared Brick (`others`) is heard on the holder's key only where that key is lent for them
+    // (lib/brick-lend.ts); otherwise, or when the key can't hear it, Universe AI hears it on their own allowance
+    if (options.others) {
+      for (const universeId of options.others.universeIds) {
+        const lend = await prisma.voiceKeyLend.findUnique({ where: { providerId_universeId: { providerId: row.id, universeId } }, select: { models: true } });
+        if (lend && (await lendAccess(row.ownerId, universeId)) && ownerKeyCanHear(profile, row, readLendModels(lend.models), adapters)) {
+          return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: served(row), model: profile.recognition.model, language, lentIn: universeId };
+        }
+      }
+      return universeAiHearing(adapters, undefined, language);
+    }
     if (ownerKeyCanHear(profile, row, lent.get(row.id), adapters)) {
       return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: served(row), model: profile.recognition.model, language };
     }
@@ -127,7 +161,8 @@ export async function botHearing(botId: string, adapters: Set<string>): Promise<
   // still exists but is not here to use (its lend was removed, or it is another person's) is still "a key that can't be used", so say so
   if (!row) {
     const named = await prisma.voiceProvider.findUnique({ where: { id: profile.recognition.providerId }, select: { ownerId: true } });
-    if (named && named.ownerId !== null) return unusableOwnKey();
+    // A key that is gone altogether was somebody's choice too
+    if (named ? named.ownerId !== null : options.noStandIn) return unusableOwnKey();
   }
   return universeAiHearing(adapters, row ? { row, model: profile.recognition.model } : undefined, language);
 }

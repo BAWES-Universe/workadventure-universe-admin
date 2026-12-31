@@ -64,7 +64,7 @@ export async function GET(
     });
 
     if (!bot) {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
 
     // Gate: admin token skips ownership check (trusted internal call)
@@ -76,7 +76,7 @@ export async function GET(
 
       if (!(await canManageBotMcpServers(userId!, actorUser?.email ?? null, bot))) {
         // The same answer as for a bot that does not exist, so a stranger learns nothing about it
-        return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+        return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
       }
     }
 
@@ -254,7 +254,7 @@ export async function POST(
     });
 
     if (!bot) {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders(request) });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404, headers: corsHeaders(request) });
     }
 
     // Gate: admin token skips ownership check (trusted internal call)
@@ -291,6 +291,8 @@ export async function POST(
     // Soft cap: reject if bot already has 5 servers (atomic check+create)
     const server = await prisma.$transaction(async (tx) => {
       await claimAppSlot(tx, botId);
+      // Asked again with the Brick's row held: one handed over a moment ago gets nothing of the old owner's
+      if (!isAdminToken && (await tx.bot.findUnique({ where: { id: botId }, select: { ownerId: true } }))?.ownerId !== bot.ownerId) return null;
 
       return tx.botMcpServer.create({
         data: {
@@ -306,6 +308,10 @@ export async function POST(
         },
       });
     });
+
+    if (!server) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
+    }
 
     return NextResponse.json(
       {

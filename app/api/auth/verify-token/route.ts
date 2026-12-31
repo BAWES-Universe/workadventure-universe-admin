@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { IDToken } from 'openid-client';
 import { validateAccessToken } from '@/lib/oidc';
 import { requireAuth } from '@/lib/auth';
 
@@ -25,7 +26,7 @@ export async function POST(request: NextRequest) {
     }
     
     // Decode JWT to see contents (without verification)
-    let decodedPayload: any = null;
+    let decodedPayload: Partial<IDToken> | null = null;
     try {
       const parts = token.split('.');
       if (parts.length === 3) {
@@ -91,7 +92,7 @@ export async function GET(request: NextRequest) {
     }
     
     // Decode JWT to see contents (without verification)
-    let decodedPayload: any = null;
+    let decodedPayload: Partial<IDToken> | null = null;
     try {
       const parts = token.split('.');
       if (parts.length === 3) {

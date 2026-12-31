@@ -24,7 +24,7 @@ export async function authorizeBotManager(request: NextRequest, botId: string, o
     const expected = process.env.ADMIN_API_TOKEN;
     if (options.adminTokenReads && token && expected && token === expected) {
       const place = await loadBotPlace(botId);
-      return place ? { place } : { response: json(request, { error: 'Bot not found' }, 404) };
+      return place ? { place } : { response: json(request, { error: 'Brick not found' }, 404) };
     }
     return { response: json(request, { error: 'Unauthorized' }, 401) };
   }
@@ -40,7 +40,7 @@ export async function authorizeBotManager(request: NextRequest, botId: string, o
       { creatorPasses: false },
     ))
   ) {
-    return { response: json(request, { error: 'Bot not found' }, 404) };
+    return { response: json(request, { error: 'Brick not found' }, 404) };
   }
   return { place, viewerId: sessionUser.id };
 }
@@ -58,8 +58,8 @@ export async function authorizeBrickOwner(request: NextRequest, botId: string): 
     const token = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim();
     const expected = process.env.ADMIN_API_TOKEN;
     // The bot server is not a person: it is told what it was always told for a Brick, that there is nothing here for it
-    return { response: json(request, token && expected && token === expected ? { error: 'Bot not found' } : { error: 'Unauthorized' }, token && expected && token === expected ? 404 : 401) };
+    return { response: json(request, token && expected && token === expected ? { error: 'Brick not found' } : { error: 'Unauthorized' }, token && expected && token === expected ? 404 : 401) };
   }
-  if (!ownsBrick(home, sessionUser.id)) return { response: json(request, { error: 'Bot not found' }, 404) };
+  if (!ownsBrick(home, sessionUser.id)) return { response: json(request, { error: 'Brick not found' }, 404) };
   return {};
 }

@@ -1,5 +1,6 @@
 import type { Bot } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { answerPartsChanged, answerSettingOf, withAnswerStamps } from '@/lib/bot-answer-length';
 import { parsePlayUri, buildPlayUri } from '@/lib/utils';
 
 /**
@@ -114,7 +115,7 @@ export async function transformBotToServerFormat(
 
   // This shape is a room bot's: it is built around the room's URL. A Brick (game #1992) has none, and the callers answer
   // for a Brick before they get here.
-  if (!bot.room) throw new Error('A bot with no room has no configuration in the room bot shape');
+  if (!bot.room) throw new Error('A Brick with no room has no configuration in the room Brick shape');
   
   // Get behaviorConfig and ensure assignedSpace exists
   const behaviorConfig = bot.behaviorConfig as any;
@@ -240,6 +241,8 @@ export function transformBrickToServerFormat(
     maxReplyTokens: bot.maxReplyTokens ?? null,
     maxSteps: bot.maxSteps ?? null,
     companionTextureId: null,
+    // Before this is ever true: live talk has no "who is asking", so a teammate on a shared Brick would be heard and answered on
+    // the holder's voice key. Recorded notes already handle it (lib/voice-note-hearing.ts, `others`)
     voiceEnabled: false,
   };
 }
@@ -344,4 +347,21 @@ export function keepVisionPick(
   const storedValue =
     stored && typeof stored === 'object' ? (stored as Record<string, unknown>).vision : undefined;
   return storedValue && typeof storedValue === 'object' ? { ...incoming, vision: storedValue } : incoming;
+}
+
+/**
+ * The same for how much it says (lib/bot-answer-length.ts): a save that replaces the whole behavior config without those
+ * keys must not forget what its owner picked or asked for. An explicit value from the caller wins.
+ */
+export function keepAnswerLength(
+  stored: unknown,
+  incoming: Record<string, unknown>
+): Record<string, unknown> {
+  const saved = stored && typeof stored === 'object' ? (stored as Record<string, unknown>) : {};
+  const kept: Record<string, unknown> = { ...incoming };
+  if (!('answerLength' in incoming) && typeof saved.answerLength === 'string') kept.answerLength = saved.answerLength;
+  if (!('answerTopics' in incoming) && Array.isArray(saved.answerTopics)) kept.answerTopics = saved.answerTopics;
+  if (saved.answerChanges !== undefined) kept.answerChanges = saved.answerChanges;
+  // What this save changes was not changed by any card's change
+  return withAnswerStamps(kept, answerPartsChanged(answerSettingOf(saved), answerSettingOf(kept)));
 }

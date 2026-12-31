@@ -4,6 +4,9 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant } from '@/lib/meter-grants';
 import { answerRequests } from '@/lib/meter-requests';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
+import { wakeWaitingItems } from '@/lib/brick-items';
 import { personUsage } from '@/lib/meter-person';
 
 export const runtime = 'nodejs';
@@ -74,6 +77,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (key.length > 255) return NextResponse.json({ error: 'grantKey is too long' }, { status: 400 });
   const { settlement } = body;
   try {
+    // Read before the transaction, so it never waits on a second connection while holding one
+    const repliesBase = amount.noLimit ? 1 : await repliesPerWindowFor(id, (await getUniverseAiReplyLimits()).signedIn, new Date());
     // One key is settled one at a time, from before anything about time is judged to the end: a try that got no answer and is sent
     // again waits for the first to finish, then finds what it saved. So "was it saved?" always has an answer before a new grant is
     // given, and a key that was saved answers as saved even when the end date has passed since. The write is made in the same
@@ -109,7 +114,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // left to answer. A new grant answers every ask made up to now (one made while it was being recorded waits for this lock); a replay
         // answers only what was asked before that grant began, never a newer ask.
         const answeredAt = new Date();
-        await answerRequests(id, key, answeredAt, result.recorded ? answeredAt : result.grant.startsAt, 'computer', tx);
+        const askedUntil = result.recorded ? answeredAt : result.grant.startsAt;
+        await answerRequests(id, key, answeredAt, askedUntil, 'computer', tx);
+        // Extra usage also raises their reply window (lib/reply-limits.ts), so it answers an ask for more replies too. Not for
+        // someone whose exception gives them none: twice none is still none, and their ask keeps waiting
+        if (repliesBase > 0) {
+          await answerRequests(id, key, answeredAt, askedUntil, 'replies', tx);
+          // The share goals and tasks may use grows with the window, so it answers an ask for more of that too
+          await answerRequests(id, key, answeredAt, askedUntil, 'tasks', tx);
+        }
         return result;
       },
       { timeout: 30_000, maxWait: 10_000 },
@@ -119,6 +132,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: outcome.status === 404 ? 'Person not found' : 'endsAt must be a date in the future, within a year' }, { status: outcome.status });
     }
     const { recorded } = outcome;
+    await wakeWaitingItems(id);
     return NextResponse.json({ recorded, usage: await personUsage(id, new Date(), admin.id) }, { status: recorded ? 201 : 200 });
   } catch (error) {
     // Something is saved under this key, with other figures than these (changed since, most likely): not a refusal, so the sheet
@@ -180,6 +194,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     } else {
       return NextResponse.json({ error: 'action must be change, end or billed' }, { status: 400 });
     }
+    if (body.action === 'change') await wakeWaitingItems(id);
     return NextResponse.json({ usage: await personUsage(id, new Date(), viewer.id) });
   } catch (error) {
     if (error instanceof GrantRefused) return NextResponse.json({ error: error.message }, { status: 400 });

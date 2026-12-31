@@ -12,28 +12,19 @@ export function fixtureAdapter(adapter: DecisionAdapter): DecisionAdapter {
 
 export const isFixture = (adapter: DecisionAdapter) => fixtures.has(adapter);
 
-export { parseLimit } from './spending-limit';
-
 export function isBound(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-/** One per explicit validation request, shared across primary and fallback. Reserve the
- * provider's guaranteed maximum before each serial probe. Never reuse an unsettled sum. */
+/** One per test run, shared across the first and the second model: what it cost, and that no call cost more than its provider said one
+ * could. A test is a fixed set of made-up items, asked once each, so it needs no amount of its own. */
 export class ValidationSpend {
-  private remaining: number;
   private reserved: number | null = null;
   measured: Usage | undefined;
 
-  constructor(readonly limitMicros: number | null) {
-    this.remaining = limitMicros ?? 0;
-  }
-
   reserve(maximum: number | null): string | null {
-    if (!isBound(this.limitMicros)) return 'spending_limit_required';
     if (!isBound(maximum)) return 'unknown_ceiling';
-    if (this.reserved !== null || maximum > this.remaining) return 'spending_limit_reached';
-    this.remaining -= maximum;
+    if (this.reserved !== null) return 'unknown_charge';
     this.reserved = maximum;
     return null;
   }
@@ -43,7 +34,6 @@ export class ValidationSpend {
     this.measured = this.measured ? addUsage(this.measured, usage) : usage;
     if (actual === null || !Number.isSafeInteger(actual) || actual < 0) return 'unknown_charge';
     if (this.reserved === null || actual > this.reserved) return 'charge_outside_ceiling';
-    this.remaining += this.reserved - actual;
     this.reserved = null;
     return null;
   }

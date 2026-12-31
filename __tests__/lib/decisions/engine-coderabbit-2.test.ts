@@ -16,6 +16,7 @@ async function live(options?: Parameters<typeof makeWorld>[0]): Promise<World> {
 const candidateB = async (world: World) => {
   const next = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'a');
   await world.config.validate('discover-check', next.id, 'a');
+  await world.config.watch('discover-check', next.id, 'a');
   return next;
 };
 const eligible = (shelf: string | null = null): Verdict => ({ kind: 'eligible', reasonCode: 'clean', severity: null, shelf, retry: false });
@@ -131,6 +132,7 @@ describe('CR2: a watching job ends when another Candidate came, and the version 
     const repin = jest.spyOn(world.engine, 'repinAfterChange').mockImplementation(async () => undefined);
     const y = await world.config.save('discover-check', { providerId: 'prov-a', protocol: 'structured-chat', model: 'model-y', policyVersion: 'p3' }, 'a');
     await world.config.validate('discover-check', y.id, 'a');
+    await world.config.watch('discover-check', y.id, 'a');
     repin.mockRestore();
     expect((await world.store.getSlot('discover-check')).candidateRevisionId).toBe(y.id);
     expect(await world.engine.runNext('discover-check', 'shadow')).toMatchObject({ kind: 'stale', reasonCode: 'revision_replaced' });

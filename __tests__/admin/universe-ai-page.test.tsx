@@ -42,13 +42,20 @@ describe('Universe AI page', () => {
     expect(screen.getByText(/People see one choice, Universe AI: it uses the default below/)).toBeTruthy();
   });
 
+  it('has no decision models on it: they are under Automatic checks', async () => {
+    answer([deepseek]);
+    render(<AiProvidersPage />);
+    await screen.findByText('DeepSeek V4 Flash');
+    expect(screen.queryByRole('heading', { name: 'Decision models' })).toBeNull();
+  });
+
   it('marks the Default, which can’t be turned off, and counts its bots', async () => {
     answer([deepseek, lmstudio, vision]);
     render(<AiProvidersPage />);
     await screen.findByText('DeepSeek V4 Flash');
     const first = row('DeepSeek V4 Flash');
     expect(within(first).getByText('Default')).toBeTruthy();
-    expect(within(first).getByText(/31 bots/)).toBeTruthy();
+    expect(within(first).getByText(/31 Bricks/)).toBeTruthy();
     expect(within(first).queryByRole('button')).toBeNull();
   });
 
@@ -59,7 +66,7 @@ describe('Universe AI page', () => {
     const second = row('LM Studio Local');
     expect(within(second).getByRole('button', { name: 'Make LM Studio Local the default' })).toBeTruthy();
     expect(within(second).getByRole('button', { name: 'Disable LM Studio Local' })).toBeTruthy();
-    expect(within(second).getByText(/2 bots pinned/)).toBeTruthy();
+    expect(within(second).getByText(/2 Bricks pinned/)).toBeTruthy();
     const third = row('OpenAI vision');
     expect(within(third).queryByRole('button', { name: /default/i })).toBeNull();
     expect(within(third).getByRole('button', { name: 'Enable OpenAI vision' })).toBeTruthy();
@@ -71,8 +78,8 @@ describe('Universe AI page', () => {
     render(<AiProvidersPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Make LM Studio Local the default' }));
     expect(await screen.findByText('Make LM Studio Local the default?')).toBeTruthy();
-    expect(screen.getByText(/The 29 bots on Universe AI switch to it on their next reply/)).toBeTruthy();
-    expect(screen.getByText(/The 4 bots pinned to a provider keep theirs/)).toBeTruthy();
+    expect(screen.getByText(/The 29 Bricks on Universe AI switch to it on their next reply/)).toBeTruthy();
+    expect(screen.getByText(/The 4 Bricks pinned to a provider keep theirs/)).toBeTruthy();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: 'Make default' }));

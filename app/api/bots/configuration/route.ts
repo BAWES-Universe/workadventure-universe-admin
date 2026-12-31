@@ -8,6 +8,7 @@ import { parsePlayUri } from '@/lib/utils';
 import { validateAccessToken } from '@/lib/oidc';
 import { resolveRoomIdFromPlayUri, transformBotToServerFormat } from '@/lib/bot-config-helpers';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
+import { roomBehaviorConfigSchema, startMatchingAnswers } from '@/lib/bot-answer-length';
 import { checkAiProviderRef } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
@@ -38,7 +39,7 @@ const botConfigSchema = z.object({
   behaviorType: z.enum(['idle', 'patrol', 'social'], {
     message: "behaviorType must be one of: 'idle', 'patrol', 'social'",
   }),
-  behaviorConfig: z.record(z.string(), z.any()).optional(),
+  behaviorConfig: roomBehaviorConfigSchema.optional(),
   enabled: z.boolean().optional().default(true),
   characterTextureIds: z.array(z.string()).optional(),
   description: z.string().optional().nullable(),
@@ -376,7 +377,7 @@ export async function POST(request: NextRequest) {
       const staysInItsRoom = existingBot !== null && existingBot.roomId === roomId;
       if (!staysInItsRoom && !(await canManageBots(userId, roomId))) {
         const response = NextResponse.json(
-          { error: 'You do not have permission to manage bots in this room' },
+          { error: 'You do not have permission to manage Bricks in this room' },
           { status: 403 }
         );
         Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -393,7 +394,7 @@ export async function POST(request: NextRequest) {
       if (validatedData.botId) {
         if (!existingBot) {
           const response = NextResponse.json(
-            { error: 'Bot not found' },
+            { error: 'Brick not found' },
             { status: 404 }
           );
           Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -404,7 +405,7 @@ export async function POST(request: NextRequest) {
         const hasExistingRoomPermission = await canManageThisBot(userId, null, existingBot, { creatorPasses: false });
         if (!hasExistingRoomPermission) {
           const response = NextResponse.json(
-            { error: 'You do not have permission to manage this bot' },
+            { error: 'You do not have permission to manage this Brick' },
             { status: 403 }
           );
           Object.entries(corsHeaders(request)).forEach(([key, value]) => {
@@ -601,7 +602,7 @@ export async function POST(request: NextRequest) {
       bot = await prisma.bot.create({
         data: {
           ...data,
-          behaviorConfig: startWithToolCallsOn(data.behaviorConfig),
+          behaviorConfig: startMatchingAnswers(startWithToolCallsOn(data.behaviorConfig)),
           createdById: userId ?? null,
         },
         include: {

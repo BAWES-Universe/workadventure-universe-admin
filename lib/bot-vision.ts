@@ -1,8 +1,10 @@
 import type { BotsAiProvider, Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { kindInfo } from '@/lib/ai-key-kinds';
-import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey } from '@/lib/ai-key-pay';
-import { recheckIfDue } from '@/lib/ai-key-health';
+import { checkKeyForBot, KEY_FOR_BOT_TEXT, type BotForKey, type KeyForBot } from '@/lib/ai-key-pay';
+import { isRefusedModel } from '@/lib/ai-key-model-list';
+import { checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
 import { resolveVisionSupport } from '@/lib/vision-models';
 import { UNIVERSE_AI_MISSING, resolveUniverseAiProvider } from '@/lib/universe-ai';
 
@@ -45,7 +47,8 @@ export function keyVisionModels(key: { model: string | null; supportsVision: boo
   if (key.model && resolveVisionSupport(key.model, key.supportsVision)) models.push(key.model);
   const facts = kindInfo((key.settings as { kind?: unknown } | null)?.kind)?.knownFacts ?? {};
   for (const [model, fact] of Object.entries(facts)) if (fact.vision === true && !models.includes(model)) models.push(model);
-  return models;
+  // One its provider refused is not offered until it answers
+  return models.filter((model) => !isRefusedModel(key.settings, model));
 }
 
 /**
@@ -80,13 +83,16 @@ export type AnotherProblem = 'gone' | 'no-owner' | 'other-owner' | 'not-lent' | 
 export async function usableVisionKey(
   pick: Extract<VisionPick, { choice: 'another' }>,
   bot: BotForKey,
-  options: { recheck?: boolean; mainKeyOwnerId?: string | null } = {}
+  /** `memberId`: the teammate answered on this key of their own (lib/brick-own-key.ts), so it need not be one that may run the Brick. */
+  options: { recheck?: boolean; mainKeyOwnerId?: string | null; memberId?: string } = {}
 ): Promise<{ ok: true; key: BotsAiProvider } | { ok: false; problem: AnotherProblem; key: BotsAiProvider | null }> {
   const key = await prisma.botsAiProvider.findUnique({ where: { providerId: pick.keyId } });
   if (!key || !key.ownerId) return { ok: false, problem: 'gone', key: null };
   if (options.mainKeyOwnerId && options.mainKeyOwnerId !== key.ownerId) return { ok: false, problem: 'other-owner', key };
-  const verdict = await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot });
+  const verdict: KeyForBot = options.memberId === key.ownerId ? { ok: true, lendModels: null } : await checkKeyForBot({ keyId: key.providerId, keyOwnerId: key.ownerId, bot });
   if (!verdict.ok) return { ok: false, problem: verdict.reason, key };
+  // A key used only for images may be asked for by nothing else: a refused picture model is asked again from here
+  if (options.recheck && isRefusedModel(key.settings, pick.model)) void askRefusedModelsIfDue(key, new Date(), () => checkAndRecord(key, { replaceOnly: true }));
   // A model the lend there leaves out (#575) is not one this bot may use, for images either
   if (!keyVisionModels(key).includes(pick.model) || (verdict.lendModels && !verdict.lendModels.includes(pick.model))) return { ok: false, problem: 'no-model', key };
   if (key.downSince) {
@@ -141,7 +147,7 @@ export async function checkVisionPick(
   }
 }
 
-const OTHER_OWNER_TEXT = 'This bot runs on someone else’s key, so its images can’t go to your key. Move it to your key first.';
+const OTHER_OWNER_TEXT = 'This Brick runs on someone else’s key, so its images can’t go to your key. Move it to your key first.';
 
 /** The same check for a bot's whole behavior config as it arrives on a save: only a `vision` key in it is judged here. */
 export async function checkConfigVision(

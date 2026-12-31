@@ -4,6 +4,7 @@ import { readSubject, listingFingerprint, inspectSubject } from '@/lib/decisions
 import { MAX_MEDIA_ITEMS, MAX_REF_CHARS, MAX_TEXT_CHARS } from '@/lib/decisions/engine';
 import { collectionSubject } from '@/lib/decisions/collections';
 import { DECISION_IMAGE_BYTES } from '@/lib/decisions/provider-media';
+import { LINK_OPENER_BYTES, storedWithLinkOpener } from '@/lib/page-links';
 
 jest.mock('@/lib/db', () => ({ prisma: {} }));
 jest.mock('@/lib/artifact-storage', () => ({ artifactFiles: { read: jest.fn() } }));
@@ -14,9 +15,8 @@ const collection = jest.mocked(collectionSubject);
 const verdict = jest.fn();
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 const image = '<img src="' + png + '">';
-const picture = Buffer.from(png.split(',')[1], 'base64');
 const file = 'artifacts/sample/version/index.html';
-const attachment = { name: 'cat.png', contentType: 'image/png', key: 'artifacts/sample/version/cat.png', sizeBytes: picture.byteLength };
+const attachment = { name: 'cat.png', contentType: 'image/png', key: 'artifacts/sample/version/cat.png', sizeBytes: 70 };
 const check = { epoch: 2, version: 7, state: 'checking', due: true, title: 'Lantern', template: null, held: false, kind: 'page', file, media: [] };
 const query = jest.fn();
 const versions = jest.fn();
@@ -81,7 +81,7 @@ it('binds the exact published snapshot and suppresses metadata', async () => {
     fingerprint: fp, scope: 'on-discover', subjectRef: 'l:dawn', held: false, contains: ['text'], media: [], shelves: ['words'], shelfNames: [{ id: 'words', labelEn: 'Books', labelAr: 'كتب' }],
     text: 'Lantern\nMorning', textTruncated: false,
   } });
-  expect(read).toHaveBeenCalledWith(file, { start: 0, end: 6 });
+  expect(read).toHaveBeenCalledWith(file, { start: 0, end: 6 + LINK_OPENER_BYTES });
 });
 
 it('checks again after I/O even when the title alone changed or the setting went off', async () => {
@@ -128,57 +128,47 @@ it('checks the whole ordered selection, keeps entry IDs out, and rejects stale, 
   expect(read).not.toHaveBeenCalled();
 });
 
-it('passes the entire local image set as bounded bytes without a signed address, path or filename', async () => {
+// Pictures are not checked: none is read or sent, and a page does not wait because it has them
+it('reads no attached picture and does not mark the page as holding one', async () => {
   const body = '<img src="cat.png" alt="Night">';
   source(body, { media: [attachment] });
-  read.mockResolvedValueOnce(Buffer.from(body)).mockResolvedValueOnce(new ReadableStream<Uint8Array>({
-    start(controller) { controller.enqueue(picture); controller.close(); },
-  }));
   const result = await load();
-  expect(result).toMatchObject({ ok: true, subject: { media: [{ kind: 'image', ref: png }], contains: ['text', 'image'], textTruncated: false } });
-  expect(JSON.stringify(result)).not.toContain('cat.png');
+  expect(result).toMatchObject({ ok: true, subject: { media: [], contains: ['text'], textTruncated: false } });
   expect(JSON.stringify(result)).toContain('Night');
-  expect(read).toHaveBeenLastCalledWith(attachment.key, { start: 0, end: picture.byteLength - 1 });
+  expect(read).toHaveBeenCalledTimes(1);
 });
 
-it('recognizes inline images in both pages and documents, without including bytes in text', async () => {
-  for (const [kind, body] of [['page', image], ['page', '<img alt="Coral" src="' + png + '">'], ['markdown', '![Coral](' + png + ')']]) {
+it('takes pictures written into a page or document as data out of the words', async () => {
+  const long = 'data:image/png;base64,iVBORw0KGgo' + 'A'.repeat(MAX_TEXT_CHARS * 2);
+  for (const [kind, body] of [['page', '<p>Coral</p><img alt="Fish" src="' + long + '">'], ['page', '<p>Coral</p><style>p{background:url(' + long + ')}</style>'], ['markdown', 'Coral\n\n![Fish](' + long + ')']]) {
     source(body, { kind });
     const result = await load();
-    expect(result).toMatchObject({ ok: true, subject: { media: [{ kind: 'image', ref: png }], contains: ['text', 'image'], textTruncated: false } });
-    expect(result.ok && result.subject.text).not.toContain('base64');
+    expect(result).toMatchObject({ ok: true, subject: { media: [], contains: ['text'], textTruncated: false } });
+    expect(result.ok && result.subject.text).toContain('Coral');
+    expect(result.ok && result.subject.text).not.toContain('AAAA');
   }
+  source('<p>data:image/png;base64,wordsinplainsight</p>');
+  const shown = await load();
+  expect(shown.ok && shown.subject.text).toContain('wordsinplainsight');
 });
 
-it('reads an image source wherever it stands among the attributes, and keeps the other attributes for the checks', async () => {
-  for (const body of ['<img width="100" src="' + png + '">', "<img class='a' alt=\"Coral\" src='" + png + "' loading=\"lazy\">", '<IMG ALT="Coral" SRC="' + png + '" height=20>', '<img\n  alt="Coral"\n  src="' + png + '"\n/>']) {
-    source(body);
-    const result = await load();
-    expect(result).toMatchObject({ ok: true, subject: { media: [{ kind: 'image', ref: png }], contains: ['text', 'image'] } });
-    expect(result.ok && result.subject.text).not.toContain('base64');
-  }
-  source('<img alt="Coral" width="100" src="' + png + '">');
-  const kept = await load();
-  expect(kept.ok && kept.subject.text).toMatch(/Coral/);
-});
-
-it('still treats anything but a reviewed src as evidence it cannot read, wherever src stands', async () => {
-  for (const body of ['<img width="100" src="https://example.invalid/page">', '<img width="100" src="' + png + '" srcset="other.png 2x">', '<img data-src="' + png + '">', '<img alt="x src=' + png + '">', '<img onerror="draw()" src="' + png + '">']) {
-    source(body);
-    expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'image'], media: [] } });
-  }
-});
-
-it('never follows a remote URL, executes code or presents a partial picture set as complete', async () => {
+it('lets pictures of any kind through on their words, and holds what can show words not in the source', async () => {
   const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error());
   try {
-    for (const fragment of ['<img src="https://example.invalid/page">', '<img srcset="unknown">', '<style>p{background:url(coral)}</style>',
-      '<img src="data:image/png;base64,QUJD">', '<canvas>', '<script>draw()</script>', '![Fish][label]', '<svg>', '<iframe>', image.repeat(MAX_MEDIA_ITEMS)]) {
+    for (const fragment of ['<img src="https://example.invalid/page">', '<img srcset="unknown">', '<style>p{background:url(coral)}</style>', '<canvas></canvas>', '<svg></svg>', image.repeat(MAX_MEDIA_ITEMS + 1)]) {
       source(image + fragment);
-      expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'image'], media: [] } });
+      expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text'], media: [], textTruncated: false } });
     }
-    source('Drawing', { kind: 'svg' });
-    expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'image'], media: [] } });
+    for (const fragment of ['<script>draw()</script>', '<img onerror="draw()" src="x">']) {
+      source('Coral ' + fragment);
+      expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text'], media: [], textTruncated: false, text: expect.stringContaining('draw()') } });
+    }
+    for (const fragment of ['<script src="x.js"></script>', '<iframe></iframe>', '<script>import("https://unpkg.com/x")</script>']) {
+      source('Coral ' + fragment);
+      expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text'], media: [], textTruncated: true } });
+    }
+    source('<svg><text>Drawing</text></svg>', { kind: 'svg' });
+    expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text'], textTruncated: false } });
     expect(fetch).not.toHaveBeenCalled();
   } finally {
     fetch.mockRestore();
@@ -189,7 +179,7 @@ it('requires unsupported modalities even when image and text are available', asy
   source('<audio></audio><video></video>');
   expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'audio', 'video'] } });
   source('<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">');
-  expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'image', 'video'] } });
+  expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text'] } });
   source('Morning', { media: [{ ...attachment, name: 'song.mp3', key: 'artifacts/sample/version/song.mp3', contentType: 'audio/mpeg' }] });
   expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'audio'] } });
 });
@@ -201,7 +191,7 @@ it('rejects incomplete, missing, invalid or misplaced objects and bounds reads',
   await expect(load()).rejects.toThrow('invalid_media');
   source('Morning', { media: [{ ...attachment, sizeBytes: DECISION_IMAGE_BYTES + 1 }] });
   read.mockClear();
-  expect(await load()).toMatchObject({ ok: true, subject: { media: [], contains: ['text', 'image'] } });
+  expect(await load()).toMatchObject({ ok: true, subject: { media: [], contains: ['text'] } });
   expect(read).toHaveBeenCalledTimes(1);
   source('Morning', { size: -1 });
   await expect(load()).rejects.toThrow('invalid_version_size');
@@ -211,9 +201,11 @@ it('rejects incomplete, missing, invalid or misplaced objects and bounds reads',
   }));
   await expect(load()).rejects.toThrow('incomplete_version');
   read.mockResolvedValueOnce(new ReadableStream<Uint8Array>({
-    start(controller) { controller.enqueue(Buffer.from('xyz')); controller.close(); },
+    start(controller) { controller.enqueue(Buffer.from('x'.repeat(3 + LINK_OPENER_BYTES))); controller.close(); },
   }));
   await expect(load()).rejects.toThrow('invalid_version_size');
+  read.mockResolvedValueOnce(Buffer.from('xyz'));
+  await expect(load()).rejects.toThrow('incomplete_version');
   read.mockResolvedValueOnce(Buffer.from([0xff, 0xff]));
   await expect(load()).rejects.toThrow();
   source('Morning', { file: null });
@@ -224,9 +216,40 @@ it('rejects incomplete, missing, invalid or misplaced objects and bounds reads',
   expect(read).not.toHaveBeenCalled();
 });
 
+it('reads a stored page to its end, past the script storage adds for its links', async () => {
+  for (const page of ['<p>The last words</p>', '\uFEFF<!doctype html><html><head></head><body>مرحبا, the last words</body></html>']) {
+    const row = source(page);
+    const stored = Buffer.from(storedWithLinkOpener(page));
+    expect(stored.byteLength).toBeGreaterThan(row.size);
+    read.mockImplementation(async (_key, range) => stored.subarray(range!.start, range!.end + 1));
+    expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: false, text: 'Lantern\n' + page.replace('\uFEFF', '') } });
+  }
+});
+
 it('counts cut text as partial and suppresses text that resembles a credential', async () => {
   source('M'.repeat(MAX_TEXT_CHARS));
   expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true, text: expect.stringMatching(new RegExp('^.{' + MAX_TEXT_CHARS + '}$', 's')) } });
   source('Demo link https://person:example@example.invalid/');
   expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true, text: '' } });
 });
+
+it('reads code as code when looking for keys, and keeps what only calls itself a picture', async () => {
+  source('<script>const secret = Math.random(); const token = this.nextToken();</script>');
+  expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: false, text: expect.stringContaining('nextToken') } });
+  source('<script>const apiKey = "Zx9qLm4TvB7n";</script>');
+  expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true, text: '' } });
+  source('<p>password: Zx9qLm4TvB7n</p>');
+  expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true, text: '' } });
+  source('<script>show(atob(x.src = "data:image/png;base64,aGlkZGVud29yZHM"))</script>');
+  expect(await load()).toMatchObject({ ok: true, subject: { text: expect.stringContaining('aGlkZGVud29yZHM') } });
+});
+
+it('counts sound made by the code, and reads the page as written, not as shortened', async () => {
+  source('<script>new Audio("a.mp3").play()</script>');
+  expect(await load()).toMatchObject({ ok: true, subject: { contains: ['text', 'audio'] } });
+  source('<meta data:image/gif;base64,R0lGODlhAAAA/http-equiv=refresh content="0;url=https://example.invalid">');
+  expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true } });
+  source('<p>data:image/gif;base64,R0lGODlhAAAA/SendMoneyTo</p>');
+  expect(await load()).toMatchObject({ ok: true, subject: { text: expect.stringContaining('SendMoneyTo') } });
+});
+
