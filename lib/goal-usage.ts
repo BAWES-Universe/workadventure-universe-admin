@@ -2,8 +2,6 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
-import { repliesPerWindowFor } from '@/lib/credit-replies';
-import { runningExtra } from '@/lib/meter-grants';
 
 /**
  * What a person's Usage page says about goals and tasks (universe-ux #71, step 1): how much of their share is used, what is waiting and
@@ -95,7 +93,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     // Room for a heavy account: the default 5 s would fail the page where separate reads only took longer
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 30_000 },
   );
-  const [today, ownKeyBricks, held, extra] = await Promise.all([
+  const [today, ownKeyBricks, held] = await Promise.all([
     prisma.brickItemRun.count({ where: countedDayRuns(personId, now) }),
     prisma.bot.findMany({ where: { ...liveBrick, aiProviderRef: { in: ownKeys } }, select: { id: true, name: true, aiProviderRef: true, ownerId: true, aiModel: true }, orderBy: { createdAt: 'asc' } }),
     // What can wait at all: an item that is on, on a Brick that is on, and not a reminder (fixed text, no AI). Which of them
@@ -111,7 +109,6 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
       select: { id: true, botId: true, kind: true, words: true, heldSince: true, heldGoOnRef: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
       orderBy: { nextDueAt: 'asc' },
     }),
-    runningExtra(personId, now),
   ]);
   // Who pays is asked once for each provider and model a Brick of theirs is on
   const payer = new Map<string, boolean>();
@@ -155,7 +152,6 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   const onOwnKey: { id: string; name: string }[] = [];
   for (const bot of ownKeyBricks) if (!(await onUniverse(bot))) onOwnKey.push({ id: bot.id, name: bot.name });
 
-  const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   return {
     state: standing.noLimit ? 'no_limit' : standing.hold ?? 'ok',
     total: standing.total,
@@ -165,7 +161,12 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     ...(standing.noUsage ? { noUsage: true as const } : {}),
     resumesAt: standing.noUsage ? null : standing.resumesAt?.toISOString() ?? null,
     windowStartedAt: since?.toISOString() ?? null,
-    replies: { perWindow: perWindow * (extra?.multiplier ?? 1), exception: perWindow !== limits.signedIn, extra: extra !== null && (extra.noLimit || (extra.multiplier ?? 1) > 1), windowHours: limits.windowHours },
+    replies: {
+      perWindow: standing.noLimit ? standing.base : standing.total,
+      exception: standing.base !== limits.signedIn,
+      extra: standing.noLimit || standing.total > standing.base,
+      windowHours: limits.windowHours,
+    },
     runsToday: { used: today, max: brickLimits.runsPerDay },
     waiting,
     moreWaiting: everyWait.length - waiting.length,

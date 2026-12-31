@@ -638,6 +638,25 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
     });
 
+    it('an over-price charge stops every action even while customer settlement is waiting', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      const key = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'pending', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: key }), { adapter: p.adapter, funds: f.funds });
+      const rowId = await runIdOf(key);
+      const stopped = await getInstantPause();
+      expect(stopped).toMatchObject({ paused: true, reason: 'price_over_top' });
+      expect(await runInstant(ask({ tool: 'TAVILY_SEARCH' }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'paused' });
+      expect(p.sent).toHaveLength(1);
+      f.state.settleOk = true;
+      await reconcileRun(rowId, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + MIN) });
+      expect(await runOf(rowId)).toMatchObject({ customerState: 'charged', customerMicros: BigInt(TOP) });
+      expect(await getInstantPause()).toEqual(stopped);
+    });
+
     it('our provider cost counts the call fee the same way measured or estimated: the table price settles at the top price, one micro more stops Instant', async () => {
       await setLimits();
       const p = fakeProvider();
@@ -1852,17 +1871,19 @@ run('the bounded Instant executor, in a real database', () => {
   describe('review findings on pausing and on what the books confirm', () => {
     afterEach(() => setInstantHooks(undefined));
 
-    it('an ask that waited for the person’s rules while Instant was paused is stopped, and holds and sends nothing', async () => {
+    it.each(['manual', 'failure_rate', 'price_over_top'])('a %s stop while the ask waited for the person’s rules holds and sends nothing and records who noticed', async (reason) => {
       await setLimits();
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       const { pauseInstant } = await import('@/lib/instant/state');
-      setInstantHooks({ beforeRun: async () => { await pauseInstant('manual', sara); return null; } });
+      await prisma.stopSeen.deleteMany({ where: { stopKey: 'instant', personId: sara } });
+      setInstantHooks({ beforeRun: async () => { await pauseInstant(reason, sara); return null; } });
       const key = callId();
       expect(await runInstant(ask({ callId: key }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'paused' });
       expect(f.funds.reserve).not.toHaveBeenCalled();
       expect(p.instant.run).not.toHaveBeenCalled();
       expect(await prisma.instantRun.count({ where: { runKey: instantRunKey(brick, key) } })).toBe(0);
+      expect(await prisma.stopSeen.count({ where: { stopKey: 'instant', personId: sara } })).toBe(1);
     });
 
     it('a duplicate of a call whose run was saved while it waited is answered with that run, not "paused"; another person’s is "not_owner"', async () => {
@@ -4248,6 +4269,17 @@ run('the bounded Instant executor, in a real database', () => {
       const after = await runOf(rowId);
       expect(after.detail).toMatchObject({ lateBatch: 1, lateToldAt: expect.any(String), lateEvidence: { status: 'success', chargeMicros: TOP - 1_000 }, adjustment: { estimatedMicros: TOP, verifiedMicros: TOP - 1_000 + FEE } });
       expect(after.providerBasis).toBe('measured');
+    });
+
+    it.each(['failed', 'success'] as const)('late %s evidence within the price cannot reopen a global stop', async (status) => {
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      const one = await released(p, f);
+      const { pauseInstant } = await import('@/lib/instant/state');
+      const stopped = await pauseInstant('price_over_top', sara);
+      await prisma.$transaction((tx) => applyLateEvidence(one.row, p.line(one.row.providerUserId, status, TOP - FEE), tx, new Date(one.at.getTime() + 60 * MIN)));
+      expect(await getInstantPause()).toEqual(stopped);
+      expect(f.left()).toBe(1_000_000);
     });
 
     it('a late charge counts the call fee before it is held against the top price: the table price stops nothing, one micro more stops Instant', async () => {

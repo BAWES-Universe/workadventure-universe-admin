@@ -1828,7 +1828,7 @@ run('goals and tasks, in a real database', () => {
       // The first Brick was last changed before its wait began; the second one since, so its account may be another one
       await prisma.bot.update({ where: { id: gsoldwait.brickId }, data: { updatedAt: at(0) } });
       await prisma.bot.update({ where: { id: gsmovedwait.brickId }, data: { updatedAt: at(2 * HOUR) } });
-      const updates = readFileSync('prisma/migrations/20261226190000_brick_item_held_again/migration.sql', 'utf8')
+      const updates = readFileSync('prisma/migrations/20270105100600_brick_item_held_again/migration.sql', 'utf8')
         .replace(/^--.*$/gm, '')
         .split(';')
         .map((one) => one.trim())
@@ -2267,14 +2267,15 @@ run('goals and tasks, in a real database', () => {
         },
         replyWindow: { findUnique: async () => (seen.push('window') as unknown, { startedAt: at(0) }) },
         meterGrant: { findMany: async () => (seen.push('extra usage') as unknown, []) },
+        limitExtra: { aggregate: async () => (seen.push('extra replies') as unknown, { _sum: { amount: BigInt(0) } }) },
         grantRule: { findMany: async () => (seen.push('own number') as unknown, []) },
       };
       // The global client must not be touched by either
-      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.botsAiUsage, 'count'), jest.spyOn(prisma.grantRule, 'findMany')];
+      const spies = [jest.spyOn(prisma, '$queryRaw'), jest.spyOn(prisma.replyWindow, 'findUnique'), jest.spyOn(prisma.meterGrant, 'findMany'), jest.spyOn(prisma.limitExtra, 'aggregate'), jest.spyOn(prisma.botsAiUsage, 'count'), jest.spyOn(prisma.grantRule, 'findMany')];
       try {
         expect(await goalsRoom(gstx.id, at(HOUR), db as never, settings)).toEqual({ ok: true });
         expect(await windowStart(`ua:person:${gstx.id}`, 5, at(HOUR), db as never)).toEqual(at(HOUR));
-        expect(seen.sort()).toEqual(['extra usage', 'own number', 'usage', 'window', 'window start']);
+        expect(seen.sort()).toEqual(['extra replies', 'extra usage', 'own number', 'usage', 'window', 'window start']);
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       } finally {
         for (const spy of spies) spy.mockRestore();

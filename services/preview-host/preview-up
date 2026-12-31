@@ -1,0 +1,67 @@
+#!/bin/sh
+# Installed only on the service host, run only by the systemd units in this directory.
+set -eu
+case "$1" in
+  artifact-clips) NET=clips; PREFIX=172.30.98; RULES=CLIPS;;
+  file-converter) NET=converter; PREFIX=172.30.97; RULES=CONVERTER;;
+  *) exit 2;;
+esac
+NAME=$1
+IP=$PREFIX.10
+BR=br-$NET
+if [ "${2:-}" = relay ]; then
+  docker network inspect coolify "$NET" >/dev/null
+  docker rm -f "$NAME-relay" >/dev/null 2>&1 || true
+  exec docker run --rm --restart no --name "$NAME-relay" --init \
+    --network "name=coolify,alias=$NAME" --network "name=$NET,ip=$PREFIX.5" \
+    --label traefik.enable=false --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --memory 128m --pids-limit 64 -v /usr/local/lib/preview-relay.py:/relay.py:ro \
+    --entrypoint python3 gotenberg/gotenberg:8.40.0 -u /relay.py "$PREFIX"
+fi
+
+# Everything the rules need is known before any rule is touched.
+[ "$NET" != clips ] || : "${PUBLIC_IPV4:?set all public IPv4 addresses of the host}"
+# Stop the previous worker before replacing its rules. No Docker restart policy. Its rules stay until it has really gone.
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+LEFT=$(docker ps -aq --filter "name=^/$NAME\$")
+[ -z "$LEFT" ] || { echo "$NAME is still there, so its rules stay as they are" >&2; exit 1; }
+modprobe br_netfilter
+sysctl -qw net.bridge.bridge-nf-call-iptables=1 net.bridge.bridge-nf-call-ip6tables=1
+if ! docker network inspect "$NET" >/dev/null 2>&1; then
+  if [ "$NET" = converter ]; then
+    docker network create --internal --subnet "$PREFIX.0/24" -o com.docker.network.bridge.name="$BR" "$NET"
+  else
+    docker network create --subnet "$PREFIX.0/24" -o com.docker.network.bridge.name="$BR" "$NET"
+  fi
+fi
+[ "$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NET")" = "$PREFIX.0/24" ]
+[ "$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$NET")" = "$BR" ]
+
+iptables -N "$RULES" 2>/dev/null || iptables -F "$RULES"
+iptables -A "$RULES" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+LOOKUP=
+if [ "$NET" = clips ]; then
+  DNS=1.1.1.1
+  # gVisor cannot use Docker's own name lookup (127.0.0.11), so the worker gets a file that names $DNS itself
+  LOOKUP="-v /usr/local/lib/preview-resolv.conf:/etc/resolv.conf:ro"
+  for protocol in udp tcp; do
+    iptables -A "$RULES" -p "$protocol" -d "$DNS" --dport 53 -j RETURN
+  done
+  for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4 $PUBLIC_IPV4; do
+    iptables -A "$RULES" -d "$net" -j DROP
+  done
+  iptables -A "$RULES" -p tcp --dport 443 -j RETURN
+else
+  [ "$(docker network inspect -f '{{.Internal}}' "$NET")" = true ]
+  DNS=127.0.0.1
+fi
+iptables -A "$RULES" -j DROP
+iptables -C DOCKER-USER -s "$IP" -j "$RULES" 2>/dev/null || iptables -I DOCKER-USER -s "$IP" -j "$RULES"
+iptables -C INPUT -s "$IP" -m conntrack --ctstate NEW -j DROP 2>/dev/null || iptables -I INPUT -s "$IP" -m conntrack --ctstate NEW -j DROP
+ip6tables -C INPUT -i "$BR" -j DROP 2>/dev/null || ip6tables -I INPUT -i "$BR" -j DROP
+ip6tables -C FORWARD -i "$BR" -j DROP 2>/dev/null || ip6tables -I FORWARD -i "$BR" -j DROP
+
+exec docker run --rm --restart no --runtime=runsc --init --name "$NAME" \
+  --network "$NET" --ip "$IP" --dns "$DNS" $LOOKUP --memory 1g --cpus 1.5 --pids-limit 512 \
+  --label traefik.enable=false --cap-drop ALL --security-opt no-new-privileges \
+  --env-file "/etc/$NAME.env" "orbit/$NAME:1"

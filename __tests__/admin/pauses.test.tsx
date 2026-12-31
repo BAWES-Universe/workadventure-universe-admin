@@ -1,100 +1,62 @@
-/** @jest-environment jsdom */
-
-import React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-
-/** Pause now (Universe AI page): the screen shows the answer of the newest thing it asked, never an older one that arrived late. */
+/**
+ * @jest-environment jsdom
+ */
+import '@testing-library/jest-dom';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import StatusPage from '@/app/admin/status/page';
 
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
-jest.mock('@/components/ui/toast', () => ({ useToast: () => ({ addToast: jest.fn() }) }));
-
-import { CapabilityPauses } from '@/app/admin/components/pauses';
-
-const rows = (computersPaused: boolean) => ({
-  capabilities: [
-    { key: 'instant', name: 'Instant Apps', paused: false, reason: null, words: null, at: null },
-    { key: 'apps', name: 'Apps', paused: false, reason: null, words: null, at: null },
-    { key: 'computers', name: 'Computers', paused: computersPaused, reason: computersPaused ? 'manual' : null, words: computersPaused ? 'Paused by the team' : null, at: null, jobsLeft: 0, machinesLeft: 0 },
-  ],
+jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replaced }));
+jest.mock('@/components/ui/toast', () => ({ useToast: () => ({ addToast }) }));
+const replaced = jest.fn();
+const addToast = jest.fn();
+const stopped = { key: 'computers', title: 'Brick computers are stopped', cause: 'Stopped by the team.', since: null, people: 0, link: null, fix: '', after: 'It stays stopped until you do.', action: 'start-again', jobsWaiting: 2 };
+const status = (stops: object[]) => ({
+  ok: true,
+  status: 200,
+  json: async () => ({ stops, working: [], checked: ['Brick computers'], missing: [], checkedAt: new Date().toISOString(), lastFullAt: null }),
 });
-const reply = (body: unknown) => ({ ok: true, status: 200, json: () => Promise.resolve(body) });
-const later = () => {
-  let resolve: (value: unknown) => void = () => undefined;
-  const promise = new Promise((done) => (resolve = done));
-  return { promise, resolve };
-};
 
-describe('the pause screen', () => {
-  beforeEach(() => fetchMock.mockReset());
+beforeEach(() => {
+  fetchMock.mockReset();
+  addToast.mockReset();
+});
 
-  it('shows the first read when nothing newer was asked', async () => {
-    fetchMock.mockResolvedValue(reply(rows(true)));
-    render(<CapabilityPauses />);
-    await waitFor(() => expect(screen.getByTestId('pause-computers').getAttribute('data-paused')).toBe('yes'));
+describe('legacy pauses on Status', () => {
+  it('shows the first read with no pause or wind-down controls', async () => {
+    fetchMock.mockResolvedValueOnce(status([stopped]));
+    render(<StatusPage />);
+    expect(await screen.findByText(stopped.title)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /pause|end them|wind down/i })).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('does not let the read after “End them now” put back what a Resume pressed meanwhile changed', async () => {
-    // Computers are paused with one job left. “End them now” asks the server, then reads again; that read is slow and will say "paused"
-    const slowRead = later();
-    let reads = 0;
-    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
-      if (url === '/api/admin/computer/wind-down') return Promise.resolve(reply({}));
-      if (init?.method === 'POST') return Promise.resolve(reply(rows(false)));
-      reads++;
-      if (reads === 1) return Promise.resolve(reply({ capabilities: rows(true).capabilities.map((row) => (row.key === 'computers' ? { ...row, jobsLeft: 1 } : row)) }));
-      return slowRead.promise;
-    });
-    render(<CapabilityPauses />);
-    await waitFor(() => expect(screen.getByTestId('pause-end-running')).toBeTruthy());
-    fireEvent.click(screen.getByText('End them now'));
-    const sheetButton = within(await screen.findByRole('dialog')).getByRole('button', { name: 'End them now' });
-    await act(async () => {
-      fireEvent.click(sheetButton);
-    });
-    await waitFor(() => expect(reads).toBe(2));
-    // The controls are back while that read is still out: the person resumes computers
-    await act(async () => {
-      fireEvent.click(screen.getByLabelText('Resume Computers'));
-    });
-    await waitFor(() => expect(screen.getByTestId('pause-computers').getAttribute('data-paused')).toBe('no'));
-    // The old read arrives last, saying paused: it is not shown
-    await act(async () => {
-      slowRead.resolve(reply(rows(true)));
-    });
-    expect(screen.getByTestId('pause-computers').getAttribute('data-paused')).toBe('no');
+  it('an earlier read cannot put a stop back after it is lifted', async () => {
+    jest.useFakeTimers();
+    try {
+      let complete!: (answer: unknown) => void;
+      fetchMock.mockResolvedValueOnce(status([stopped])).mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; })).mockResolvedValueOnce(status([]));
+      render(<StatusPage />);
+      const start = await screen.findByRole('button', { name: 'Start again' });
+      await act(() => jest.advanceTimersByTimeAsync(30_000));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      fireEvent.click(start);
+      expect(await screen.findByText('No problems found')).toBeVisible();
+      await act(async () => complete(status([stopped])));
+      expect(screen.queryByText(stopped.title)).not.toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
-  it('reads again when a Resume fails after “End them now”, so the screen is not left with the ended job and its button', async () => {
-    const slowRead = later();
-    let reads = 0;
-    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
-      if (url === '/api/admin/computer/wind-down') return Promise.resolve(reply({}));
-      // The Resume never reaches the server
-      if (init?.method === 'POST') return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'That didn’t work. Try again.' }) });
-      reads++;
-      if (reads === 1) return Promise.resolve(reply({ capabilities: rows(true).capabilities.map((row) => (row.key === 'computers' ? { ...row, jobsLeft: 1 } : row)) }));
-      // The read after “End them now” is slow and is dropped when the Resume is sent; the read after the failed Resume says the job is over
-      if (reads === 2) return slowRead.promise;
-      return Promise.resolve(reply(rows(true)));
-    });
-    render(<CapabilityPauses />);
-    await waitFor(() => expect(screen.getByTestId('pause-end-running')).toBeTruthy());
-    fireEvent.click(screen.getByText('End them now'));
-    const sheetButton = within(await screen.findByRole('dialog')).getByRole('button', { name: 'End them now' });
-    await act(async () => {
-      fireEvent.click(sheetButton);
-    });
-    await waitFor(() => expect(reads).toBe(2));
-    await act(async () => {
-      fireEvent.click(screen.getByLabelText('Resume Computers'));
-    });
-    await waitFor(() => expect(reads).toBe(3));
-    await waitFor(() => expect(screen.queryByTestId('pause-end-running')).toBeNull());
-    // The dropped read arrives last and changes nothing
-    await act(async () => {
-      slowRead.resolve(reply({ capabilities: rows(true).capabilities.map((row) => (row.key === 'computers' ? { ...row, jobsLeft: 1 } : row)) }));
-    });
-    expect(screen.queryByTestId('pause-end-running')).toBeNull();
+  it('reads again on a failed restart so a completed change does not leave a stale button', async () => {
+    fetchMock.mockResolvedValueOnce(status([stopped])).mockRejectedValueOnce(new Error('lost reply')).mockResolvedValueOnce(status([]));
+    render(<StatusPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Start again' }));
+    await waitFor(() => expect(screen.getByText('No problems found')).toBeVisible());
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: 'POST', body: JSON.stringify({ key: 'computers', action: 'start-again' }) });
+    expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ variant: 'error' }));
   });
 });

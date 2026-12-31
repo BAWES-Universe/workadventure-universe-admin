@@ -13,6 +13,7 @@ import { noModelWorks } from '@/lib/ai-key-model-list';
 import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
 import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
+import { extraFor } from '@/lib/limit-extras';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
@@ -48,7 +49,7 @@ export const ITEM_STATES = ['on', 'paused', 'done', 'deleted'] as const;
 export type ItemState = (typeof ITEM_STATES)[number];
 
 /** Times a run that was claimed but never reported is handed out again (with the same run id) before it counts as failed. */
-const MAX_TRIES = 3;
+export const MAX_TRIES = 3;
 const MINUTE = 60 * 1000;
 /** Inside the scheduler only, never a setting: a run this far behind its time is told as late. */
 const LATE_GRACE = 15 * MINUTE;
@@ -821,13 +822,24 @@ export const placesHeld = (ownerId: string, since: Date, now: Date, ownRunId = '
         JOIN "bots" b ON b."id" = i."bot_id"
         WHERE r."state" = 'claimed' AND r."lease_until" > ${now} AND r."id" <> ${ownRunId}
           AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND ${holdsOnUniverse}
-          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, since)}))`;
+          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, since)}))
+      -- Count a card only after admission, and also once it was stopped with a call still running. Use the actual route,
+      -- including an existing fallback to Universe AI, and only this attempt's own usage may release its place.
+      + (SELECT count(*) FROM "brick_work_cards" c
+          WHERE c."owner_id" = ${ownerId} AND c."held_until" > ${now} AND c."id" <> ${ownRunId}
+            AND c."admitted"->(c."attempts"::text)->>'source' IN ('universe-ai', 'provider')
+            -- Held until the call it was last let make is reported: one more counted call of this try than it had then
+            AND (SELECT count(*) FROM "bots_ai_usage" a WHERE a."brick_run_id" = c."id" AND a."bot_id" = c."to_id"
+              AND starts_with(a."report_key", 'w' || c."attempts"::text || '-')
+              AND a."channel" = 'task' AND ${countedUsage(ownerId, since)}) <= COALESCE((c."admitted"->>'reported')::int, 0))`;
 
 /** Where a person's goals and tasks stand in the running window: the one calculation that both holds a run and says why on the Usage page. */
 export interface GoalsStanding {
   /** A super admin gave extra usage with no personal limit: nothing is held, and no total or share applies. */
   noLimit: boolean;
-  /** The replies of one window that goals work their share out of: the usual amount, times any extra running. */
+  /** Replies per window after a personal exception, before any temporary extras. */
+  base: number;
+  /** A multiple of that amount, plus any explicit replies given on the People page. */
   total: number;
   /** The part of goals and tasks, as a percent of the total (the Limits row), and the steps that comes to. */
   percent: number;
@@ -911,21 +923,23 @@ function noticeWaits(cadence: Cadence | null, timeZone: string, now: Date, retry
  */
 export async function goalsStanding(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings, holdOnly = false, ownRunId = ''): Promise<GoalsStanding> {
   // A caller inside a transaction passes it, and the settings it has already read, so nothing here takes another connection from the pool
-  const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([
+  const [{ signedIn, windowHours }, { goalsShare }, extra, more] = await Promise.all([
     settings ?? getUniverseAiReplyLimits(),
     settings ?? getBrickLimits(),
     runningExtra(ownerId, now, db),
+    extraFor(ownerId, 'replies', now, db),
   ]);
   // Extra usage a super admin gave (game #1999) raises the person's window while it runs, a multiple of the usual or no limit, so goals and
   // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held. With no limit there
   // is no total or share, and what was used is still counted, as it is shown beside the runs
   const noLimit = !!extra?.noLimit;
-  const total = noLimit ? 0 : (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1);
+  const base = noLimit && holdOnly ? 0 : await repliesPerWindowFor(ownerId, signedIn, now, db);
+  const total = noLimit ? 0 : base * (extra?.multiplier ?? 1) + more;
   // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
   const none = !noLimit && total <= 0;
   const lookAgainAt = new Date(now.getTime() + windowHours * 60 * MINUTE);
   const share = noLimit || none ? 0 : Math.max(1, Math.floor((total * goalsShare) / 100));
-  const idle = { noLimit, windowStart: null, resumesAt: none ? lookAgainAt : null, chat: 0, tasks: 0, inFlight: 0, hold: none ? ('window_full' as const) : null, ...(none ? { noUsage: true as const } : {}) };
+  const idle = { noLimit, base, windowStart: null, resumesAt: none ? lookAgainAt : null, chat: 0, tasks: 0, inFlight: 0, hold: none ? ('window_full' as const) : null, ...(none ? { noUsage: true as const } : {}) };
   // With no limit nothing is ever held, so a caller that only asks whether to hold reads no figures: a failed read can't stop such a run
   if (holdOnly && (noLimit || none)) return { total, percent: goalsShare, share, ...idle };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
@@ -947,11 +961,14 @@ export async function goalsStanding(ownerId: string, now: Date = new Date(), db:
   const inFlight = Number(rows[0]?.in_flight ?? 0);
   const byTasks = tasks - Number(rows[0]?.own_tasks ?? 0) + inFlight;
   const hold: GoalsHold | null = noLimit ? null : counted + inFlight >= total ? 'window_full' : byTasks >= share ? 'share_full' : null;
-  return { noLimit, total, percent: goalsShare, share, windowStart: window.startedAt, resumesAt: none ? lookAgainAt : ends, chat: counted - tasks, tasks, inFlight, hold, ...(none ? { noUsage: true as const } : {}) };
+  return { noLimit, base, total, percent: goalsShare, share, windowStart: window.startedAt, resumesAt: none ? lookAgainAt : ends, chat: counted - tasks, tasks, inFlight, hold, ...(none ? { noUsage: true as const } : {}) };
 }
 
-/** No room, and until when. `noUsage`: the person's number of replies is none, so there is no time it carries on. */
-export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: true };
+/**
+ * No room, and until when. `noUsage`: the person's number of replies is none, so there is no time it carries on. `whole`: their replies
+ * as a whole are used up, so live chat is held too; without it only the share goals and tasks may use is.
+ */
+export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: true; whole?: true };
 
 /**
  * Whether a watch, briefing or goal of this person may use their Universe AI now (game #2002). A model run on Universe AI is usage of
@@ -961,7 +978,7 @@ export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: t
  */
 export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings, ownRunId = ''): Promise<GoalsRoom> {
   const { hold, resumesAt, noUsage } = await goalsStanding(ownerId, now, db, settings, true, ownRunId);
-  return hold && resumesAt ? { ok: false, resumesAt, ...(noUsage ? { noUsage } : {}) } : { ok: true };
+  return hold && resumesAt ? { ok: false, resumesAt, ...(noUsage ? { noUsage } : {}), ...(hold === 'window_full' ? { whole: true as const } : {}) } : { ok: true };
 }
 
 /**
@@ -1038,16 +1055,15 @@ export async function dayRunFreeAt(ownerId: string, now: Date, runsPerDay: numbe
 /** What a held notice says in figures, from the same calculation that holds the run; undefined when nothing holds now or it can't be read. */
 async function heldFacts(ownerId: string, now: Date): Promise<HeldFacts | undefined> {
   try {
-    const [standing, { signedIn }, extra, { runsPerDay }] = await Promise.all([goalsStanding(ownerId, now), getUniverseAiReplyLimits(), runningExtra(ownerId, now), getBrickLimits()]);
+    const [standing, { runsPerDay }] = await Promise.all([goalsStanding(ownerId, now), getBrickLimits()]);
     // With no usage at all the notice says that, and there is no time or share to show
     if (standing.noUsage) return undefined;
     const usageAt = standing.hold ? standing.resumesAt : null;
     const freeAt = await dayRunFreeAt(ownerId, now, runsPerDay);
     const later = freeAt && (!usageAt || freeAt > usageAt) ? freeAt : usageAt;
     if (!later) return undefined;
-    const perWindow = (await repliesPerWindowFor(ownerId, signedIn, now)) * (extra?.multiplier ?? 1);
     // With extra usage that has no limit there is no number of replies to name
-    const chatLeft = standing.noLimit ? 0 : Math.max(0, perWindow - standing.chat - standing.tasks);
+    const chatLeft = standing.noLimit ? 0 : Math.max(0, standing.total - standing.chat - standing.tasks);
     const eligibleAt = later.toISOString();
     if (standing.hold && usageAt) return { reason: standing.hold, used: standing.tasks, share: standing.share, held: standing.inFlight, chatLeft, eligibleAt };
     return { reason: 'day_full', used: runsPerDay, share: runsPerDay, held: 0, chatLeft, eligibleAt };

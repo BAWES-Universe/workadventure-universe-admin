@@ -87,6 +87,7 @@ run('goals and tasks on the Usage page', () => {
     expect(now.runs.reduce((sum, one) => sum + one.steps, 0) + now.split.chat).toBe(now.split.chat + now.split.tasks);
     // The same answer the run check gives
     expect((await goalsRoom(omar.id)).ok).toBe(false);
+    expect(await goalsRoom(omar.id)).not.toHaveProperty('whole');
   });
 
   it('still counts what the window used under a grant with no limit, so the figures add up with the runs', async () => {
@@ -119,6 +120,7 @@ run('goals and tasks on the Usage page', () => {
     await replies(lina, total);
     const now = await goalUsage(lina.id);
     expect(now.state).toBe('window_full');
+    expect(await goalsRoom(lina.id)).toMatchObject({ ok: false, whole: true });
     expect(now.waiting.map((one) => one.reason)).toEqual(['window_full']);
   });
 
@@ -214,6 +216,21 @@ run('goals and tasks on the Usage page', () => {
     await prisma.botsAiProvider.create({ data: { providerId: `yara-${tag}`, name: `Yara ${tag}`, type: 'openai', enabled: true, model: 'own-model', ownerId: yara.id } });
     await prisma.bot.update({ where: { id: other.id }, data: { aiProviderRef: `yara-${tag}` } });
     expect((await goalUsage(yara.id)).waiting.map((one) => [one.itemId, one.reason])).toEqual([[mine.id, 'needs_go_on'], [waits.id, 'window_full']]);
+    // Even a full page of earlier scheduled work must leave space for Go on. Calls on that account use none of this window.
+    await replies(yara, 2, { botId: other.id, providerId: `yara-${tag}`, keyOwnerId: yara.id, channel: 'task' });
+    await prisma.brickItem.createMany({
+      data: Array.from({ length: 50 }, () => ({ ownerId: yara.id, botId: yara.brickId, kind: 'schedule' as const, words: 'News', cadence: { type: 'every', minutes: 60 }, timeZone: 'Asia/Kuwait', nextDueAt: new Date(Date.now() - 60_000) })),
+    });
+    try {
+      const goals = (await memberUsage(yara.id)).goals;
+      if (!goals || !('state' in goals)) throw new Error('Missing goals usage');
+      expect(goals).toMatchObject({ moreWaiting: 2, split: { chat: total, tasks: 0, inFlight: 0 } });
+      expect(goals.waiting).toHaveLength(50);
+      expect(goals.waiting[0]).toMatchObject({ itemId: mine.id, reason: 'needs_go_on', eligibleAt: null, goOn: { key: `yara-${tag}` } });
+      expect(goals.waiting.slice(1).every((entry) => entry.reason === 'window_full')).toBe(true);
+    } finally {
+      await prisma.brickItem.deleteMany({ where: { ownerId: yara.id, kind: 'schedule' } });
+    }
   });
 
   it('goes on with what waits when the person says so and the Brick can run it, as the one run that was put off', async () => {
@@ -237,6 +254,7 @@ run('goals and tasks on the Usage page', () => {
     const { runs } = await claimWork(new Date(), 500);
     expect(runs.filter((one) => one.itemId === held.id)).toHaveLength(1);
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: held.id } })).toMatchObject({ heldSince: null });
+    expect(await goalUsage(dana.id)).toMatchObject({ split: { chat: total, tasks: 0, inFlight: 0 }, runsToday: { used: 0 }, runs: [] });
   });
 
   it('does not call a server key the person’s own', async () => {

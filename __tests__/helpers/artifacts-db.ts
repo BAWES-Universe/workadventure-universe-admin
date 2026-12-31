@@ -11,6 +11,8 @@ type Row = Record<string, any>;
 export const db = {
   users: [] as Row[],
   bots: [] as Row[],
+  /** user_preferences rows. */
+  preferences: [] as Row[],
   artifacts: [] as Row[],
   versions: [] as Row[],
   /** The bucket: key to text (or bytes, for media). */
@@ -40,6 +42,7 @@ export const db = {
   reset() {
     this.settings.clear();
     this.users.length = 0;
+    this.preferences.length = 0;
     this.bots.length = 0;
     this.artifacts.length = 0;
     this.versions.length = 0;
@@ -64,7 +67,7 @@ export function addUser(id: string, extra: Row = {}) {
   return user;
 }
 
-export function addBot(id: string, name = 'Scout') {
+export function addBot(id: string, name = 'Brick') {
   db.bots.push({ id, name });
 }
 
@@ -106,6 +109,7 @@ function matches(row: Row, where: Row): boolean {
     if (key === 'OR') return (expected as Row[]).some((cond) => matches(row, cond));
     if (key === 'AND') return (expected as Row[]).every((cond) => matches(row, cond));
     if (expected !== null && typeof expected === 'object' && !(expected instanceof Date)) {
+      if ('equals' in expected) return JSON.stringify(row[key]) === JSON.stringify(expected.equals);
       if ('lte' in expected) return row[key] !== null && row[key] <= expected.lte;
       if ('gt' in expected) return row[key] !== null && row[key] > expected.gt;
       if ('not' in expected) return row[key] !== expected.not;
@@ -135,7 +139,12 @@ function createVersion(data: Row) {
 }
 
 const client: Row = {
+  discoverMaker: { findMany: async () => [] },
+  userPreference: {
+    findMany: async ({ where }: Row) => db.preferences.filter((row) => where.userId.in.includes(row.userId) && row.key === where.key),
+  },
   user: {
+    findMany: async ({ where }: Row) => db.users.filter((user) => where.id.in.includes(user.id) && user.isGuest === where.isGuest),
     findFirst: async ({ where }: Row) => db.users.find((user) => where.OR.some((cond: Row) => cond.uuid === user.uuid || cond.email === user.email)) ?? null,
   },
   bot: { findUnique: async ({ where }: Row) => db.bots.find((bot) => bot.id === where.id) ?? null },

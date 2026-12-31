@@ -15,7 +15,7 @@ export async function OPTIONS(request: NextRequest) {
 
 /**
  * GET /api/room-card?path=/@/universe/world/room - the card of a room link, as the caller may see it. Asked by the game.
- *   { status: 'open', room, world, universe, pictureUrl }  they may enter it
+ *   { status: 'open', room, world, universe, pictureUrl, mapUrl }  they may enter it
  *   { status: 'unavailable' }  no such room, or they may not enter it (the two look the same)
  *   { status: 'sign_in' }      the same, asked without signing in
  * Without an Authorization header the caller is a guest, who is given public rooms only.
