@@ -11,6 +11,9 @@ import { penName } from './discover-credit';
 import { shownName } from './shown-name';
 import { NOT_SYSTEM_USER, NOT_SYSTEM_USER_SQL } from './system-user';
 import { webLinks } from './web-links';
+import { NAME_ON_PAGES_KEY } from './people-settings';
+import { bricksSeenBy } from './brick-seen';
+import { yoursFor, YOURS_PAGE } from './discover-yours';
 
 // github.com/shinnn/github-username-regex documents GitHub's single internal
 // hyphens and 39-character maximum. Reserve routes and service roles following
@@ -32,6 +35,7 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('visit'), userId: id }),
   z.strictObject({ action: z.literal('preview') }),
   z.strictObject({ action: z.literal('me') }),
+  z.strictObject({ action: z.literal('yours'), offset: z.int().min(0).optional(), limit: z.int().min(1).max(YOURS_PAGE).optional(), bot: id.optional() }),
   z.strictObject({ action: z.literal('disable') }),
   // `disable`, and everything in `save` but the address, is what a game from before one profile still sends: taken, and it changes nothing
   z.strictObject({ action: z.literal('save'), handle, name: z.string().optional(), bio: z.string().optional(), enabled: z.boolean().optional() }),
@@ -206,6 +210,31 @@ async function ownPage(tx: Tx, userId: string, viewer?: Viewer) {
   }
 }
 
+/** The account behind a viewer, or null for a guest and for anyone the game could not name. */
+async function accountOf(viewer: Viewer): Promise<{ id: string } | null> {
+  try {
+    return { id: await prisma.$transaction(tx => signedIn(tx, viewer)) };
+  } catch (error) {
+    if (error instanceof GalleryError) return null;
+    throw error;
+  }
+}
+
+/**
+ * What the game adds to a page for the person looking: the maker's Bricks they may already see, and, for someone else, who to send a friend
+ * request to. The preview is what a stranger sees. The public web page asks for neither.
+ */
+async function forViewer(userId: string, preview: boolean, viewer?: Viewer) {
+  if (!viewer) return {};
+  const account = await accountOf(viewer);
+  if (!account) return {};
+  const other = !preview && account.id !== userId;
+  // A stranger: an account id no row has, so only what anyone may see is let through
+  const bricks = await bricksSeenBy(userId, preview ? '' : account.id);
+  const person = other ? (await prisma.user.findUnique({ where: { id: userId }, select: { uuid: true } }))?.uuid : undefined;
+  return { bricks, ...(person ? { person } : {}) };
+}
+
 /**
  * A page as others see it: work that is on Discover, public collections, and nothing else. Until there is something of that on it, anyone but
  * its owner is answered as for a page that does not exist, so nobody can try names to find accounts.
@@ -216,7 +245,7 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
   const { userId } = profile;
   // No open connection while the picture is read. The handle is read again after it.
   const picture = await wokaLayersFor(userId);
-  return snapshot(async tx => {
+  const shown = await snapshot(async tx => {
     const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, enabled: true } });
     if (!live || !await activeAccount(tx, userId)) unavailable();
     const { handle: address } = live;
@@ -231,8 +260,30 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
     const collections = await publicCollections(tx, { maker: userId });
     const pin = await pinFor(tx, userId, items);
     if (!items.length && !collections.length && !preview && !await ownPage(tx, userId, viewer)) unavailable();
-    return { handle: address, name, bio, links, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };
+    return { handle: address, name, bio, links, picture: picture.filter(safePicture), items: viewer && !preview ? await withStars(tx, viewer, items) : items, collections, pin };
   });
+  return { ...shown, ...await forViewer(userId, preview, viewer) };
+}
+
+/**
+ * The person's own page: their profile as it shows, whether anyone else can open it yet, and whether their name is left off the pages they
+ * share; then their Bricks and what they made (lib/discover-yours.ts).
+ */
+async function yours(userId: string, input: { offset?: number; limit?: number; bot?: string }) {
+  const picture = await wokaLayersFor(userId);
+  const head = await snapshot(async tx => {
+    const live = await tx.discoverMaker.findUnique({ where: { userId }, select: { handle: true, name: true, enabled: true } });
+    if (!live || !await activeAccount(tx, userId)) unavailable();
+    const account = await tx.user.findUnique({ where: { id: userId }, select: PROFILE });
+    const named = (await listed(tx, { maker: userId })).some(item => item.named);
+    const open = named || (await publicCollections(tx, { maker: userId })).length > 0;
+    const nameOff = (await tx.userPreference.findFirst({ where: { userId, key: NAME_ON_PAGES_KEY }, select: { value: true } }))?.value === false;
+    return {
+      handle: live.handle, name: penName(live, account?.name) ?? shownName(account?.name) ?? live.handle,
+      bio: account?.visitCard?.bio ?? '', links: webLinks(account?.visitCard?.links), picture: picture.filter(safePicture), open, nameOff,
+    };
+  });
+  return { ...head, ...await yoursFor(userId, input) };
 }
 
 export function publicMaker(value: string) {
@@ -254,8 +305,9 @@ export async function makers(viewer: Viewer, input: unknown) {
   const self = await prisma.$transaction(tx => signedIn(tx, viewer));
   // A person who has just signed in does not wait for the timer (a save writes the page itself)
   if (command.action !== 'save') await ensureMakerPage(self);
+  if (command.action === 'yours') return { yours: await yours(self, command) };
   // The preview is what a visitor sees, so it carries nobody's stars
-  if (command.action === 'preview') return { maker: await page({ userId: self }, true) };
+  if (command.action === 'preview') return { maker: await page({ userId: self }, true, viewer) };
   return prisma.$transaction(async tx => {
     const userId = await signedIn(tx, viewer);
     if (command.action === 'save') await claimAddress(tx, userId, command.handle);

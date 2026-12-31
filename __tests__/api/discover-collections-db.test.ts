@@ -1122,7 +1122,8 @@ run('Discover collections and makers', () => {
       expect(JSON.stringify(visitor)).not.toContain(field);
     }
     expect((await answer(maker({ action: 'visit', userId: author.uuid }, null))).maker).toEqual(visitor);
-    expect((await answer(maker({ action: 'preview' }, author))).maker).toEqual(visitor);
+    // The preview asked from the game also answers the Bricks a stranger would see: none here
+    expect((await answer(maker({ action: 'preview' }, author))).maker).toEqual({ ...visitor, bricks: [] });
     const render = () => makerPage(new Request('https://orbit.example.test/', { headers: { 'Accept-Language': 'ar' } }), { params: Promise.resolve({ handle: handleName }) });
     const response = await render();
     expect(response.headers.get('X-Robots-Tag')).toBe('noindex');
@@ -1533,6 +1534,62 @@ run('Discover collections and makers', () => {
     await nameSwitch(author.id, false);
     await status(404);
     expect((await answer(maker({ action: 'preview' }, author))).maker).toMatchObject({ items: [], pin: null });
+  });
+
+  it('shows a person their own Bricks and creations with where each one is, and nobody else’s', async () => {
+    const owner = await makePerson('YoursOwner');
+    const other = await makePerson('YoursOther');
+    const brick = await createBrick({ ownerId: owner.id, name: 'Scout', description: 'Plans trips', characterTextureId: 'brick-teal', chatInstructions: 'Private text', hello: 'Hi' });
+    bots.push(brick.id);
+    const listedPage = await page(owner, true, brick.id);
+    const privatePage = await page(owner, false, brick.id);
+    await page(other);
+    await choosePin(owner, listedPage, '');
+
+    const { yours } = await answer(maker({ action: 'yours' }, owner));
+    expect(yours).toMatchObject({ name: owner.name, open: true, nameOff: false, total: 2, next: null });
+    expect(yours.bricks).toEqual([expect.objectContaining({ id: brick.id, name: 'Scout', line: 'Plans trips', made: 2 })]);
+    // The pinned creation comes first
+    expect(yours.items.map((item: { id: string }) => item.id)).toEqual([listedPage, privatePage]);
+    expect(yours.items[0]).toMatchObject({ discover: { state: 'on_discover', version: 1 }, published: true, teams: [], pin: { version: 1, why: '' } });
+    expect(yours.items[1]).toMatchObject({ openScope: 'me', published: false, teams: [] });
+    expect(yours.items[1].discover).toBeUndefined();
+    expect(JSON.stringify(yours)).not.toContain('Private text');
+
+    expect((await answer(maker({ action: 'yours', limit: 1 }, owner))).yours).toMatchObject({ total: 2, next: 1, items: [{ id: listedPage }] });
+    expect((await answer(maker({ action: 'yours', limit: 1, offset: 1 }, owner))).yours).toMatchObject({ next: null, items: [{ id: privatePage }] });
+    expect((await answer(maker({ action: 'yours' }, other))).yours.items.map((item: { id: string }) => item.id)).not.toContain(privatePage);
+    await answer(maker({ action: 'yours' }, null), 404);
+
+    await nameSwitch(owner.id, false);
+    expect((await answer(maker({ action: 'yours' }, owner))).yours).toMatchObject({ open: false, nameOff: true });
+  });
+
+  it('gives a visitor in the game only the Bricks they may already see, and who to send a friend request to', async () => {
+    const owner = await makePerson('SeenOwner');
+    const visitor = await makePerson('SeenVisitor');
+    const brick = await createBrick({ ownerId: owner.id, name: 'Coach', description: 'Quiz', characterTextureId: 'brick-red', chatInstructions: 'Private text', hello: 'Hi' });
+    bots.push(brick.id);
+    await page(owner, true, brick.id);
+    const { handle: address } = await prisma.discoverMaker.findFirstOrThrow({ where: { userId: owner.id } }).catch(async () => {
+      await ensureMakerPage(owner.id);
+      return prisma.discoverMaker.findFirstOrThrow({ where: { userId: owner.id } });
+    });
+    const get = { action: 'get', handle: address };
+
+    // A Brick they have never come across and cannot reach is not there
+    const seen = (await answer(maker(get, visitor))).maker;
+    expect(seen.bricks).toEqual([]);
+    expect(seen.person).toBe(owner.uuid);
+    // The owner sees their own, and the preview is a stranger’s view with nobody to add
+    expect((await answer(maker(get, owner))).maker.bricks).toEqual([expect.objectContaining({ id: brick.id })]);
+    const preview = (await answer(maker({ action: 'preview' }, owner))).maker;
+    expect(preview.bricks).toEqual([]);
+    expect(preview.person).toBeUndefined();
+    // A guest and the public web page get neither
+    const guestView = (await answer(maker(get, null))).maker;
+    expect(guestView.person).toBeUndefined();
+    expect(guestView.bricks).toBeUndefined();
   });
 
   it('limits how many collections one member can make, but not another member or a curator', async () => {
