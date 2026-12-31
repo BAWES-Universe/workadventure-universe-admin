@@ -17,6 +17,7 @@ import { lendModels, modelFactsOf, modelSupportsVision, noModelWorks, servedMode
 import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
 import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { getServerLimits, keyReplyLimits, servedLimits, type ServedLimits } from '@/lib/bot-limits';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What the bot server gets when it asks how a bot talks to its AI, by bot id (#374). The bot's own `aiProviderRef` decides:
@@ -452,6 +453,7 @@ async function moveToUniverseAi(
       });
     } catch (error) {
       console.error('[AiKeys] Could not tell the universe owner:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/bot-ai-credentials', '[AiKeys] Could not tell the universe owner', error);
     }
   }
   const answer = await universeAi();

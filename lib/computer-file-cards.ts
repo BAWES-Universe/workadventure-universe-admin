@@ -4,6 +4,7 @@ import { getCodeJobLimits } from '@/lib/workbench/state';
 import { getOutputStore } from '@/lib/workbench/store';
 import { parseFilesList, type FileEntry, type FilesList } from '@/lib/computer-files';
 import type { ComputerProvider } from '@/lib/computer-provider';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The file card: when a computer job ends well, the files it made reach the person's chat as downloadable cards (mock v10, part 4, picture 8).
@@ -315,10 +316,12 @@ export async function handOverFiles(input: {
         handed += 1;
       } catch (error) {
         console.error('[Computer] Could not hand over a file:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/computer-file-cards', '[Computer] Could not hand over a file', error);
       }
     }
   } catch (error) {
     console.error('[Computer] Could not hand over the files of a job:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-file-cards', '[Computer] Could not hand over the files of a job', error);
   }
   return { handed, ms: Math.max(0, clock() - began) };
 }

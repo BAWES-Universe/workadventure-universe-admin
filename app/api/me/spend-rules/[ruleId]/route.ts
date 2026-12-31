@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { changeRule, endRule } from '@/lib/spend-rules';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -40,7 +39,6 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     return respond(request, { rule: changed.rule });
   } catch (error) {
     console.error('[Rules] Change failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/me/spend-rules/[ruleId]', '[Rules] Change failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
@@ -56,7 +54,6 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
     return ended.ok ? respond(request, {}, 204) : respond(request, { error: 'Rule not found' }, 404);
   } catch (error) {
     console.error('[Rules] End failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/me/spend-rules/[ruleId]', '[Rules] End failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

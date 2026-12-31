@@ -1,5 +1,6 @@
 import type { Built } from './built-address';
 import type { Prisma, PrismaClient, Room } from '@prisma/client';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Map Storage Integration
@@ -356,8 +357,10 @@ export async function createWamFile(
             await patchWamMapUrl(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, deadline - 2_000);
           } catch (error) {
             // Aside again, so that the next visit restores it and writes the selection again.
-            await moveWam(publicMapStorageUrl, wamPath, aside, apiToken).catch(moveError =>
-              console.error('A restored room map kept its old map link:', wamPath, moveError));
+            await moveWam(publicMapStorageUrl, wamPath, aside, apiToken).catch(moveError => {
+              console.error('A restored room map kept its old map link:', wamPath, moveError);
+              reportFailure('lib/map-storage', 'A restored room map kept its old map link', moveError);
+            });
             throw new WamCreationRejected(`Could not select the map of a restored room: ${String(error)}`);
           }
         }

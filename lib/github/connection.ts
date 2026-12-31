@@ -18,6 +18,7 @@ import {
   selectTargetUrl,
   type GitHubApp,
 } from '@/lib/github/app';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A person's own GitHub (game #2041): one connection per person (`source: github`), signed in through Universe's GitHub App.
@@ -242,6 +243,7 @@ async function tokenRequest(app: GitHubApp, fields: Record<string, string>, fetc
     return (await response.json()) as TokenAnswer;
   } catch (error) {
     console.error('[GitHub] Token request failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/github/connection', '[GitHub] Token request failed', error);
     return null;
   }
 }
@@ -269,6 +271,7 @@ export async function finishGitHubSignIn(state: SignInState, code: string, fetch
     const answer = await tokenRequest(app, { grant_type: 'authorization_code', code, redirect_uri: `${base}${GITHUB_CALLBACK_PATH}`, code_verifier: state.codeVerifier }, fetchImpl);
     if (!answer?.access_token) {
       console.error('[GitHub] Sign-in exchange refused:', answer?.error ?? 'no answer');
+      reportFailure('lib/github/connection', 'Sign-in exchange refused');
       return { status: 'failed' };
     }
     token = answer.access_token;
@@ -382,6 +385,7 @@ async function renewUnderLease(connectionId: string, fetchImpl: FetchLike): Prom
       } catch (error) {
         if (attempt >= 3) {
           console.error('[github] Could not keep the renewed GitHub sign-in', error);
+          reportFailure('lib/github/connection', '[github] Could not keep the renewed GitHub sign-in', error);
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 200 * attempt));

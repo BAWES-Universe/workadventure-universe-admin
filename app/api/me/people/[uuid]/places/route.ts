@@ -5,7 +5,6 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
-import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -79,7 +78,6 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return respond(request, { universes: universes.length, worlds: worlds.length, shared });
   } catch (error) {
     console.error('[People] Places failed:', error);
-    reportFailure('api/me/people/[uuid]/places', '[People] Places failed', error);
     return respond(request, { error: 'Failed to load places' }, 500);
   }
 }

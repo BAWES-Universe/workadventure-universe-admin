@@ -4,6 +4,7 @@ import { getAdapter } from '@/lib/app-adapter';
 import { duplicatesOf, fullNameKeyOf, rowFrom, type AppRowValues } from '@/lib/provider-apps/values';
 import { asksFirstApp } from '@/lib/app-actions/sort';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What this process keeps from the list (names for a typo search, the provider's word on how an App signs in) is let go once a read of the
@@ -76,6 +77,7 @@ async function readAndSave(force: boolean): Promise<RefreshOutcome> {
       raw = await readList();
     } catch (error) {
       console.error('[ProviderApps] Could not read the list of Apps:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/provider-apps/refresh', '[ProviderApps] Could not read the list of Apps', error);
       await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
       return { status: 'failed' };
     }
@@ -93,6 +95,7 @@ async function readAndSave(force: boolean): Promise<RefreshOutcome> {
     // and is read again after a short wait, never a whole day later
     if (kept === 0 && fresh.length === 0) {
       console.error('[ProviderApps] The provider listed no Apps Orbit can use and none are kept yet: nothing is saved, and the list is read again soon');
+      reportFailure('lib/provider-apps/refresh', 'The provider listed no Apps and none are kept');
       await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
       return { status: 'failed' };
     }
@@ -119,6 +122,7 @@ async function readAndSave(force: boolean): Promise<RefreshOutcome> {
     } catch (error) {
       if (error instanceof ClaimLost) {
         console.error('[ProviderApps] A read of the list ended after its claim ran out: nothing of it is written');
+        reportFailure('lib/provider-apps/refresh', '[ProviderApps] A read of the list ended after its claim ran out: nothing of it …', error);
         return { status: 'busy' };
       }
       console.error('[ProviderApps] Could not save the list of Apps:', error instanceof Error ? error.message : 'unknown');
@@ -130,6 +134,7 @@ async function readAndSave(force: boolean): Promise<RefreshOutcome> {
     return await whileClaimed();
   } catch (error) {
     console.error('[ProviderApps] The refresh stopped:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/provider-apps/refresh', '[ProviderApps] The refresh stopped', error);
     await release({ retryAfter: new Date(Date.now() + RETRY_AFTER_FAILURE_MS) });
     return { status: 'failed' };
   }
@@ -240,5 +245,6 @@ export async function ensureProviderApps(waitMs = 0): Promise<void> {
     }
   } catch (error) {
     console.error('[ProviderApps] Could not check the list of Apps:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/provider-apps/refresh', '[ProviderApps] Could not check the list of Apps', error);
   }
 }

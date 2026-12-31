@@ -36,6 +36,7 @@ import { grantsPrintIn, tellIn } from '@/lib/computer-tellings';
 import { releaseIfUnheld } from '@/lib/computer-control';
 import type { ComputerProvider as Provider } from '@/lib/computer-provider';
 import { claimCommand, claimCommandIn, commandRow, decidedOfCommand, keepFinalOutcome, keepOutcome, refuseUnder, resumeOutcomeFrom, seenCommand, settlePendingResumesIn, stretchOfCommand, type Claimed, type Command, type CommandKind, type CommandRow, type StoredOutcome } from '@/lib/computer-commands';
+import { reportFailure } from '@/lib/report-failure';
 
 /** Why a control was not done. `not_found`: not the owner's Brick, or no such job on it. `over`: the job already ended. `taken_over`: the person has the screen. `ending`: its ending is already decided. `not_paused` / `not_queued`: the job is not in the state the tap was for. `allowance` / `rule`: a resume the person's month, or a limit they set, does not let start (the job stays paused). `not_ready`: it carried on but its browser could not be settled, so the sweep is still working on it (finding 7). `started`: a Cancel that carried `expected: 'not_started'` found the job started since the person was asked: nothing was cancelled. `not_ended`: a Cancel's ending did not finish (the job is still live after its bounded tries): nothing is kept as done, the command stays pending, and the same command id asked again ends it (CodeRabbit on #1025, N11 of the d522f4b3 pass). */
 export type ControlRefusal = 'not_found' | 'over' | 'taken_over' | 'ending' | 'not_paused' | 'not_queued' | 'allowance' | 'rule' | 'not_ready' | 'command_reused' | 'not_ended' | 'started';
@@ -388,13 +389,14 @@ export async function afterPause(jobId: string, decided: PauseDecision, asked: D
   // Its sign-ins are put away for it alone, before anything else can run on the machine or it rests
   const parked = await parkProfile(botId, jobId, now, n).catch((error) => {
     console.error('[Computer] Could not put away a paused job’s browser:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-job-controls', '[Computer] Could not put away a paused job’s browser', error);
     return null;
   });
   // The mark the pause left on the machine is settled here: put away, or the live browser emptied at once. Only if neither works does the machine go on waiting, and then nothing else starts
   // on it until the sweep settles the park — a paused job's sign-ins are never handed to the next job (GPT round 6, finding 7)
-  await settlePark(botId, jobId, parked, now, n).catch((error) => console.error('[Computer] Could not settle a paused job’s browser:', error instanceof Error ? error.message : 'unknown'));
+  await settlePark(botId, jobId, parked, now, n).catch((error) => { console.error('[Computer] Could not settle a paused job’s browser:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-job-controls', '[Computer] Could not settle a paused job’s browser', error); });
   // A screen taken back: the computer goes back to Brick's once no job is left in the person's hands, exactly as when a job the person held ends (the screen link ends with it)
-  if (decided.heldScreen) await releaseIfUnheld(botId).catch((error) => console.error('[Computer] Could not take the screen back at a pause:', error instanceof Error ? error.message : 'unknown'));
+  if (decided.heldScreen) await releaseIfUnheld(botId).catch((error) => { console.error('[Computer] Could not take the screen back at a pause:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-job-controls', '[Computer] Could not take the screen back at a pause', error); });
   if (decided.turnHold) await settleTurnHold(botId);
   else await controlInternals.restIfUnheld(botId, now);
   if (options.advance !== false) await controlInternals.startNext(botId, now);
@@ -431,6 +433,7 @@ export async function bookPause(jobId: string, n: number, now: Date = new Date()
     return true;
   } catch (error) {
     console.error('[Computer] Could not write a pause’s time:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-job-controls', '[Computer] Could not write a pause’s time', error);
     return false;
   }
 }
@@ -706,7 +709,7 @@ export async function cancelJob(botId: string, ownerId: string, jobId: string, n
   // The last look found a job that started since the person was told it had not (the tries ran out on it starting): that is the refusal, not an ending that did not finish
   if (expected === 'not_started' && after && !isOver(after.status) && !notStartedYet(after)) return startedSince(botId, ownerId, under, now);
   // The parked browser is let go only once the job is over: a job that is still live (every ending lost its race) stays resumable with its saved sign-ins, and a retried Cancel drops it once the job is over (CodeRabbit on #1025, 14c4e407 pass, N8)
-  if (after && after.pauses > 0 && isOver(after.status)) await dropProfile(botId, jobId, now).catch((error) => console.error('[Computer] Could not drop a cancelled job’s browser:', error instanceof Error ? error.message : 'unknown'));
+  if (after && after.pauses > 0 && isOver(after.status)) await dropProfile(botId, jobId, now).catch((error) => { console.error('[Computer] Could not drop a cancelled job’s browser:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/computer-job-controls', '[Computer] Could not drop a cancelled job’s browser', error); });
   // The answer is kept only once the job is over: an ending that lost its race on every try (a concurrent write moved the job each time) leaves the command pending, and a retry under the same id ends it again, instead of
   // answering the stored success forever while the job still holds the machine (CodeRabbit on #1025, 53)
   // (kept only while nothing final is stored: a copy of this command that answered `started` first stays the answer, and is returned here too)

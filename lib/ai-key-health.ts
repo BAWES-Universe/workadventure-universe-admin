@@ -13,7 +13,6 @@ import { ANSWER_TRIES, answeringBeforeDown, oneModels } from '@/lib/ai-key-answe
 import { botModels } from '@/lib/ai-key-bot-models';
 import { cleanFacts, forgetKeyModels, isRefusedModel, modelFactsOf, refusedModels, lendModels, servedModel, wantedModel } from '@/lib/ai-key-model-list';
 import { answers, askModelNow, askSentModelIfDue, claimAsk, forgetTripped, markModels, modelNoticePrefix, timesTripped } from '@/lib/ai-key-model-marks';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Is a personal key working, and what do its bots do while it isn't (#374). A key is Down after two replies in a row
@@ -72,7 +71,6 @@ async function inTurn(key: KeyRow, models: string[]): Promise<string[]> {
     await prisma.$executeRaw`UPDATE "bots_ai_providers" SET "settings" = jsonb_set(COALESCE("settings", '{}')::jsonb, '{askedFrom}', to_jsonb(${(start + tries) % models.length}::int)) WHERE "provider_id" = ${key.providerId}`;
   } catch (error) {
     console.error('[AiKeys] Could not note which models were asked:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-health', '[AiKeys] Could not note which models were asked', error);
   }
   return [...models.slice(start), ...models.slice(0, start)];
 }
@@ -152,7 +150,6 @@ async function tellOwner(key: KeyRow, since: Date, reason: DownReason) {
     });
   } catch (error) {
     console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-health', '[AiKeys] Could not tell the key owner', error);
   }
 }
 
@@ -266,7 +263,6 @@ export async function markWorking(key: Pick<KeyRow, 'providerId' | 'ownerId'> & 
       await clearNotices(key.ownerId, KIND_NOTICE, noticePrefix(key.providerId));
     } catch (error) {
       console.error('[AiKeys] Could not clear the notice:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/ai-key-health', '[AiKeys] Could not clear the notice', error);
     }
   }
   return true;
@@ -1046,7 +1042,6 @@ export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRo
     if (claimed.count === 0) return key;
     const running = checkAndRecord(key, { held }).catch(async (error) => {
       console.error('[AiKeys] Recheck failed:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('lib/ai-key-health', '[AiKeys] Recheck failed', error);
       // A check that broke waits its turn like any other
       await moveCheckTime(key.providerId, held.at, new Date()).catch(() => false);
     });
@@ -1059,7 +1054,6 @@ export async function recheckIfDue(key: KeyRow, now = new Date()): Promise<KeyRo
     return (await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: KEY_SELECT })) ?? key;
   } catch (error) {
     console.error('[AiKeys] Recheck failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-health', '[AiKeys] Recheck failed', error);
     return key;
   }
 }

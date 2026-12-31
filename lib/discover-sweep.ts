@@ -1,4 +1,5 @@
 import { reconcileMissingBatch, type SweepCursor } from '@/lib/discover';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * How often Orbit finishes what a hold, a release or an older Orbit running beside it left half done (reconcileMissing: a copy still held after
@@ -46,6 +47,7 @@ export function startDiscoverSweep(run: () => Promise<unknown> = runDiscoverSwee
         await run();
       } catch (error) {
         console.error('[Discover] Sweep failed:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/discover-sweep', '[Discover] Sweep failed', error);
       } finally {
         running = false;
       }

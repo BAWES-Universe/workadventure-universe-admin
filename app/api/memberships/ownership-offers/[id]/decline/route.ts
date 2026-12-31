@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { OfferError, declineOffer } from '@/lib/ownership-offer';
-import { reportFailure } from '@/lib/report-failure';
 
 // POST /api/memberships/ownership-offers/[id]/decline - Decline the universe offered to you
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -14,7 +13,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } catch (error) {
     if (error instanceof OfferError) return NextResponse.json({ error: error.message }, { status: error.status });
     console.error('Error: decline the offer', error);
-    reportFailure('api/memberships/ownership-offers/[id]/decline', 'Error: decline the offer', error);
     return NextResponse.json({ error: 'Failed to decline the offer' }, { status: 500 });
   }
 }

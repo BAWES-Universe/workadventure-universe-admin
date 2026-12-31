@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
-import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/memberships/invitations - Get current user's pending invitations
 export async function GET(request: NextRequest) {
@@ -61,7 +60,6 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('Error fetching invitations:', error);
-    reportFailure('api/memberships/invitations', 'Error fetching invitations', error);
     return NextResponse.json(
       { error: 'Failed to fetch invitations' },
       { status: 500 }

@@ -8,6 +8,7 @@ import { isOver } from '@/lib/computer-values';
 import type { Prisma } from '@prisma/client';
 import { showJobOnScreen } from '@/lib/computer-screen-home';
 import { claimCommandIn, commandRow, keepOutcome, seenCommand, type Claimed, type Command } from '@/lib/computer-commands';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Telling a job something new after it started (computers full plan, piece 2): "use 12 March instead", "skip the hotel", or the answer to the
@@ -146,6 +147,7 @@ async function cancelTurnFor(botId: string, responseId: string): Promise<void> {
     await provider.cancelTurn(row.providerRef, responseId);
   } catch (error) {
     console.error('[Computer] Could not cancel a turn for a note:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-job-notes', '[Computer] Could not cancel a turn for a note', error);
   }
 }
 

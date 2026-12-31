@@ -4,7 +4,6 @@ import { prisma } from '@/lib/db';
 import { parsePlayUri } from '@/lib/utils';
 import { wokaTexturesForMany } from '@/lib/woka-avatar';
 import type { MemberData } from '@/types/workadventure';
-import { reportFailure } from '@/lib/report-failure';
 
 async function wokaFor(userId: string, playUri: string | null): Promise<{ id: string; url: string }[]> {
   try {
@@ -73,7 +72,6 @@ export async function GET(
     }
     
     console.error('Error in /api/members/[memberUUID]:', error);
-    reportFailure('api/members/[memberUUID]', 'Error in /api/members/[memberUUID]', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

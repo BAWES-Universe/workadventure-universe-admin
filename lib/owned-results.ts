@@ -7,6 +7,7 @@ import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes } from '@/lib/bot-limit-values';
 import { getOutputStore, outputKeyFor, type OutputStore } from '@/lib/workbench/store';
 import { sha256Hex } from '@/lib/workbench/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Results a person owns (register A43): files that a code job, and later a computer job, made. One place, so both keep them the same way.
@@ -180,6 +181,7 @@ export async function openResult(id: string, ownerId: string, store: OutputStore
     return { name: row.name, contentType: row.contentType, bytes: await store.get(row.storageKey) };
   } catch (error) {
     console.error('[Results] A kept file could not be opened:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/owned-results', '[Results] A kept file could not be opened', error);
     return null;
   }
 }

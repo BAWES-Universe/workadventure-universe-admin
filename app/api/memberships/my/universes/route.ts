@@ -4,7 +4,6 @@ import { getSessionUser } from '@/lib/auth-session';
 import { hiddenSystemOwnerId } from '@/lib/system-user';
 import { memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeWorld } from '@/lib/room-visibility';
-import { reportFailure } from '@/lib/report-failure';
 
 export const dynamic = 'force-dynamic';
 
@@ -87,7 +86,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ universes: memberships });
   } catch (error) {
     console.error('Error fetching universe memberships:', error);
-    reportFailure('api/memberships/my/universes', 'Error fetching universe memberships', error);
     return NextResponse.json({ error: 'Failed to fetch memberships' }, { status: 500 });
   }
 }

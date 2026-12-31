@@ -9,7 +9,6 @@ import { editSavedKey } from '@/lib/ai-key-edit';
 import { forgetKeyModels } from '@/lib/ai-key-model-list';
 import { checkReplyLimits, readReplyLimits, replyLimitsProblem } from '@/lib/bot-limit-values';
 import type { Prisma } from '@prisma/client';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -91,7 +90,6 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     return respond(request, { status: 'saved', ...(isIfDown(input.ifDown) ? { ifDown: input.ifDown } : {}), ...(name !== undefined ? { name } : {}), ...(savedLimits ? { limits: savedLimits } : {}) });
   } catch (error) {
     console.error('[AiKeys] Save failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/me/ai-keys/[id]', '[AiKeys] Save failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
@@ -116,12 +114,10 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
       await clearDownNotice(user.id, id);
     } catch (error) {
       console.error('[AiKeys] Could not clear the notice of the revoked key:', error instanceof Error ? error.message : 'unknown');
-      reportFailure('api/me/ai-keys/[id]', '[AiKeys] Could not clear the notice of the revoked key', error);
     }
     return respond(request, { status: 'revoked', moved: moved.count });
   } catch (error) {
     console.error('[AiKeys] Revoke failed:', error);
-    reportFailure('api/me/ai-keys/[id]', '[AiKeys] Revoke failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

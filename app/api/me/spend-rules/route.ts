@@ -2,7 +2,6 @@ import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { listRules } from '@/lib/spend-rules';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -24,7 +23,6 @@ export async function GET(request: NextRequest) {
     return respond(request, { rules: await listRules(user.id) });
   } catch (error) {
     console.error('[Rules] List failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/me/spend-rules', '[Rules] List failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

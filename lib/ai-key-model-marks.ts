@@ -10,7 +10,6 @@ import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { keyConfigWhere } from '@/lib/ai-key-refusals';
 import { noteAnswered } from '@/lib/ai-key-answered';
 import { addNotice, clearNotices } from '@/lib/notices';
-import { reportFailure } from '@/lib/report-failure';
 
 /** Writing which of a key's models work, and asking a refused one again (lib/ai-key-model-list.ts says what is kept). */
 
@@ -128,7 +127,6 @@ export async function tellStillMarked(key: MarkedKey, model: string, { stuck = f
     if (!open) await tellOwner(key.ownerId, key, [id], [], `${stamp}:again`, [], stuck);
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not update the model notice (still marked)', error);
   }
 }
 
@@ -219,7 +217,6 @@ async function tellOwner(ownerId: string, key: MarkedKey, added: string[], back:
     }
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not update the model notice', error);
   }
 }
 
@@ -245,7 +242,6 @@ export async function refreshStoppedNotices(ownerId: string): Promise<void> {
     }
   } catch (error) {
     console.error('[AiKeys] Could not update the model notice:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not update the model notice (stopped notices)', error);
   }
 }
 
@@ -363,7 +359,6 @@ export async function askRefusedModelsIfDue(key: MarkedKey & { model?: string | 
     }
   } catch (error) {
     console.error('[AiKeys] Could not ask a refused model again:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-marks', '[AiKeys] Could not ask a refused model again', error);
   }
 }
 

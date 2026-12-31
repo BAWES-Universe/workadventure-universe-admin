@@ -11,7 +11,6 @@ import { markModels, tellStillMarked } from '@/lib/ai-key-model-marks';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { clearBrickRefusals, keyConfigOf, keyConfigStillCurrent, lockKeysOfRun, replaceCheckModelFollowing, type FollowingBrick } from '@/lib/ai-key-refusals';
 import { noteAnswered } from '@/lib/ai-key-answered';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * A provider stopped offering the model one bot replies with (#575). That says nothing about the key's other models, so the
@@ -237,7 +236,6 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
             });
           } catch (error) {
             console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-            reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner (a model is gone)', error);
           }
         }
         return true;
@@ -265,7 +263,6 @@ async function decide(key: KeyForModels & { ownerId: string | null; name: string
           });
         } catch (error) {
           console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-          reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner (no allowed model left)', error);
         }
       }
       return true;
@@ -315,7 +312,6 @@ async function tellBrickMoved(
     });
   } catch (error) {
     console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-gone', '[AiKeys] Could not tell the key owner (a Brick was moved)', error);
   }
 }
 

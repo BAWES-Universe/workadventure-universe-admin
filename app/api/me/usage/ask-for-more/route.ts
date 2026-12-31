@@ -2,7 +2,6 @@ import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { requestExtraUsage } from '@/lib/meter-ask';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -45,7 +44,6 @@ export async function POST(request: NextRequest) {
     return respond(request, { asked: true, created: result.created, askedAt: result.askedAt }, result.created ? 201 : 200);
   } catch {
     console.error('[Usage] Ask for more failed');
-    reportFailure('api/me/usage/ask-for-more', '[Usage] Ask for more failed');
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

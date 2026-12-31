@@ -8,7 +8,7 @@ import { artifactFiles, type ArtifactFiles } from '@/lib/artifact-storage';
 import { ensurePicture, PICTURE_KEY, pictureKeyFor } from '@/lib/artifact-picture';
 import { ancestorsOfLocked, discoverStatus, reconcileDiscover, retireDiscoverOf, setOnDiscover, type DiscoverInput, type DiscoverStatus } from '@/lib/discover';
 import { retryOnDeadlock } from '@/lib/deadlock';
-import { shownPeople } from '@/lib/discover-credit';
+import { pageOwners } from '@/lib/discover-credit';
 import { observeCommit } from '@/lib/artifact-analytics/observation';
 import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-publishing/record';
 import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
@@ -75,6 +75,7 @@ import {
   sameHash,
 } from '@/lib/artifact-pass';
 import { withLinkOpener } from '@/lib/page-links';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Live artifacts (game #1422, Orbit #622): the list of what bots made for people, the versions of each, and who may
@@ -147,10 +148,6 @@ export interface ArtifactView {
   version: number;
   openScope: string;
   changeScope: string;
-  /** Whether the page its link opens names the owner beside the Brick (the owner's choice in Share). */
-  nameOnLink: boolean | null;
-  /** Told to its owner alone, on opening: the name that link would show beside the Brick, or null when none may be shown. */
-  linkName?: string | null;
   /** The kind of chat it was made in; a copy has none. */
   chatKind: string | null;
   copiedFromId: string | null;
@@ -239,7 +236,6 @@ function viewOf(artifact: ArtifactRow, shown?: Shown): ArtifactView {
     version: shown?.pinned ? shown.number : artifact.latestVersion,
     openScope: artifact.openScope,
     changeScope: artifact.changeScope,
-    nameOnLink: artifact.nameOnLink,
     chatKind: artifact.chatKind,
     copiedFromId: artifact.copiedFromId,
     createdAt: artifact.createdAt.toISOString(),
@@ -262,9 +258,19 @@ export interface MediaView {
  * A view as someone outside reads it (not the owner, not in the chat: they see only what was published): the person is named
  * only as the link would name them. A guest's page has no owner and stays as it is.
  */
-async function asSeenBy<T extends ArtifactView>(view: T, artifact: Pick<ArtifactRow, 'ownerId' | 'chatRef' | 'openScope' | 'nameOnLink'>, asker: Asker): Promise<T> {
+async function asSeenBy<T extends ArtifactView>(view: T, artifact: Pick<ArtifactRow, 'ownerId' | 'chatRef' | 'openScope'>, asker: Asker): Promise<T> {
   if (!artifact.ownerId || !seesPublishedOnly(artifact, asker)) return view;
-  return { ...view, owner: { name: await nameShownByLink(artifact) } };
+  return { ...view, owner: { name: await nameShownByLink(artifact.ownerId) } };
+}
+
+/** `asSeenBy` for a page of a list: the owners' names are read once for all of it. */
+async function allAsSeenBy<T extends ArtifactView>(listed: { artifact: ArtifactRow; view: T }[], asker: Asker): Promise<T[]> {
+  const outside = (artifact: ArtifactRow) => (artifact.ownerId && seesPublishedOnly(artifact, asker) ? artifact.ownerId : null);
+  const names = await pageOwners(prisma, listed.flatMap(({ artifact }) => outside(artifact) ?? []));
+  return listed.map(({ artifact, view }) => {
+    const ownerId = outside(artifact);
+    return ownerId ? { ...view, owner: { name: names.get(ownerId) ?? null } } : view;
+  });
 }
 
 export interface VersionView {
@@ -527,7 +533,7 @@ export async function storing<T>(
   // Written down first: if this cannot be, nothing has been stored and nothing is left behind
   if (team) await prisma.libraryPendingFile.createMany({ data: keys.map((key) => ({ key, notBefore: new Date(Date.now() + UNKNOWN_OUTCOME_WAIT_MS) })), skipDuplicates: true });
   // A row left behind costs nothing: the pass that removes old files finds a file a version names and drops the row
-  const unlist = () => (team ? prisma.libraryPendingFile.deleteMany({ where: { key: { in: keys } } }).then(() => undefined, (listing: unknown) => console.error('Could not clear the list of a team copy’s new files:', fileTag(fileKey), failureCode(listing))) : Promise.resolve());
+  const unlist = () => (team ? prisma.libraryPendingFile.deleteMany({ where: { key: { in: keys } } }).then(() => undefined, (listing: unknown) => { console.error('Could not clear the list of a team copy’s new files:', fileTag(fileKey), failureCode(listing)); reportFailure('lib/artifact-service', 'Could not clear the list of a team copy’s new files', listing); }) : Promise.resolve());
   let writing = false;
   let done: T;
   try {
@@ -556,6 +562,7 @@ export async function storing<T>(
         // Nobody can tell yet: the files stay, and their rows (written before anything was stored) bring them back to be looked at after
         // UNKNOWN_OUTCOME_WAIT_MS, when a write that was going to land has landed
         console.error('Could not tell whether a write landed, so its files are kept for now:', fileTag(fileKey));
+        reportFailure('lib/artifact-service', 'Could not tell whether a write landed, so its files are kept for now');
       }
       if (landed === true) await unlist();
       // The write landed, or nobody can tell: the files stay
@@ -569,7 +576,7 @@ export async function storing<T>(
       if (!neverNamed || team) return;
       await prisma.artifactRetiredFile
         .createMany({ data: keys.map((key) => ({ key })), skipDuplicates: true })
-        .catch((listing: unknown) => console.error('Could not list files that no write names:', fileTag(fileKey), failureCode(listing)));
+        .catch((listing: unknown) => { console.error('Could not list files that no write names:', fileTag(fileKey), failureCode(listing)); reportFailure('lib/artifact-service', 'Could not list files that no write names', listing); });
     });
     if (removed) await unlist();
     throw error;
@@ -626,7 +633,7 @@ export async function makeArtifact(input: MakeInput, ctx: Context = defaultConte
       include: { ...ARTIFACT_INCLUDE, versions: true },
     }),
   );
-  await pruneExpired(ctx).catch((error) => console.error('Could not clear expired artifacts:', error));
+  await pruneExpired(ctx).catch((error) => { console.error('Could not clear expired artifacts:', error); reportFailure('lib/artifact-service', 'Could not clear expired artifacts', error); });
   return { artifact: viewOf(artifact), version: botVersionView(artifact.versions[0]), hidden };
 }
 
@@ -848,7 +855,7 @@ async function changeInACopy(
       });
     }),
   );
-  await pruneExpired(ctx).catch((error) => console.error('Could not clear expired artifacts:', error));
+  await pruneExpired(ctx).catch((error) => { console.error('Could not clear expired artifacts:', error); reportFailure('lib/artifact-service', 'Could not clear expired artifacts', error); });
   return { artifact: viewOf(created), version: botVersionView(created.versions[0]), hidden: call.hidden };
 }
 
@@ -954,8 +961,6 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   // Only its owner gets this far with a private one: the address is theirs, for this opening
   const pass = isJustYou(artifact) && who.userId ? await issuePass(artifact, who.userId, now) : null;
   const view = await asSeenBy(viewOf(artifact, shown), artifact, who);
-  // So Share can quote the very line the link will show, before anything is published
-  if (isOwner(artifact, who)) view.linkName = await publicName(artifact.ownerId);
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
   return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
@@ -1039,7 +1044,6 @@ async function keepShown(tx: Prisma.TransactionClient, artifact: ArtifactRow): P
 export interface SharingInput {
   openScope?: unknown;
   changeScope?: unknown;
-  nameOnLink?: unknown;
 }
 
 export async function setSharing(id: string, viewer: Viewer, input: SharingInput, ctx: Context = defaultContext()): Promise<{ artifact: ArtifactView }> {
@@ -1049,7 +1053,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     const who = await whoIsLooking(artifact, viewer);
     requireOpen(artifact, who, now);
     requireOwner(artifact, who);
-    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean; nameOnLink?: boolean; updatedAt?: Date } = {};
+    const data: { openScope?: OpenScope; changeScope?: ChangeScope; followsLatest?: boolean; updatedAt?: Date } = {};
     if (input.openScope !== undefined) {
       if (!isOneOf(OPEN_SCOPES, input.openScope)) throw new ArtifactError('invalid_open_scope', 422, 'Who can open it is me, chat, link or public.');
       data.openScope = input.openScope;
@@ -1060,18 +1064,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       if (!isOneOf(CHANGE_SCOPES, input.changeScope)) throw new ArtifactError('invalid_change_scope', 422, 'Who can ask for changes is owner or openers.');
       data.changeScope = input.changeScope;
     }
-    if (input.nameOnLink !== undefined) {
-      if (typeof input.nameOnLink !== 'boolean') throw new ArtifactError('invalid_name_on_link', 422, 'Whether the link shows your name is true or false.');
-      // Sent along with sharing it by link, the choice is the offer of a window that shows the switch: it stands only
-      // while there is no choice yet and the link is not open already. A window left behind cannot undo what was chosen since.
-      // Nor for a page published before: its link was public and shows again at once, so its owner turns the name on.
-      const offer = data.openScope !== undefined && isOpenByLink({ openScope: data.openScope });
-      const neverPublic = !isOpenByLink(artifact) && artifact.publishedVersion === null;
-      if (!offer || (artifact.nameOnLink === null && neverPublic)) data.nameOnLink = input.nameOnLink;
-    }
-    // A link that was open without a choice showed no name: closing it keeps it that way when it is opened again
-    if (artifact.nameOnLink === null && isOpenByLink(artifact) && data.openScope !== undefined && !isOpenByLink({ openScope: data.openScope })) data.nameOnLink = false;
-    if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or whether the link shows your name.');
+    if (Object.keys(data).length === 0) throw new ArtifactError('nothing_to_change', 422, 'Send who can open it, who can ask for changes, or both.');
     // What this request wrote, as read with the write's own condition (the write below lands only on the openScope read here)
     const wrote = () => observeCommit(artifact.id, {
       kind: 'share', version: artifact.latestVersion, fromScope: artifact.openScope, toScope: data.openScope ?? artifact.openScope,
@@ -1092,7 +1085,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
     // Becoming "Just you" is more than a word in a column: its files move first (see makeJustYou)
     if (data.openScope === 'me' && !isJustYou(artifact)) {
       try {
-        await makeJustYou(artifact, data.changeScope, ctx, data.nameOnLink, receipt);
+        await makeJustYou(artifact, data.changeScope, ctx, receipt);
       } catch (error) {
         // Only who may ask for changes or the published version moved between the read and the write: read it again, as the other ways of
         // sharing do. A new version or another sharing in that moment keeps the answer it always had (409, asked again by the person)
@@ -1115,20 +1108,12 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       wrote();
       return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
     }
-    // Whether the link names its owner changes nothing about the page: it keeps the time it was last edited
-    const onlyName = data.openScope === undefined && data.changeScope === undefined;
-    if (onlyName) data.updatedAt = artifact.updatedAt;
     // Only for who could open it when it was read. Its owner may have opened it to others from another window in this
     // moment: "Just you" written over that would leave its files at addresses that were just handed out, so it is read
     // again and the files move.
     const count = await prisma.$transaction(async (tx) => {
-      // The published version too: the record names what this change takes away or brings back. A write of the name choice
-      // also lands only on the choice it was decided against
-      const where = {
-        id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion,
-        ...(onlyName ? { updatedAt: artifact.updatedAt } : {}),
-        ...(data.nameOnLink === undefined ? {} : { nameOnLink: artifact.nameOnLink }),
-      };
+      // The published version too: the record names what this change takes away or brings back
+      const where = { id: artifact.id, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion };
       const { count: written } = await tx.artifact.updateMany({ where, data });
       // Narrower access takes the listing off in the same step (Discover, D13)
       if (written === 1) {
@@ -1138,8 +1123,7 @@ export async function setSharing(id: string, viewer: Viewer, input: SharingInput
       return written;
     });
     if (count !== 1) continue;
-    // Not counted as sharing: who can open it, and who can ask for changes, are as they were
-    if (!onlyName) wrote();
+    wrote();
     // "Just you" asked for again: it is not called done while the bucket still holds a file from before (see makeJustYou)
     if (data.openScope === 'me') await closeOldAddresses(artifact.id, ctx);
     return { artifact: viewOf(await loadArtifact(artifact.id, now)) };
@@ -1250,7 +1234,7 @@ export async function unpublishArtifact(id: string, viewer: Viewer, ctx: Context
     if (artifact.publishedVersion === null && !linkFollowsLatest(artifact)) {
       await closeOldAddresses(artifact.id, ctx).catch((error) => {
         // A bucket that refused is already logged (and kept for the next tidy-up); anything else is, so a database fault is not lost
-        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) console.error('Could not retry the old files of an unpublished artifact:', error instanceof Error ? error.message : 'unknown');
+        if (!(error instanceof ArtifactError && error.code === 'old_files_remain')) { console.error('Could not retry the old files of an unpublished artifact:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/artifact-service', 'Could not retry the old files of an unpublished artifact', error); }
       });
       return { artifact: viewOf(artifact) };
     }
@@ -1338,10 +1322,10 @@ export function moveStepMs(versions: number): number {
  * until it is gone; the owner is told it is not finished, and asking again finishes it (see closeOldAddresses). A copy
  * that a browser or a network cache already holds cannot be taken back; nothing new is ever served from the old address.
  */
-async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context, nameOnLink?: boolean, record?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
+async function makeJustYou(artifact: ArtifactRow, changeScope: ChangeScope | undefined, ctx: Context, record?: (tx: Prisma.TransactionClient) => Promise<void>): Promise<void> {
   // Asked first: without Orbit's own address its owner could not be shown it afterwards
   orbitAddress();
-  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}), ...(nameOnLink === undefined ? {} : { nameOnLink }) }, undefined, record);
+  await moveFiles(artifact, ctx, { openScope: 'me', followsLatest: false, ...(changeScope ? { changeScope } : {}) }, undefined, record);
 }
 
 /**
@@ -1382,8 +1366,7 @@ async function moveFiles(
         // `updatedAt` is only ever written as it was read (publishing and unpublishing are not edits): an edit made meanwhile must keep its own time
         // What this write names as before (the published version, who may ask for changes) is checked too: a request that lands over another's change
         // would otherwise report as its own what the other one did, and the answer is read again
-        // A write of the name choice also lands only on the choice it was decided against: one saved while the files were copied stands
-        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}), ...(data.nameOnLink === undefined ? {} : { nameOnLink: artifact.nameOnLink }) },
+        where: { id: artifact.id, latestVersion: artifact.latestVersion, openScope: artifact.openScope, changeScope: artifact.changeScope, publishedVersion: artifact.publishedVersion, ...(data.updatedAt ? { updatedAt: data.updatedAt as Date } : {}) },
         data,
       });
       if (moved.count !== 1) {
@@ -1431,7 +1414,7 @@ async function moveFiles(
   }
   await closeOldAddresses(artifact.id, ctx);
   // And whatever the bucket would not let go of before, for other artifacts
-  await retireFiles(ctx).catch((error) => console.error('Could not remove old files of private artifacts:', error instanceof Error ? error.message : 'unknown'));
+  await retireFiles(ctx).catch((error) => { console.error('Could not remove old files of private artifacts:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/artifact-service', 'Could not remove old files of private artifacts', error); });
 }
 
 /**
@@ -1523,7 +1506,7 @@ export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_
     const named = await namedByTeamCopies(rows.map((row) => row.key));
     // Its row is of no use while a version names it (the file must stay): dropped, so rows like these can never fill the front of the queue.
     // Checked again by the statement itself: a version deleted a moment ago has had its row renewed by the trigger, and that one stays
-    if (named.size > 0) await forgetNamedRows([...named]).catch((error: unknown) => console.error('Could not drop the rows of files a team copy still names:', failureCode(error)));
+    if (named.size > 0) await forgetNamedRows([...named]).catch((error: unknown) => { console.error('Could not drop the rows of files a team copy still names:', failureCode(error)); reportFailure('lib/artifact-service', 'Could not drop the rows of files a team copy still names', error); });
     const keys = rows.map((row) => row.key).filter((key) => !named.has(key));
     const pending = await prisma.libraryPendingFile.findMany({ where: { notBefore: { lte: ctx.now } }, orderBy: { notBefore: 'asc' }, take: RETIRE_BATCH });
     const pendingNamed = await namedByTeamCopies(pending.map((row) => row.key));
@@ -1536,6 +1519,7 @@ export async function retireFiles(ctx: Context, maxBatches: number = RETIRE_MAX_
     } catch (error) {
       // Never the bucket's own words: it names the first file it refused, and a deleted team copy's key is the public address of its file
       console.error('Could not remove the old files of a private artifact, will try again:', failureCode(error), `${keys.length + pendingKeys.length} file(s)`);
+      reportFailure('lib/artifact-service', 'Could not remove the old files of a private artifact, will try again', error);
       return;
     }
     if (keys.length > 0) await prisma.artifactRetiredFile.deleteMany({ where: { key: { in: keys } } });
@@ -1752,15 +1736,10 @@ export async function openOwned(id: string, userId: string, ctx: Context = defau
   return viewOfVersion(artifact, shown, await findShown(artifact, shown), files, isJustYou(artifact) ? await issuePass(artifact, userId, now) : null);
 }
 
-/** The owner's name as the link may show it: only while "Show my name" is on, by the credit rule (lib/discover-credit). */
-async function nameShownByLink(artifact: Pick<ArtifactRow, 'nameOnLink' | 'ownerId'>): Promise<string | null> {
-  return artifact.nameOnLink === true ? publicName(artifact.ownerId) : null;
-}
-
-/** The name this person goes by in public (lib/discover-credit), or null when there is none to show. */
-async function publicName(userId: string | null): Promise<string | null> {
-  if (!userId) return null;
-  return (await shownPeople(prisma, [userId])).get(userId) ?? null;
+/** The owner's name as the link may show it, by the credit rule (lib/discover-credit), or null when there is none to show. */
+async function nameShownByLink(ownerId: string | null): Promise<string | null> {
+  if (!ownerId) return null;
+  return (await pageOwners(prisma, [ownerId])).get(ownerId) ?? null;
 }
 
 async function viewOfVersion(artifact: ArtifactRow, shown: Shown, row: VersionRow, files: Context['files'], pass: Pass | null = null): Promise<PublicView> {
@@ -1769,7 +1748,7 @@ async function viewOfVersion(artifact: ArtifactRow, shown: Shown, row: VersionRo
     title: shown.title,
     kind,
     makerName: artifact.makerName,
-    byName: await nameShownByLink(artifact),
+    byName: await nameShownByLink(artifact.ownerId),
     version: row.number,
     url: addressOf(artifact, row, files, pass),
     content: kind === 'markdown' ? await files.get(row.fileKey) : null,
@@ -1956,6 +1935,7 @@ export async function removeFiles(ctx: Context, keys: string[]): Promise<void> {
     // Another pass may have failed meanwhile and left its own files here: keep both
     unremovedKeys = [...new Set([...unremovedKeys, ...all])].slice(0, MAX_UNREMOVED_KEYS);
     console.error('Could not remove the files of expired artifacts, will try again:', error);
+    reportFailure('lib/artifact-service', 'Could not remove the files of expired artifacts, will try again', error);
   }
 }
 
@@ -1991,7 +1971,7 @@ function pruneSometimes(ctx: Context): void {
   const at = ctx.now.getTime();
   if (at - lastPruneAt < PRUNE_EVERY_MS) return;
   lastPruneAt = at;
-  void pruneExpired(ctx).catch((error) => console.error('Could not clear expired artifacts:', error));
+  void pruneExpired(ctx).catch((error) => { console.error('Could not clear expired artifacts:', error); reportFailure('lib/artifact-service', 'Could not clear expired artifacts', error); });
 }
 
 /** The artifacts a signed-in person owns, the most recently changed first. A guest owns none. */
@@ -2070,7 +2050,7 @@ export async function listChatArtifacts(viewer: Viewer, offset = 0, botId?: stri
   // Outside the chat, some are shown as published: they are listed by when they were published, so where one sits never tells that its draft changed
   if (who.inChat) return pageOf(where, offset, row);
   const page = await pageOfAsShown(where, offset, who, (artifact) => ({ artifact, view: row(artifact) }));
-  return { ...page, artifacts: await Promise.all(page.artifacts.map(({ artifact, view }) => asSeenBy(view, artifact, who))) };
+  return { ...page, artifacts: await allAsSeenBy(page.artifacts, who) };
 }
 
 /**

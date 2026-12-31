@@ -4,7 +4,6 @@ import { allowKeyAttempt } from '@/lib/ai-key-models';
 import { listModelsForSavedKey } from '@/lib/ai-key-edit';
 import { modelHealthOfKey } from '@/lib/ai-key-model-health';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -25,7 +24,6 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return models ? respond(request, { models }) : respond(request, { error: 'Key not found' }, 404);
   } catch (error) {
     console.error('[AiKeys] Listing a key’s models failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/me/ai-keys/[id]/models', '[AiKeys] Listing a key’s models failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
@@ -50,7 +48,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return respond(request, { ok: false, message: result.message, ...(result.noList ? { noList: true } : {}) });
   } catch (error) {
     console.error('[AiKeys] Load models for a saved key failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/me/ai-keys/[id]/models', '[AiKeys] Load models for a saved key failed', error);
     return respond(request, { ok: false, message: 'Something went wrong on our side. Try again.' }, 500);
   }
 }

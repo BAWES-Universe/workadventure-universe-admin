@@ -10,6 +10,7 @@ import { deleteFileRows, dropCopyForPurged, dropRefusedCopy, goingCopies, idsALi
 import { storedPlayerId } from '@/lib/player-id';
 import { LONE_SURROGATE, cleanLine, clipText, type ChatKind } from '@/lib/artifacts';
 import { FILE_LIMITS_RECOMMENDED, type FileLimits } from '@/lib/bot-limit-values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Files in bot chats (game #1508): what a person sent a bot and what a bot sent them, kept so the bot can find, read and
@@ -126,6 +127,7 @@ async function adoptEarlierFiles(botId: string, identifier: string | null | unde
     await prisma.$executeRaw`UPDATE "bot_files" SET "person_ref" = CASE WHEN "person_ref" = ${sentAs} THEN ${personRef} ELSE "person_ref" END, "seen_by" = array_replace("seen_by", ${sentAs}, ${personRef}) WHERE "id" IN (SELECT "id" FROM "bot_files" WHERE "bot_id" = ${botId} AND ("person_ref" = ${sentAs} OR ${sentAs} = ANY("seen_by")) FOR UPDATE SKIP LOCKED)`;
   } catch (error) {
     console.error('Error moving earlier files to the saved id:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/bot-files', 'Error moving earlier files to the saved id', error);
   }
 }
 
@@ -606,6 +608,6 @@ function pruneSometimes(ctx: Context): void {
   const at = ctx.now.getTime();
   if (at - lastPruneAt < PRUNE_EVERY_MS) return;
   lastPruneAt = at;
-  void pruneGoneFiles(ctx).catch((error) => console.error('Could not clear gone bot files:', error instanceof Error ? error.message : 'unknown'));
-  void purgeOldTrash(ctx.now).catch((error) => console.error('Could not clear old deleted files:', error instanceof Error ? error.message : 'unknown'));
+  void pruneGoneFiles(ctx).catch((error) => { console.error('Could not clear gone bot files:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/bot-files', 'Could not clear gone bot files', error); });
+  void purgeOldTrash(ctx.now).catch((error) => { console.error('Could not clear old deleted files:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/bot-files', 'Could not clear old deleted files', error); });
 }

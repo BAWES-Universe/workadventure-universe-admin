@@ -1,5 +1,6 @@
 import { gitHubMessage, gitHubRequest, type FetchLike, type GitHubAnswer } from '@/lib/github/api';
 import { mergeVerdict, newBranchVerdict, WORKFLOW_WORDS, WorkflowReadDenied, WorkflowReadRefused, writeFilesVerdict, type MergeBase, type MergeUnsure, type RepoGet, type WorkflowVerdict } from '@/lib/github/workflow-change';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * What a Brick can do on GitHub (game #2041), always as its owner with the owner's own sign-in. Served by Orbit as an app link
@@ -348,6 +349,7 @@ export async function checkWorkflows(token: string, name: string, args: Record<s
       return { failed: { ...failed, changedNothing: true } };
     }
     console.error('[GitHub] Workflow check failed:', name, error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/github/tools', '[GitHub] Workflow check failed', error);
     return { verdict: 'unsure', pins: {} };
   }
 }
@@ -385,6 +387,7 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
     }
     else {
       console.error('[GitHub] Tool failed:', name, error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/github/tools', '[GitHub] Tool failed', error);
       result = {
         text: mayHaveChanged
           ? 'GitHub did not answer in time, so this may or may not have happened. Check on GitHub before asking for it again.'

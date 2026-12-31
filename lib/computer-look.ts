@@ -24,6 +24,7 @@ import { LONGEST_COMMAND_MS, underLookLock } from '@/lib/computer-look-lock';
 import { readBesideJob } from '@/lib/computer-screen-home';
 import { stepsOf } from '@/lib/computer-job-steps';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
+import { reportFailure } from '@/lib/report-failure';
 
 export const LOOK_VIEWS = ['overview', 'files', 'read', 'search', 'jobs'] as const;
 export type LookView = (typeof LOOK_VIEWS)[number];
@@ -207,6 +208,7 @@ async function lookOnce(botId: string, ask: LookAsk): Promise<Record<string, unk
     return parseLookAnswer(done.stdout) ?? 'unreachable';
   } catch (error) {
     console.error('[Computer] Could not look at a computer:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-look', '[Computer] Could not look at a computer', error);
     return 'unreachable';
   }
 }

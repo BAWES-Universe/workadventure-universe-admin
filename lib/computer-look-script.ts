@@ -15,6 +15,7 @@
  */
 
 import { gzipSync } from 'node:zlib';
+import { reportFailure } from '@/lib/report-failure';
 
 export type LookAsk =
   | { verb: 'system' }
@@ -1582,6 +1583,7 @@ export async function takeInventory(run: (command: string) => Promise<{ exitCode
     return answer ? inventoryFrom(answer, now) : null;
   } catch (error) {
     console.error('[Computer] Could not take the inventory of a computer:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/computer-look-script', '[Computer] Could not take the inventory of a computer', error);
     return null;
   }
 }

@@ -4,7 +4,6 @@ import { prisma } from '@/lib/db';
 import { decryptApiKey } from '@/lib/encryption';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId, probeModels, type ModelFacts, type ModelFactsById } from '@/lib/ai-key-models';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Which models a person's key can run, and which of them a bot may use (#575). One key gives a bot any of its provider's
@@ -146,7 +145,6 @@ async function rememberFacts(key: KeyForModels, facts: ModelFactsById, models: s
     key.settings = written.count > 0 ? settings : ((await prisma.botsAiProvider.findUnique({ where: { providerId: key.providerId }, select: { settings: true } }))?.settings ?? key.settings);
   } catch (error) {
     console.error('[AiKeys] Could not keep the model facts:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-model-list', '[AiKeys] Could not keep the model facts', error);
   }
 }
 

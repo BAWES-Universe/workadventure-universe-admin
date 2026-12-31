@@ -2,7 +2,6 @@ import { prisma } from '@/lib/db';
 import { addNotice } from '@/lib/notices';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Someone moved a bot off another person's key (#709): anyone who manages a bot may move it to their own key or Universe
@@ -49,6 +48,5 @@ export async function tellKeyOwnerMovedOff(input: {
     });
   } catch (error) {
     console.error('[AiKeys] Could not tell the key owner:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/ai-key-moved-off', '[AiKeys] Could not tell the key owner', error);
   }
 }

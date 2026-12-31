@@ -11,7 +11,6 @@ import {
   preferenceValueSize,
 } from '@/lib/user-preferences';
 import { showOwnersScreens } from '@/lib/computer-screen-home';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -43,7 +42,6 @@ export async function GET(request: NextRequest) {
     return respond(request, { preferences });
   } catch (error) {
     console.error('[Preferences] Read failed:', error);
-    reportFailure('api/me/preferences', '[Preferences] Read failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
@@ -102,7 +100,6 @@ export async function PUT(request: NextRequest) {
     return respond(request, saved);
   } catch (error) {
     console.error('[Preferences] Write failed:', error);
-    reportFailure('api/me/preferences', '[Preferences] Write failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

@@ -9,7 +9,6 @@ import { noteAnswered } from '@/lib/ai-key-answered';
 import { canCallTools, noToolsWords, toolModels } from '@/lib/ai-key-model-list';
 import { encryptApiKey } from '@/lib/encryption';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -31,7 +30,6 @@ export async function GET(request: NextRequest) {
     return respond(request, { keys: await listAiKeys(user.id) });
   } catch (error) {
     console.error('[AiKeys] List failed:', error);
-    reportFailure('api/me/ai-keys', '[AiKeys] List failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
@@ -211,7 +209,6 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     if (error instanceof Error && error.message.includes('ENCRYPTION_KEY')) {
       console.error('[AiKeys] ENCRYPTION_KEY is not set; no key can be saved');
-      reportFailure('api/me/ai-keys', '[AiKeys] ENCRYPTION_KEY is not set; no key can be saved', error);
       return respond(request, { error: 'Keys can’t be saved on this server yet. Tell the Universe team.' }, 500);
     }
     console.error('[AiKeys] Add failed:', error instanceof Error ? error.message : 'unknown');

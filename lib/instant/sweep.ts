@@ -9,6 +9,7 @@ import { repairInstantReporting, type ReportingRepair } from '@/lib/instant/repo
 import { settleCheckingReceipts } from '@/lib/task-receipts';
 import { sweepPageOrders, type OrderSweep } from '@/lib/app-direct/pay';
 import { instantListedPrices, usdToMicros } from '@/lib/instant/values';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The bot server asks for this now and then (like the computer sweep). It looks unfinished runs up by their own id and settles what
@@ -57,6 +58,7 @@ export async function checkPriceDrift(adapter: ReadyMadeAdapter | null = getAdap
     } catch (error) {
       report.unreachable.push(row.tool);
       console.error('[Instant] Could not read a tool price:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/sweep', '[Instant] Could not read a tool price', error);
     }
   }
   if (report.up.length > 0) await pause('price_drift');
@@ -105,33 +107,38 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
     select: { id: true },
   });
   for (const row of [...open, ...lateRuns.filter((late) => !open.some((one) => one.id === late.id))]) {
-    await reconcileRun(row.id, { funds, adapter, now }).catch((error) => console.error('[Instant] Could not look a run up:', error instanceof Error ? error.message : 'unknown'));
+    await reconcileRun(row.id, { funds, adapter, now }).catch((error) => { console.error('[Instant] Could not look a run up:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/instant/sweep', '[Instant] Could not look a run up', error); });
   }
   // A receipt still in checking whose runs have all ended is settled here too, so one the run's own pass could not move (a crash, a failed
   // write) never stays behind. Nothing here is asked of a person or a model.
   const receipts = await settleCheckingReceipts(BATCH, now).catch((error) => {
     console.error('[Instant] The receipt check failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/sweep', '[Instant] The receipt check failed', error);
     return 0;
   });
   const goodwill = await sweepGoodwill({ funds, adapter, now }).catch((error): GoodwillSweep => {
     console.error('[Instant] The give-back check failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/sweep', '[Instant] The give-back check failed', error);
     return { looked: 0, settled: 0, released: 0 };
   });
   // Usage events a settled run lacks (the write was refused) or has with other amounts than the run: mended from the run's own rows, a bounded batch a pass.
   // Nothing here asks an App, the credit books or a wallet for anything
   const reporting = await repairInstantReporting({ now }).catch((error): ReportingRepair | null => {
     console.error('[Instant] The usage event repair failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/sweep', '[Instant] The usage event repair failed', error);
     return null;
   });
   const paused = await evaluatePause(now).catch(() => false);
   const sessions = await denyInstantOnSessions(BATCH, adapter).catch((error): SessionSweep => {
     console.error('[Instant] The session check failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/sweep', '[Instant] The session check failed', error);
     return { checked: 0, alreadyDenied: 0, denied: 0, gone: 0, failed: 0, remaining: 0 };
   });
   let drift: DriftReport | null = null;
   if (deps.forceDrift || Date.now() - lastDriftAt >= DRIFT_EVERY_MS) {
     drift = await checkPriceDrift(adapter).catch((error) => {
       console.error('[Instant] The price check failed:', error instanceof Error ? error.message : 'unknown');
+      reportFailure('lib/instant/sweep', '[Instant] The price check failed', error);
       return null;
     });
     // The clock starts only when the check finished and Composio answered for every tool (and any pause it needed was made): a failed or partial check is tried again by the next sweep
@@ -141,6 +148,7 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
   // was paid. A failure of this never stops the rest of the sweep.
   const pageOrders = await sweepPageOrders(now).catch((error): OrderSweep | null => {
     console.error('[Instant] The page order check failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/instant/sweep', '[Instant] The page order check failed', error);
     return null;
   });
   return { looked: open.length, receipts, goodwill, paused, reporting, sessions, drift, pageOrders };

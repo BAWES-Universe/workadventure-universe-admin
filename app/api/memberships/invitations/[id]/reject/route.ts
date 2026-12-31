@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
-import { reportFailure } from '@/lib/report-failure';
 
 // POST /api/memberships/invitations/[id]/reject - Reject invitation
 export async function POST(
@@ -50,7 +49,6 @@ export async function POST(
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Error rejecting invitation:', error);
-    reportFailure('api/memberships/invitations/[id]/reject', 'Error rejecting invitation', error);
     return NextResponse.json(
       { error: 'Failed to reject invitation' },
       { status: 500 }

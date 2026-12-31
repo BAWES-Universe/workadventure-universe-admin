@@ -1,4 +1,5 @@
 import { sweepForgetNotes } from '@/lib/bot-privacy';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * How often Orbit drops the notes of Forgets a bot server reported (botMemoryForgetDone) once their time is over
@@ -22,6 +23,7 @@ export function startForgetNotesSweep(run: () => Promise<unknown> = () => sweepF
         await run();
       } catch (error) {
         console.error('[Forget notes] Sweep failed:', error instanceof Error ? error.message : 'unknown');
+        reportFailure('lib/forget-notes-sweep', '[Forget notes] Sweep failed', error);
       }
     })();
   }, everyMs);

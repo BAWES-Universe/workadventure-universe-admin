@@ -19,7 +19,6 @@ import { prisma } from '@/lib/db';
 import { getCompanions } from '@/lib/wokas';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { wearableSetsHere } from '@/lib/woka-wearable';
-import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -107,7 +106,6 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error in /api/companion/list:', error);
-    reportFailure('api/companion/list', 'Error in /api/companion/list', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
