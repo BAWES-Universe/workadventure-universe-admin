@@ -135,7 +135,9 @@ function createVersion(data: Row) {
 }
 
 const client: Row = {
+  discoverMaker: { findMany: async () => [] },
   user: {
+    findMany: async ({ where }: Row) => db.users.filter((user) => where.id.in.includes(user.id) && user.isGuest === where.isGuest),
     findFirst: async ({ where }: Row) => db.users.find((user) => where.OR.some((cond: Row) => cond.uuid === user.uuid || cond.email === user.email)) ?? null,
   },
   bot: { findUnique: async ({ where }: Row) => db.bots.find((bot) => bot.id === where.id) ?? null },
@@ -146,7 +148,7 @@ const client: Row = {
     create: async ({ data, include }: Row) => {
       const { versions, ...fields } = data;
       const now = new Date();
-      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, copiedFromId: null, copyAncestors: [], expiresAt: null, createdAt: now, updatedAt: now, ...fields };
+      const row = { ownerId: null, chatKind: null, chatRef: null, openScope: 'chat', changeScope: 'owner', nameOnLink: null, latestVersion: 1, publishedVersion: null, publishedTitle: null, publishedAt: null, followsLatest: false, copiedFromId: null, copyAncestors: [], expiresAt: null, createdAt: now, updatedAt: now, ...fields };
       db.artifacts.push(row);
       if (versions?.create) createVersion({ artifactId: row.id, ...versions.create });
       return withOwner(row, include);

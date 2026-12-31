@@ -108,7 +108,7 @@ function Row({ artifact, inGame }: { artifact: OwnedArtifact; inGame: boolean })
       <span className={styles.artifactText}>
         <b>{artifact.title}</b>
         <span>
-          By {artifact.makerName} · {publishLine(artifact) ?? changedLabel(new Date(artifact.updatedAt))}
+          By you with {artifact.makerName} · {publishLine(artifact) ?? changedLabel(new Date(artifact.updatedAt))}
         </span>
       </span>
     </>

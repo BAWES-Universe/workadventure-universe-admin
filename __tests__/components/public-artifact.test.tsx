@@ -6,7 +6,7 @@ import { HEIGHT_SCRIPT, HEIGHT_SCRIPT_HASH, markdownDocument } from '@/lib/artif
 import type { PublicView } from '@/lib/artifact-service';
 
 const UNIVERSE = 'https://play.example';
-const app: PublicView = { title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, url: 'https://artifacts.example/a/v2.html', content: null };
+const app: PublicView = { title: 'Quests board', kind: 'app', makerName: 'Scout', byName: null, version: 2, url: 'https://artifacts.example/a/v2.html', content: null };
 
 describe('the public artifact page', () => {
   it('is just the artifact filling the window in a locked frame, with only the floating pill to Universe', () => {
@@ -33,6 +33,18 @@ describe('the public artifact page', () => {
     expect(html).not.toContain('Ask');
     // Marks the page so the body behind the frame is ink too (globals.css): no light strip on phones
     expect(html).toContain('data-shared-page');
+  });
+
+  it('says who it is by beside the pill to Universe, only when there is a name to show', () => {
+    expect(renderToStaticMarkup(<PublicArtifact view={app} universeUrl="https://play.example" />)).not.toContain('publicArtifactBy');
+    const named = renderToStaticMarkup(<PublicArtifact view={{ ...app, byName: 'AH(Melon)', makerName: 'Brick' }} universeUrl="https://play.example" />);
+    expect(named).toContain('data-testid="publicArtifactBy"');
+    expect(named.replace(/<!-- -->/g, '')).toContain('By AH(Melon) with Brick');
+  });
+
+  it('tells the owner in Orbit it is by them with the Brick', () => {
+    const html = renderToStaticMarkup(<ArtifactBox view={{ ...app, byName: null, makerName: 'Brick' }} mine />);
+    expect(html.replace(/<!-- -->/g, '')).toContain('By you with Brick');
   });
 
   it('keeps the header and the locked box for the owner in Orbit', () => {
