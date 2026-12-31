@@ -150,17 +150,17 @@ run('Discover gallery and private stars', () => {
     // Keep O1 independently deployable. These transaction-local O2 projections shadow
     // any live relations for this connection only, then disappear at commit.
     await prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`CREATE TEMP TABLE discover_makers(user_id text, name text, handle text, enabled boolean, own_name boolean) ON COMMIT DROP`;
+      await tx.$executeRaw`CREATE TEMP TABLE discover_makers(user_id text, name text, handle text, enabled boolean, copied_name text) ON COMMIT DROP`;
       await tx.$executeRaw`CREATE TEMP TABLE discover_collections(id text, owner_id text, title text, curated boolean) ON COMMIT DROP`;
       await tx.$executeRaw`CREATE TEMP TABLE discover_collection_entries(collection_id text, kind text, subject_id text) ON COMMIT DROP`;
-      await tx.$executeRaw`INSERT INTO discover_makers VALUES (${sara.id}, 'Lina', 'lina', true, true)`;
+      await tx.$executeRaw`INSERT INTO discover_makers VALUES (${sara.id}, 'Lina', 'lina', true, NULL)`;
       await tx.$executeRaw`INSERT INTO discover_collections VALUES
         ('a', ${sara.id}, 'Other account', false), ('b', ${omar.id}, 'Mine', false), ('c', ${omar.id}, 'Team', true)`;
       await tx.$executeRaw`INSERT INTO discover_collection_entries SELECT id, 'artifact', ${a.id} FROM discover_collections`;
       const mine = await discoverDetail(a.listingId, omar.id, tx);
       expect(mine.collections).toEqual([{ id: 'b', title: 'Mine' }]);
       expect(mine.item).toMatchObject({ makerName: 'Lina', makerHandle: 'lina' });
-      await tx.$executeRaw`UPDATE discover_makers SET own_name = false`;
+      await tx.$executeRaw`UPDATE discover_makers SET copied_name = name`;
       const guestView = await discoverDetail(a.listingId, null, tx);
       expect(guestView.collections).toEqual([]);
       expect(guestView.item).toMatchObject({ makerName: sara.name, makerHandle: 'lina' });
@@ -352,7 +352,7 @@ run('Discover gallery and private stars', () => {
     const missing = (await prisma.$queryRaw<{ name: string }[]>`
       SELECT n AS name FROM unnest(ARRAY['discover_makers', 'discover_collections', 'discover_collection_entries']) n WHERE to_regclass(n) IS NULL`).map((row) => row.name);
     const make: Record<string, string> = {
-      discover_makers: 'CREATE TABLE discover_makers(user_id text PRIMARY KEY, name text, handle text, enabled boolean, own_name boolean)',
+      discover_makers: 'CREATE TABLE discover_makers(user_id text PRIMARY KEY, name text, handle text, enabled boolean, copied_name text)',
       discover_collections: 'CREATE TABLE discover_collections(id text, owner_id text, title text, curated boolean)',
       discover_collection_entries: 'CREATE TABLE discover_collection_entries(collection_id text, kind text, subject_id text)',
     };
@@ -360,11 +360,11 @@ run('Discover gallery and private stars', () => {
     try {
       for (const card of await shown()) expect(card).toMatchObject({ makerName: sara.name, makerHandle: null });
       expect(await ids('Sara' + token)).toEqual([a.id, t.id].sort());
-      await prisma.$executeRaw`INSERT INTO discover_makers (user_id, name, handle, enabled, own_name) VALUES (${sara.id}, ${'Lina' + token}, ${'lina' + token}, TRUE, TRUE)`;
+      await prisma.$executeRaw`INSERT INTO discover_makers (user_id, name, handle, enabled) VALUES (${sara.id}, ${'Lina' + token}, ${'lina' + token}, TRUE)`;
       for (const card of await shown()) expect(card).toMatchObject({ makerName: 'Lina' + token, makerHandle: 'lina' + token });
       expect(await ids('Lina' + token)).toEqual([a.id, t.id].sort());
       expect(await ids('Sara' + token)).toEqual([]);
-      await prisma.$executeRaw`UPDATE discover_makers SET own_name = FALSE WHERE user_id = ${sara.id}`;
+      await prisma.$executeRaw`UPDATE discover_makers SET copied_name = name WHERE user_id = ${sara.id}`;
       for (const card of await shown()) expect(card).toMatchObject({ makerName: sara.name, makerHandle: 'lina' + token });
       expect(await ids('Lina' + token)).toEqual([]);
     } finally {

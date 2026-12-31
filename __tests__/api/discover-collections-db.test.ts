@@ -1350,7 +1350,7 @@ run('Discover collections and makers', () => {
     const person = await makePerson('Existing' + tag), visitor = await makePerson('Passing' + tag);
     await prisma.user.update({ where: { id: visitor.id }, data: { isGuest: true } });
     expect(await runMakerPageStep(2)).toBeGreaterThan(0);
-    expect(await prisma.discoverMaker.findUnique({ where: { userId: person.id } })).toMatchObject({ handle: 'existing' + tag, ownName: false });
+    expect(await prisma.discoverMaker.findUnique({ where: { userId: person.id } })).toMatchObject({ handle: 'existing' + tag, copiedName: 'Existing' + tag });
     expect(await prisma.discoverMaker.findUnique({ where: { userId: visitor.id } })).toBeNull();
     expect(await ensureMakerPage(visitor.id)).toBe(false);
     expect(await runMakerPageStep(2)).toBe(0);
@@ -1429,6 +1429,21 @@ run('Discover collections and makers', () => {
     // Asking to hide changes nothing
     await answer(maker({ action: 'disable' }, author));
     expect((await answer(maker(get, null))).maker.bio).toBe('Private line');
+  });
+
+  it('takes a new name saved by the Orbit before this one while both run, on a page that followed the account', async () => {
+    const author = await makePerson('Overlap');
+    const artifactId = await page(author);
+    const id = await createFor(author);
+    await answer(collection({ action: 'add', id, ...ref(artifactId) }, author));
+    await answer(collection({ action: 'publish', id }, author));
+    expect(await pass(id, await revision(id))).toBe(true);
+    await answer(maker({ action: 'save', handle: 'overlap-' + tag, name: 'Overlap' }, author));
+    // That Orbit writes the name and `enabled`, and has never heard of the copy
+    await prisma.$executeRaw`UPDATE discover_makers SET name = 'Studio', enabled = true WHERE user_id = ${author.id}`;
+    expect((await live(id)).entries[0]).toMatchObject({ makerName: 'Studio' });
+    expect((await live(id)).ownerName).toBe('Studio');
+    expect((await answer(maker({ action: 'get', handle: 'overlap-' + tag }, null))).maker.name).toBe('Studio');
   });
 
   it('limits how many collections one member can make, but not another member or a curator', async () => {

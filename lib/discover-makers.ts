@@ -7,6 +7,7 @@ import { publicPins } from '@/lib/daily-publishing/read';
 import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed, withStars } from './discover-selection';
 import { publicCollections } from './discover-collections';
+import { writtenName } from './discover-credit';
 import { shownName } from './shown-name';
 import { NOT_SYSTEM_USER, NOT_SYSTEM_USER_SQL } from './system-user';
 
@@ -97,7 +98,8 @@ export async function ensureMakerPage(userId: string): Promise<boolean> {
       if (!free
         || await tx.discoverMaker.findUnique({ where: { handle: candidate }, select: { userId: true } })
         || await tx.discoverHandleReservation.findUnique({ where: { handle: candidate }, select: { userId: true } })) continue;
-      await tx.discoverMaker.create({ data: { userId, handle: candidate, name: copied(user.name), ownName: false } });
+      const name = copied(user.name);
+      await tx.discoverMaker.create({ data: { userId, handle: candidate, name, copiedName: name } });
       return true;
     }
     throw new Error('No free maker address');
@@ -155,11 +157,15 @@ const safePicture = (layer: string) => {
   try { return ['http:', 'https:'].includes(new URL(layer).protocol); } catch { return false; }
 };
 
-/** Whether the person asking is the one whose page this is. */
+/** Whether the person asking is the one whose page this is: the same match a signed-in action needs. */
 async function ownPage(tx: Tx, userId: string, viewer?: Viewer) {
-  const { signedIn: known, identifier } = viewer?.person ?? { signedIn: false, identifier: undefined };
-  if (!known || !identifier) return false;
-  return !!await tx.user.findFirst({ where: { id: userId, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true } });
+  if (!viewer) return false;
+  try {
+    return await signedIn(tx, viewer) === userId;
+  } catch (error) {
+    if (error instanceof GalleryError) return false;
+    throw error;
+  }
 }
 
 /**
@@ -173,12 +179,12 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
   // No open connection while the picture is read. The handle is read again after it.
   const picture = await wokaLayersFor(userId);
   return snapshot(async tx => {
-    const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, ownName: true, bio: true, enabled: true } });
+    const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, copiedName: true, bio: true, enabled: true } });
     if (!live || !await activeAccount(tx, userId)) unavailable();
     const { handle: address } = live;
     // What was written while the page was not shown stays private until it is saved again
     const bio = live.enabled ? live.bio : '';
-    const written = live.ownName && live.enabled;
+    const written = writtenName(live) && live.enabled;
     // The name its owner wrote for the page, else the name they go by now
     const account = written ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
     const name = (written ? live.name : copied(account?.name ?? null)) || address;
@@ -217,7 +223,7 @@ export async function makers(viewer: Viewer, input: unknown) {
   return prisma.$transaction(async tx => {
     const userId = await signedIn(tx, viewer);
     const where = { userId };
-    const select = { handle: true, name: true, ownName: true, bio: true, enabled: true };
+    const select = { handle: true, name: true, copiedName: true, bio: true, enabled: true };
     if (command.action === 'save') {
       // One person's saves one at a time (so the handle they hold is the one that is read below), then the handles this save touches (the new
       // one, and the one it gives up) in one sorted order: serialized before checking, so neither a duplicate handle nor a losing request's
@@ -239,7 +245,7 @@ export async function makers(viewer: Viewer, input: unknown) {
       if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: command.handle, userId } });
       // A name that is the account's own goes on following it; any other is kept as written
       const account = await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-      const data = { handle: command.handle, name: command.name, ownName: command.name !== copied(account?.name ?? null), enabled: command.enabled ?? true, ...(command.bio === undefined ? {} : { bio: command.bio }) };
+      const data = { handle: command.handle, name: command.name, copiedName: command.name === copied(account?.name ?? null) ? command.name : null, enabled: command.enabled ?? true, ...(command.bio === undefined ? {} : { bio: command.bio }) };
       const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
       if (current && current.handle !== command.handle) {
         // The order handles were given up in is explicit: each one is stamped later than every other this account kept (never earlier than the
@@ -264,8 +270,9 @@ export async function makers(viewer: Viewer, input: unknown) {
  * What the owner edits: the stored words, also those not shown yet, so they are there to be saved. `enabled: false` in the answer means some
  * of them are not shown yet; a page with no words of its own has none waiting, whatever its row stores.
  */
-async function shownProfile(tx: Tx, userId: string, profile: { handle: string; name: string; ownName: boolean; bio: string; enabled: boolean }) {
-  const { handle: address, name, ownName, bio, enabled } = profile;
+async function shownProfile(tx: Tx, userId: string, profile: { handle: string; name: string; copiedName: string | null; bio: string; enabled: boolean }) {
+  const { handle: address, name, bio, enabled } = profile;
+  const ownName = writtenName(profile);
   const account = ownName ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
   return { handle: address, name: ownName ? name : copied(account?.name ?? null), bio, enabled: enabled || (!ownName && !bio) };
 }
