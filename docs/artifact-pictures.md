@@ -60,10 +60,12 @@ iptables -C INPUT -s $PICTURES -m conntrack --ctstate NEW -j DROP 2>/dev/null ||
 ip6tables -C INPUT -i br-pictures -j DROP 2>/dev/null || ip6tables -I INPUT -i br-pictures -j DROP
 ip6tables -C FORWARD -i br-pictures -j DROP 2>/dev/null || ip6tables -I FORWARD -i br-pictures -j DROP
 
+# gVisor cannot use Docker's own name lookup (127.0.0.11), so the service gets a file that names the resolver itself
+printf 'nameserver %s\n' $RESOLVER > /etc/artifact-pictures-resolv.conf
 docker rm -f artifact-pictures >/dev/null 2>&1 || true
 # In the foreground and with no restart policy: systemd brings it back, through this script and its rules
 exec docker run --rm --restart no --runtime=runsc --name artifact-pictures \
-  --network pictures --ip $PICTURES --dns $RESOLVER \
+  --network pictures --ip $PICTURES --dns $RESOLVER -v /etc/artifact-pictures-resolv.conf:/etc/resolv.conf:ro \
   --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges --env-file /etc/artifact-pictures.env \
   gotenberg/gotenberg:8.40.0 \
   gotenberg --api-enable-basic-auth --api-timeout=15s --api-body-limit=25MB --api-disable-download-from --webhook-disable \
@@ -92,6 +94,9 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target docker.service
 ```
+
+Check that `docker exec artifact-pictures getent hosts cdn.jsdelivr.net` prints an address. Without one, a page that
+loads its code from the web is pictured as its own error screen.
 
 The PostgreSQL queue counts active leases across all Orbit processes. Keep the service's own concurrency and queue limits as well.
 
