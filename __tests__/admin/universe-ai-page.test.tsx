@@ -42,6 +42,13 @@ describe('Universe AI page', () => {
     expect(screen.getByText(/People see one choice, Universe AI: it uses the default below/)).toBeTruthy();
   });
 
+  it('has no decision models on it: they are under Automatic checks', async () => {
+    answer([deepseek]);
+    render(<AiProvidersPage />);
+    await screen.findByText('DeepSeek V4 Flash');
+    expect(screen.queryByRole('heading', { name: 'Decision models' })).toBeNull();
+  });
+
   it('marks the Default, which can’t be turned off, and counts its bots', async () => {
     answer([deepseek, lmstudio, vision]);
     render(<AiProvidersPage />);
