@@ -1,5 +1,5 @@
 /**
- * The migration that asks again about versions refused before the cause was recorded (20261231100000): only the check's own doubt moves.
+ * The migration that asks again about versions refused before the cause was recorded (20261231102000): only the check's own doubt moves.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,7 +7,7 @@ import { prisma } from '@/lib/db';
 
 const enabled = process.env.ROLES_DB_TEST === 'yes';
 (enabled ? describe : describe.skip)('asking again about versions refused with no stored cause', () => {
-  const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261231100000_discover_reason_causes/migration.sql'), 'utf8');
+  const sql = readFileSync(join(process.cwd(), 'prisma/migrations/20261231102000_discover_reason_causes/migration.sql'), 'utf8');
   const update = sql.slice(sql.indexOf('UPDATE "discover_listings"'));
 
   afterAll(async () => {

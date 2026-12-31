@@ -632,6 +632,14 @@ export interface UpdateInput {
   teamVersion?: number | null;
 }
 
+/** What says which version of an artifact its maker has out. */
+export interface SharedState {
+  openScope: string;
+  publishedVersion: number | null;
+  followsLatest: boolean;
+  latestVersion: number;
+}
+
 /**
  * "Update team copy": a new version of the team copy, from a version of the original that the person who added it picks. Never
  * automatic: the original can change, and the team copy does not follow it. Nobody else updates it: only the person who gave
@@ -643,7 +651,8 @@ export async function updateTeamCopy(
   // Adding again what its maker took out: the version and its return are written in one step, so the old one is never back by itself
   // `whilePublished`: write only while this is still the artifact's published version, so that a slower, earlier publish never
   // lands on top of a later one
-  options: { bringBack?: boolean; follow?: boolean; whilePublished?: boolean } = {},
+  // `stillShared`: the same for a catch-up, asked of the artifact as it is at the write
+  options: { bringBack?: boolean; follow?: boolean; whilePublished?: boolean; stillShared?: (source: SharedState) => number } = {},
 ): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
   const { files, now } = ctx;
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
@@ -699,6 +708,10 @@ export async function updateTeamCopy(
       if (options.whilePublished) {
         const published = await tx.artifact.findUnique({ where: { id: source.id }, select: { publishedVersion: true } });
         if (published?.publishedVersion !== row.number) throw new ArtifactError('superseded', 409, 'Another version was published meanwhile.');
+      }
+      if (options.stillShared) {
+        const shared = await tx.artifact.findUnique({ where: { id: source.id }, select: { openScope: true, publishedVersion: true, followsLatest: true, latestVersion: true } });
+        if (!shared || options.stillShared(shared) !== row.number) throw new ArtifactError('superseded', 409, 'Another version was published meanwhile.');
       }
       // The one who gets here first moves it on; a second update from the same version fails here, and so does one that lands
       // after the item was withdrawn

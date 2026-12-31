@@ -2,6 +2,14 @@ import { createHash } from 'node:crypto';
 import { workRouteSchema } from '@/lib/brick-work-contract';
 import { prisma } from '@/lib/db';
 
+/**
+ * A goal or task call the bot server names is the same report every time it is sent: the Brick, the run and which call of
+ * the run, as its event in the books is named. It never starts with "w", which marks the calls of a teamwork job.
+ */
+export function taskReportKey(botId: string, runKey: string, callId: string): string {
+  return `t-${createHash('sha256').update(JSON.stringify([botId, runKey, callId])).digest('base64url')}`.slice(0, 36);
+}
+
 // The service sends the run id and attempt.round that runBrickTask actually used. Only a route
 // admitted on this card can identify a call. A late bill still belongs to the original owner
 // after Stop, deletion of the conversation or another claim. It never reopens or changes a card.

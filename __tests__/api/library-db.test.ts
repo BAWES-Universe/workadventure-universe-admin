@@ -361,6 +361,21 @@ run('the team Library (real database)', () => {
       expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: true, behind: false });
     });
 
+    test('a catch-up never writes an older version over one published while it was on its way', async () => {
+      const source = await makeArtifact('maker', { versions: 3, openScope: 'link' });
+      const item = await add('maker', source.id, 1, false);
+      await published(source.id, 2);
+      const put = fakeFiles.put.bind(fakeFiles);
+      // While "Keep it updated" carries version 2 in, version 3 is published (the item does not follow yet, so nobody else takes it)
+      const slow = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        await published(source.id, 3);
+      });
+      expect(await followTeamCopy(item.id, personOf('maker'), undefined, ctx())).toEqual({ follows: true });
+      slow.mockRestore();
+      expect(await versions(item.id)).toEqual([1, 3]);
+    });
+
     test('a rule that refuses keeps the Library’s version and says which', async () => {
       const source = await makeArtifact('maker', { versions: 3 });
       const item = await add('maker', source.id);
