@@ -225,8 +225,7 @@ async function take(files: ArtifactFiles, service: string, fileKey: string, kind
       return false;
     }
   } catch (error) {
-    // A write that was given up on may still land, after the removal below: looked at again when it does. A page that is
-    // still there keeps it
+    // A write that was given up on may still land later: looked at again when it does. A page that is still there keeps it
     written
       .then(async () => {
         if (await gone()) return files.remove([key]);
@@ -234,8 +233,9 @@ async function take(files: ArtifactFiles, service: string, fileKey: string, kind
         known.delete(fileKey);
       })
       .catch(() => undefined);
-    // Its row stays, so whatever did land is removed even if this does not manage it
-    await soon(files.remove([key])).catch(() => undefined);
+    // Every server pictures a version at the same address, so a failed try removes nothing a page still shows: another
+    // may have stored it meanwhile. Its row stays, and the pass that removes old files takes it if no page has it
+    if (await gone().catch(() => false)) await soon(files.remove([key])).catch(() => undefined);
     throw error;
   }
   await settle(key, fileKey);
