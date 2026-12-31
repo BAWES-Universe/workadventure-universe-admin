@@ -17,13 +17,16 @@ import { reportFailure } from '@/lib/report-failure';
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
-async function grantOne(tx: Prisma.TransactionClient, ownerId: string, botId: string, connection: { id: string; name: string }): Promise<boolean> {
+/** Null when the Brick stopped being this person's a moment ago (it was handed over): nothing of theirs goes on it. */
+async function grantOne(tx: Prisma.TransactionClient, ownerId: string, botId: string, connection: { id: string; name: string }): Promise<boolean | null> {
   try {
     await claimAppSlot(tx, botId);
   } catch (error) {
     if (error instanceof AppsFull) return false;
     throw error;
   }
+  // Asked with the row held by the slot above, which handing it over holds too
+  if (!(await tx.bot.findFirst({ where: { id: botId, ownerId }, select: { id: true } }))) return null;
   try {
     await tx.botMcpServer.create({ data: { botId, connectionId: connection.id, name: connection.name, serverUrl: '', authType: 'none', connectedById: ownerId } });
     return true;
@@ -47,7 +50,7 @@ export async function grantKeyAppToBricks(ownerId: string, connection: { id: str
         if (had) continue;
         const done = await prisma.$transaction((tx) => grantOne(tx, ownerId, brick.id, connection));
         if (done) granted += 1;
-        else full += 1;
+        else if (done === false) full += 1;
       } catch (error) {
         console.error('[KeyApps] Could not give a Brick the app:', error instanceof Error ? error.message : 'unknown');
         reportFailure('lib/app-direct/grants', '[KeyApps] Could not give a Brick the app', error);

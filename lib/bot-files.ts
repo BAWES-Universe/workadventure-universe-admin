@@ -1,6 +1,8 @@
+import { purgeOldTrash } from '@/lib/drive-trash';
+import { driveRoomCheck } from '@/lib/drive-room';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { purgedUnderLock } from '@/lib/brick-purge-lock';
-import type { Prisma } from '@prisma/client';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy, takeForgets } from '@/lib/bot-privacy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
@@ -396,6 +398,8 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
     throw error;
   });
   const who = await resolvePerson(input.person);
+  // A full Drive takes nothing new from its owner. What is there stays, and what the Brick makes is still kept
+  const hasRoom = input.source === 'person' && who.userId ? await driveRoomCheck(input.botId, who.userId, input.sizeBytes ?? null, ctx.now) : null;
   let purged = false;
   const row = await prisma.$transaction(
     async (tx) => {
@@ -407,6 +411,7 @@ export async function addFile(input: AddInput, ctx: Context = defaultContext()):
       // of the Brick, and takes the counter after its turn too
       const stored = 'fileId' in store ? [store.fileId] : idsALinkHolds(store.url);
       if (stored.length > 0 && (await goingCopies(tx, stored)).size > 0) throw gone();
+      if (hasRoom && !(await hasRoom(tx))) throw new BotFileError('drive_full', 409, 'Your Drive is full.');
       await tx.$executeRaw`SELECT 1 FROM "bots" WHERE "id" = ${input.botId} FOR KEY SHARE`;
       const number = await nextFileNumber(tx, input.botId);
       if (await isForgotten(input.botId, who, tx)) return null;
@@ -496,6 +501,22 @@ const HIGH_HALF = /[\uD800-\uDBFF]$/;
  * next one starts where the last ended. The bot server reads the whole file in the background after the reply; a
  * failure there marks the file and never touches the reply.
  */
+/**
+ * Keeps the fingerprint of a file's content (SHA-256), which the bot server works out after the file is on the list: how
+ * the Drive tells a second copy of a file from another file. Only the person's own file of this Brick. Its size comes with it,
+ * kept when the file came with none.
+ */
+export async function keepFingerprint(input: BotCall & { ref: string; sha256: string; sizeBytes?: number }, ctx: Context = defaultContext()): Promise<{ file: BotFileView; hidden: boolean }> {
+  const { hidden } = await passBotGate(input);
+  const who = await resolvePerson(input.person);
+  const row = await loadUsable(input, who, ctx);
+  if (await isForgotten(input.botId, who)) throw forgotten();
+  // Theirs: sent by them or made for them, not one they can only see because they were in the chat
+  if (!((who.userId && row.ownerId === who.userId) || row.personRef === who.personRef)) throw notFound();
+  await prisma.botFile.updateMany({ where: { id: row.id }, data: { sha256: input.sha256, ...(row.sizeBytes == null && input.sizeBytes ? { sizeBytes: input.sizeBytes } : {}) } });
+  return { file: viewOf({ ...row, sizeBytes: row.sizeBytes ?? (input.sizeBytes || null) }, who, input.chat), hidden };
+}
+
 export async function keepFileText(input: KeepTextInput, ctx: Context = defaultContext()): Promise<{ file: BotFileView; hidden: boolean }> {
   const hasText = typeof input.text === 'string';
   if (hasText === (input.failed === true)) throw new BotFileError('text_or_failed', 422, 'Send the text, or that it failed, not both and not neither.');
@@ -588,4 +609,5 @@ function pruneSometimes(ctx: Context): void {
   if (at - lastPruneAt < PRUNE_EVERY_MS) return;
   lastPruneAt = at;
   void pruneGoneFiles(ctx).catch((error) => { console.error('Could not clear gone bot files:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/bot-files', 'Could not clear gone bot files', error); });
+  void purgeOldTrash(ctx.now).catch((error) => { console.error('Could not clear old deleted files:', error instanceof Error ? error.message : 'unknown'); reportFailure('lib/bot-files', 'Could not clear old deleted files', error); });
 }

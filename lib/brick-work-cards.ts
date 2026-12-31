@@ -8,8 +8,10 @@ import { getServerLimitsOrThrow } from './bot-limits';
 import { UNIVERSE_AI_REF } from './universe-ai';
 import { windowStart } from './reply-limits';
 import { goalsRoom, MAX_TRIES } from './brick-items';
+import { askForMore, openRequestFor } from './meter-requests';
 import { cancelWorkActions, sweepWorkActions } from './bot-actions';
 import { privatePeers, privateStarter, workOwner } from './brick-work-access';
+import { FORGET_NOTE_KEPT_MS, idsOfAccount } from './bot-memory-person';
 import type { WorkCommand, WorkFile, WorkNotice, WorkRoute, WorkRun } from './brick-work-contract';
 
 type Tx = Prisma.TransactionClient;
@@ -31,7 +33,7 @@ async function lock(tx: Tx, id: string) {
 }
 
 async function currentOwner(tx: Tx, row: Card) {
-  const owner = await tx.user.findUnique({ where: { id: row.ownerId }, select: { uuid: true, matrixChatId: true, isGuest: true } });
+  const owner = await tx.user.findUnique({ where: { id: row.ownerId }, select: { uuid: true, email: true, matrixChatId: true, isGuest: true } });
   return owner && !owner.isGuest && owner.matrixChatId === row.matrixUserId ? owner : null;
 }
 
@@ -174,17 +176,27 @@ async function takeRun(tx: Tx): Promise<WorkRun | null> {
     ask, files: row.files as WorkFile[], effects };
 }
 
+/** What `goalsRoom` needs to know, read on the caller's connection. */
+async function roomSettings(db: Tx | typeof prisma) {
+  const { bricks, fairUsage } = await getServerLimitsOrThrow(db);
+  return { goalsShare: bricks.goalsShare, signedIn: fairUsage.signedIn, windowHours: FAIR_USAGE_WINDOW_HOURS };
+}
+
 async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
   if (!await boundRoute(tx, row.ownerId, row.toId, route)) return 'access';
   if (row.toRoute !== null) return isDeepStrictEqual(row.toRoute, route) ? null : 'scope';
   if (route.source !== 'own-key') {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'brick-runs:' + row.ownerId}))`;
-    const { bricks, fairUsage } = await getServerLimitsOrThrow(tx);
-    const settings = { goalsShare: bricks.goalsShare, signedIn: fairUsage.signedIn, windowHours: FAIR_USAGE_WINDOW_HOURS };
+    const settings = await roomSettings(tx);
     // As for a goal or task: the calls this job already made never hold its next try back from the share
     const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
     if (!room.ok) return 'usage';
     await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
+    // A job starting shows the share has room again, so an ask for more of it is over, as a chat reply ends one for replies.
+    // A job let in before proves nothing: its own calls were left out of the share just now
+    if (!Object.keys(row.admitted as Prisma.JsonObject).length) {
+      await tx.meterRequest.updateMany({ where: { personId: row.ownerId, what: 'tasks', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } });
+    }
   }
   // `held` names the run the place below is kept for, so that run can hand it back after the job closed
   const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim };
@@ -304,6 +316,32 @@ async function cleared(tx: Tx, input: Extract<WorkCommand, { op: 'cleared' }>) {
   return accepted;
 }
 
+/** A Forget's time is written by the database and a job's by this server: a Forget this close before the ask counts too. */
+const FORGET_CLOCK_MARGIN_MS = 5_000;
+
+/**
+ * The bot server writes an outcome into the starting Brick's memory. A Forget of this person, with either Brick, since the
+ * job was asked means it must not. Said with every offer of the outcome, so it stands across a retry and another bot server.
+ */
+async function forgottenSinceAsked(tx: Tx, row: Card, owner: { uuid: string; email: string | null }) {
+  // The notes of reported Forgets are swept after a while: an older job's outcome cannot be told apart, so it is not kept
+  if (Date.now() - row.createdAt.getTime() >= FORGET_NOTE_KEPT_MS) return true;
+  const since = new Date(row.createdAt.getTime() - FORGET_CLOCK_MARGIN_MS);
+  const botId = { in: [row.fromId, row.toId] };
+  // Every id either Brick may keep this account under, and the address an earlier bot server filed Forgets by
+  const theirs = [...new Set([
+    ...(await idsOfAccount(tx, row.fromId, row.ownerId)),
+    ...(await idsOfAccount(tx, row.toId, row.ownerId)),
+    ...(owner.email ? [owner.email] : []),
+  ])];
+  const whole = { botId, OR: [{ userUuid: { in: theirs } }, { userUuid: null }] };
+  return !!(
+    (await tx.botMemoryForget.findFirst({ where: { ...whole, createdAt: { gte: since } }, select: { id: true } })) ??
+    (await tx.botMemoryForgetDone.findFirst({ where: { ...whole, doneAt: { gte: since } }, select: { id: true } })) ??
+    (await tx.botMemoryItemForget.findFirst({ where: { botId, userUuid: { in: theirs }, createdAt: { gte: since } }, select: { id: true } }))
+  );
+}
+
 async function noticeFor(tx: Tx, row: Card): Promise<WorkNotice | null> {
   const { id, claim, fromId, matrixUserId, roomId, status, answer, reason, effects, toName, ask } = row;
   if (!claim || row.deliveredAt || !isOutcome(status)) return null;
@@ -312,7 +350,8 @@ async function noticeFor(tx: Tx, row: Card): Promise<WorkNotice | null> {
   const owner = await currentOwner(tx, row);
   if (!owner) return null;
   // The name and the request word the end line; the owner's own id is what the chat's memory is kept under.
-  const destination = { id, claim, fromId, matrixUserId, roomId, effects, userId: owner.uuid, toName, ask };
+  const forgotten = await forgottenSinceAsked(tx, row, owner);
+  const destination = { id, claim, fromId, matrixUserId, roomId, effects, userId: owner.uuid, toName, ask, ...(forgotten ? { forgotten: true as const } : {}) };
   if (!available && status === 'answered') return { ...destination, status: 'ended', reason: 'access', answer: null };
   return { ...destination, status, answer, reason };
 }
@@ -393,18 +432,53 @@ export async function workCardCommand(input: WorkCommand) {
   }
 }
 
+/**
+ * What is used up for this person now, as a job asked for again would find it, or null when there is room. `tasks`: only the
+ * share goals and tasks may use, so they can still chat. `replies`: all of it.
+ */
+async function usedUpNow(ownerId: string, now: Date) {
+  const room = await goalsRoom(ownerId, now, prisma, await roomSettings(prisma));
+  if (room.ok) return null;
+  const limit = room.whole ? 'replies' as const : 'tasks' as const;
+  // A person with none has no time it is back, and more usage is a multiple of their number: asking cannot help
+  if (room.noUsage) return { limit, canAsk: false, asked: false };
+  return { limit, resumesAt: room.resumesAt.toISOString(), canAsk: true, asked: !!await openRequestFor(ownerId, limit) };
+}
+
 // Owner routes take the signed-in internal user id, never a request field.
 // The read-only projection excludes file data, service proofs and chat ids.
-export async function readWorkRecord(ownerId: string, id: string) {
-  return prisma.$transaction(async tx => {
+export async function readWorkRecord(ownerId: string, id: string, now: Date = new Date()) {
+  const found = await prisma.$transaction(async tx => {
     const row = await tx.brickWorkCard.findFirst({
       where: { id, ownerId, status: { not: 'deleted' } },
       select: { id: true, fromId: true, toId: true, toName: true, ask: true, answer: true, fromRoute: true, toRoute: true,
-        status: true, reason: true, effects: true, createdAt: true, endedAt: true },
+        status: true, reason: true, effects: true, createdAt: true, endedAt: true, attempts: true, admitted: true },
     });
     if (!row || !await privatePeers(tx, ownerId, row.fromId, { id: row.toId })) return null;
     return row;
   });
+  if (!found) return null;
+  // `admitted` also holds the running claim, so it is read here and never sent on
+  const { admitted, attempts, ...row } = found;
+  // The replies this job has used from the owner's allowance: the rows their usage counts, never one their own key paid for
+  const replies = await prisma.botsAiUsage.count({ where: {
+    brickRunId: row.id, botId: row.toId, talkedPersonId: ownerId, channel: 'task', keyOwnerId: null, error: false, greeting: false, imageRead: false,
+  } });
+  const ownKey = ((admitted as Prisma.JsonObject)[attempts] as WorkRoute | undefined)?.source === 'own-key';
+  const usedUp = row.status === 'ended' && row.reason === 'usage' ? await usedUpNow(ownerId, now) : null;
+  return { ...row, replies, ownKey, ...(usedUp ? { usedUp } : {}) };
+}
+
+/**
+ * "Ask for more" on a job that stopped for want of replies: only where more would help, and for what is used up now. The
+ * ask is made through the Brick whose chat the card is in. Null: no such job; false: there is nothing to ask for.
+ */
+export async function askMoreForWork(ownerId: string, id: string, now: Date = new Date()): Promise<boolean | null> {
+  const record = await readWorkRecord(ownerId, id, now);
+  if (!record) return null;
+  if (!record.usedUp?.canAsk) return false;
+  await askForMore(ownerId, now, record.usedUp.limit, record.fromId);
+  return true;
 }
 
 // The owner's open jobs, oldest first: "Working now" (queued, claimed) and "Needs

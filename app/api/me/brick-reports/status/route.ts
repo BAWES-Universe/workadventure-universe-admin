@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
-import { reportNoteStatus } from '@/lib/brick-reports';
+import { readerLang, reportNoteStatus } from '@/lib/brick-reports';
 import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
@@ -30,7 +30,7 @@ export async function POST(request: NextRequest) {
   const body = bodySchema.safeParse(raw);
   if (!body.success) return respond(request, { error: 'Invalid body' }, 400);
   try {
-    return respond(request, await reportNoteStatus(body.data.id, body.data.key));
+    return respond(request, await reportNoteStatus(body.data.id, body.data.key, new Date(), readerLang(request.headers.get('accept-language'))));
   } catch (error) {
     console.error('[Brick reports] Could not read a note:', error instanceof Error ? error.message : 'unknown');
     reportFailure('api/me/brick-reports/status', '[Brick reports] Could not read a note', error);
