@@ -713,15 +713,16 @@ the statements it sends keep working against the new columns, which are all null
 303. `20261230212000_bot_files_owner_index`
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
-306. `20261231102000_discover_reason_causes`
-307. `20261231103000_library_follows`
-308. `20261231110000_discover_refusal_kinds`
-309. `20261231120000_discover_categories_and_tags`
+306. `20261231101000_file_origin_deleted_files`
+307. `20261231102000_discover_reason_causes`
+308. `20261231103000_library_follows`
+309. `20261231110000_discover_refusal_kinds`
+310. `20261231120000_discover_categories_and_tags`
 <!-- migrations:end -->
 
-**Discover reasons and a Library that follows Publish (`20261231102000_discover_reason_causes`, `20261231103000_library_follows`).** The first widens the list of reasons on `discover_listings` and sends the versions refused only for the check's own doubt to be asked again; the second adds two nullable columns to `library_items`, so no row is rewritten. Both wait at most five seconds for their lock and fail rather than hold up writes: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the new columns empty.
+**A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
 
-**A file from an encrypted chat stays marked through Deleted files (`20261231104000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
+**Discover reasons and a Library that follows Publish (`20261231102000_discover_reason_causes`, `20261231103000_library_follows`).** The first widens the list of reasons on `discover_listings` and sends the versions refused only for the check's own doubt to be asked again; the second adds two nullable columns to `library_items`, so no row is rewritten. Both wait at most five seconds for their lock and fail rather than hold up writes: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the new columns empty.
 
 **A Discover refusal says which kind (`20261231110000_discover_refusal_kinds`).** It widens the four constraints that hold a refusal or hold reason by four codes; no row changes. It waits at most five seconds for its lock, with the same `migrate resolve` step as above if it fails. After a rollback an older Orbit shows no reason line for a version refused with one of the new codes until it is checked again.
 

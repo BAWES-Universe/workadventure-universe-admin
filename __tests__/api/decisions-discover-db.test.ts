@@ -524,6 +524,9 @@ run('Discover decision handover in PostgreSQL', () => {
   it.each([
     ['in the words', '<p>' + 'coral '.repeat(20_000) + 'password: Zx9qLm4TvB7n</p>'],
     ['in the code', '<script>/*' + ' '.repeat(250_000) + '*/const apiKey = "Zx9qLm4TvB7nQ2"</script>'],
+    ['in a comment far longer than one piece', '<script>/*' + 'coral '.repeat(40_000) + 'password: ExampleOnlySecret */</script>'],
+    ['in a long text in backticks', '<script>const note = `' + 'coral '.repeat(40_000) + 'password: ExampleOnlySecret`</script>'],
+    ['with blank space between the name and the value', '<p>password:' + ' '.repeat(250_000) + 'Zx9qLm4TvB7n</p>'],
   ])('a key past what the model reads still keeps the page off, %s', async (_case, body) => {
     const w = world();
     await w.live();
@@ -531,6 +534,14 @@ run('Discover decision handover in PostgreSQL', () => {
     await w.enqueue(p.subject);
     expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
     expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'secret_found' });
+  });
+
+  it('a long program that only works out its token still lists', async () => {
+    const w = world();
+    await w.live();
+    const p = await page('<script>/* a game */' + 'move(); '.repeat(30_000) + 'const token = this.nextToken();</script>');
+    await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'eligible' } });
   });
 
   it('a long page with no key lists, and one too big to search does not', async () => {
