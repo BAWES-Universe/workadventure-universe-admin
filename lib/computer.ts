@@ -804,7 +804,7 @@ export async function earlierUnconfirmedStart(botId: string, personId: string, s
       return keptAnswerOf(botId, personId, startKey);
     }
   }
-  const earlier = await prisma.computerJob.findFirst({ where: unconfirmedStarts(botId, personId), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+  const earlier = await prisma.computerJob.findFirst({ where: unconfirmedStarts(botId, personId, issuedOfKey(startKey)), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
   if (!earlier) return null;
   // Finding 1: kept before it is answered (it acknowledges nothing: the earlier job stays unconfirmed until ITS key is acknowledged)
   if (await answerAttemptIn(prisma, { botId, personId, startKey }, { jobId: earlier.id })) return { id: earlier.id, status: earlier.status, state: startStateOf(earlier.status), attempt: earlier.startKey };
@@ -812,12 +812,17 @@ export async function earlierUnconfirmedStart(botId: string, personId: string, s
 }
 
 /**
- * The unconfirmed jobs of a person on a Brick that hold back their next start. A job that is over and never ran (no time on the machine, nothing ever sent to the agent: a start that broke) is not one of them: it spent
- * nothing, so there is no second spend to guard against, and the person was answered that it did not start. Holding it back answered their next order with that dead job and started nothing.
+ * The unconfirmed jobs of a person on a Brick that hold back their next start. Two kinds are not among them:
+ * a job that is over and never ran (no time on the machine, nothing ever sent to the agent: a start that broke), which spent nothing; and a job that was already over when the person sent what
+ * they are asking now (#1114). The new start's key carries the time of their message (`asked`), so a job that ended before it can never be that same message delivered again, and telling them
+ * of the dead job instead would start nothing. A job still on, or one that ended after they wrote, holds back as before: there the new key may be the same ask sent twice.
  */
-function unconfirmedStarts(botId: string, personId: string): Prisma.ComputerJobWhereInput {
+function unconfirmedStarts(botId: string, personId: string, asked: Date | null): Prisma.ComputerJobWhereInput {
   // Said as what DOES hold back: still on or finished, or anything that shows it ran
-  return { botId, personId, startAckedAt: null, OR: [{ status: { notIn: ['failed', 'stopped'] } }, { secondsRun: { gt: 0 } }, { secondsBilled: { gt: 0 } }, { stepDone: { gt: 0 } }, { firstTurnSentAt: { not: null } }, { turnSeenAt: { not: null } }] };
+  const spent: Prisma.ComputerJobWhereInput = { OR: [{ status: { notIn: ['failed', 'stopped'] } }, { secondsRun: { gt: 0 } }, { secondsBilled: { gt: 0 } }, { stepDone: { gt: 0 } }, { firstTurnSentAt: { not: null } }, { turnSeenAt: { not: null } }] };
+  // A key with no time in it says nothing about when they asked: every such job holds back
+  const current: Prisma.ComputerJobWhereInput[] = asked ? [{ OR: [{ status: { notIn: ['done', 'failed', 'stopped'] } }, { endedAt: null }, { endedAt: { gte: asked } }] }] : [];
+  return { botId, personId, startAckedAt: null, AND: [spent, ...current] };
 }
 
 /**
@@ -1538,7 +1543,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
               return { earlier: { id: null, status: null, state: 'starting' as const, attempt: older.startKey } };
             }
           }
-          const earlier = await tx.computerJob.findFirst({ where: unconfirmedStarts(input.botId, input.personId), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+          const earlier = await tx.computerJob.findFirst({ where: unconfirmedStarts(input.botId, input.personId, input.startKey ? issuedOfKey(input.startKey) : null), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
           if (earlier) {
             // Finding 1: kept before it is answered; it acknowledges nothing (the earlier job stays unconfirmed until its own key is acknowledged)
             if (!(await answerAttemptIn(tx, ownKey, { jobId: earlier.id })) && (await storedAnswerIn(tx, ownKey))) return { reanswer: true as const };
