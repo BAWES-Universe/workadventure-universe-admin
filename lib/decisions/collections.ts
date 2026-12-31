@@ -76,7 +76,7 @@ export async function recheckCollections(limit: number, allowed?: (id: string) =
     if (row.updatedAt.getTime() + recheckDelayMs(row.revision + 1) > Date.now()) continue;
     if (allowed && !(await allowed(row.id))) continue;
     await prisma.$executeRaw`
-      UPDATE discover_collections SET state = 'checking', revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+      UPDATE discover_collections SET state = 'checking', revision = revision + 1, updated_at = timezone('UTC', CURRENT_TIMESTAMP)
       WHERE id = ${row.id} AND revision = ${row.revision} AND state = 'cant_verify'`;
   }
   const last = rows.length === limit ? rows[rows.length - 1] : undefined;

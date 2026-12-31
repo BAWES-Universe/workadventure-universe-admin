@@ -9,6 +9,23 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.11: in this order
+
+No server has to stop first. The 25 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have, from `20261217120000_discover_collections` to `20261230130000_task_call_counted_once`; they are not one unbroken run of numbers in "The list". They add tables, columns, indexes and triggers. Two also change what was there: `20261223110000_brick_member_key` remakes `bots_ai_usage.provider_id` so that removing an AI key keeps its usage rows, and `20261227150000_brick_report_cases` replaces a unique index on report problems. Read each one's note under "The list" for what it locks.
+
+While the old and new Orbit run side by side, `20261230120000_drive_trash_guard` keeps Deleted files safe: the database refuses the old Orbit handing the bot server a file that waits there, so its removal poll may fail once or twice until it has stopped. `20261230130000_task_call_counted_once` does the same for usage: a report of a goal or task call that the new Orbit has counted is refused when it reaches the old one too, which logs it as an error.
+
+1. Take a database backup.
+2. Deploy Orbit. Its migrations run as it starts, and most wait at most 5 s for a lock. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
+3. Compare the names, not the number: one name too many would hide one that is missing. From the repository root:
+   `psql -At "$DATABASE_URL" -c "SELECT DISTINCT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL" | LC_ALL=C sort > applied.txt`, then
+   `node -p "require('./prisma/migration-manifest.json').shipping.migrations.join('\n')" | LC_ALL=C sort > expected.txt`, then `diff expected.txt applied.txt`.
+   It prints nothing; look into any line it prints before going on. Then `SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NULL AND rolled_back_at IS NULL;` answers nothing. Check that the site answers and that no old Orbit container is still running.
+4. Only then deploy the game. To take the release back, take the game back first.
+5. Look at one shared page card: it shows its picture. The new Orbit container is on the `coolify` network only.
+
+Leave `BRICK_DEVICE_GATEWAY_TOKEN` and `BRICK_DEVICE_TEST_ACCOUNTS` unset in production: the device gateway is refused and no new device can be linked (a signed-in person can still ask for their own list, which is empty). Add no model for the voice check: no released game asks it yet (`docs/decisions/voice.md`). Going back to an older Orbit after this one has served: read "Rolling Orbit back below `20261227150000_brick_report_cases`" and "Going back to an Orbit from before the Drive" first.
+
 ## Cutover for 0.5.9: in this order
 
 Read the whole list before the first step. The details are further down under each migration's name.
@@ -171,6 +188,7 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261216130000_cold_first_return_guard` | One `BEFORE UPDATE OF machine` trigger on `brick_computers`; no column or row changes (see the paragraph below the table) |
 | `20261216140000_discover_retirement_events` | Two statement-level `AFTER DELETE` triggers (on `discover_listings` and `discover_items`) that write the retirement lines of the Discover log; no column or row changes (see the paragraph below the table) |
 | `20261216150000_computer_files_save_began_at` | Adds one nullable column `brick_computers.files_save_began_at` (no default, no rewrite, no row changes); a save written by an older Orbit leaves it empty (see the paragraph below the table) |
+| `20261226170000_universe_emojis` | Adds the table `universe_emojis` and its trigger, and **sets bit 19 (Add emojis) on every built-in Member and Admin role**. 5 s lock limit; on a timeout `prisma migrate resolve --rolled-back 20261226170000_universe_emojis` and deploy again (see the paragraph below the table about roles saved during a rollout) |
 | `20261227200000_brick_work_cards` | Adds the tables `brick_work_cards` (work cards for one Brick asking another Brick of the same owner) and `brick_work_card_leftovers` (a small queue) and one `AFTER DELETE` trigger on `bots`; no existing column or row changes and nothing is backfilled (see the paragraph below the table) |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
@@ -213,6 +231,8 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 
 `20261217010000_artifact_facts` creates two new tables (`artifact_facts`, `artifact_renders`) and five indexes on the new, empty `artifact_facts`. No existing table or row is touched, it takes no lock on `artifacts` or `users` (no foreign keys), and it ran in about 1.3 s while both were held `ACCESS EXCLUSIVE`. An Orbit from before it ignores the tables; this Orbit on a database without them drops the facts it cannot write and answers every request as before. **Dropping these tables is not a rollback step:** an older Orbit never reads them, so keep them and the migration history as they are. The table keeps who opened, rendered, shared, published or copied an App by Orbit account: an account's rows are deleted by `eraseFactsOfPerson` (lib/artifact-analytics/facts.ts), which account deletion must call, and openings that never rendered are deleted after 30 days.
 
+**Saving a role while an older Orbit still runs can take Add emojis off it (`20261226170000_universe_emojis`).** A save keeps only the permissions that the code, and the screen it came from, know about, so an older container, or a role screen opened before the upgrade, writes a role without bit 19 (Admin is refused instead, so this reaches Member and custom roles). Finish the rollout before anyone saves roles, and reload role screens that were open. Afterwards this counts the built-in Member roles without the bit: `SELECT count(*) FROM "roles" WHERE "built_in" AND "key" = 'member' AND "permissions" & 524288 = 0;` Right after the upgrade it is 0; later, a universe may have turned it off on purpose.
+
 **The 5 s lock timeout of migrations 233 to 243, 245 to 251 and 253.** Every migration from `20261211100000_discover_listing_core` (233) to `20261217010000_artifact_facts` (243), 234-237 included (`artifacts_copy_needs_source`, `discover_holds_released_at`, `discover_check_requested_at`, `discover_release_clock`), `20261217070000_team_library` (245) and `20261217080000_check_item_actions` (246, which adds the owner's choice columns to `brick_check_records`, `brick_items` and `brick_item_runs` and the `brick_check_actions` table) `20261217090000_daily_publishing` (247, four new tables; its foreign key to `users` takes a SHARE ROW EXCLUSIVE lock on `users` while it is added, so a transaction that holds a user row for 5 s or more fails the deploy) and `20261217100000_brick_usage_requests` (248, two nullable columns: `bots.side_by_side_told_at` and `meter_requests.asked_by_brick_id`, each an `ADD COLUMN` that takes an ACCESS EXCLUSIVE lock on its table for the moment it runs), `20261217110000_discover_browse` (249: new tables `artifact_stars` and `discover_cases` with their indexes and no foreign key, plus two `AFTER DELETE` triggers, one on `users` and one on `artifacts`; creating a trigger takes a SHARE ROW EXCLUSIVE lock on that table for the moment it runs, which blocks writes to it), `20261217111000_discover_facts_actions` (250: one `CHECK` on `artifact_facts` swapped as `NOT VALID`, a catalog change under a short ACCESS EXCLUSIVE lock with no scan) and `20261217112000_discover_facts_actions_validate` (251: `VALIDATE CONSTRAINT`, which scans under SHARE UPDATE EXCLUSIVE so reads and writes go on), and `20261217120000_discover_collections` (253: three new tables `discover_makers`, `discover_collections` and `discover_collection_entries` with no foreign key to an existing table, plus one `AFTER DELETE` trigger on `users` that removes a deleted person's maker page and their own collections; the trigger only touches collections an account owns (see 254); creating a trigger takes a SHARE ROW EXCLUSIVE lock on `users` for the moment it runs, which blocks writes to it), sets `lock_timeout = '5s'` around the statements that take a lock. When one of them cannot get its lock in 5 s (a long transaction on `artifacts`, `brick_computers`, `users`, `universes` or the table it changes; `team_library` locks `users` and `universes` for its foreign keys (and alters no existing table: the shared list of old files, `artifact_retired_files`, gets no column, so an Orbit from before it reads that list as it always did; a team copy's files whose write may not have landed are in the new `library_pending_files`), so without the limit every sign-in and profile write would queue behind the wait), the deploy fails before it changes anything it cannot undo: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. `20261217060000_decisions_check_engine` (244) is not in that list on purpose: it only creates five new tables and the indexes on them, with no foreign key to an existing table, so it takes no lock on anything that is in use and needs no timeout. `20261217121000_discover_collections_keep_curated` (254) is not in that list either: it replaces one function (the trigger function on `users`), which changes no table and takes no lock on one. `20261217122000_discover_handle_reservations` (255) is not in it either: it creates one new table (no foreign key, no change to an existing table) and replaces the same function again, so it takes no lock on anything in use.
 
 **The Library screens' migrations (255, 257 and 265 to 267)** each set the same 5 s lock timeout around their statements; if one cannot get its lock the deploy fails before that file changes anything: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again. `20261222160000_library_reports` (261) creates one table, `library_reports`, whose foreign keys take a SHARE ROW EXCLUSIVE lock on `users` and `library_items` while they are added. `20261223120000_library_platform_reports` (268) creates one table, `library_platform_reports`, whose foreign key takes the same lock on `users`. `20261225120000_library_platform_removals` (276) adds three nullable columns to `library_items`; `ADD COLUMN` takes an ACCESS EXCLUSIVE lock on it for the moment it runs. `20261225150000_library_removal_record` (277) creates `library_platform_removals` and adds a `CHECK` to `library_items` as `NOT VALID`, which takes the same lock for a moment and reads no rows. `20261225170000_library_removed_stays_withdrawn_repair` (278) withdraws again any copy marked removed but not withdrawn (row locks only; none on a database that gets 265 to 267 together).
@@ -235,6 +255,8 @@ SELECT pg_advisory_xact_lock(hashtextextended('bot-files-delete', 0));
 WITH "named" AS (
   SELECT "file_id" AS "id" FROM "bot_files" WHERE "file_id" IS NOT NULL
   UNION ALL SELECT regexp_replace(split_part(split_part("url", '#', 1), '?', 1), '^.*/', '') FROM "bot_files" WHERE "url" IS NOT NULL
+  UNION ALL SELECT "file_id" FROM "drive_trash" WHERE "file_id" IS NOT NULL
+  UNION ALL SELECT regexp_replace(split_part(split_part("row"->>'url', '#', 1), '?', 1), '^.*/', '') FROM "drive_trash" WHERE "row"->>'url' IS NOT NULL
 ), "listed" AS (
   SELECT regexp_replace(replace(split_part(split_part("link", '#', 1), '?', 1), chr(92), '/'), '^.*/', '') AS "id" FROM "nearby_shared_items" WHERE "link" IS NOT NULL
   UNION ALL SELECT regexp_replace("file_id", '^.*/', '') FROM "nearby_shared_items" WHERE "file_id" IS NOT NULL
@@ -668,26 +690,29 @@ the statements it sends keep working against the new columns, which are all null
 280. `20261226100000_drive`
 281. `20261226160000_held_friend_request_reason`
 282. `20261226160100_held_friend_request_ignored`
-283. `20261226200000_player_block_order`
-284. `20261227140000_bot_file_removal_turns`
-285. `20261227140100_bot_files_file_id_index`
-286. `20261227140200_bot_files_url_file_index`
-287. `20261227140300_nearby_shared_link_file_index`
-288. `20261227140400_nearby_shared_listed_file_index`
-289. `20261227145000_brick_run_told_event`
-290. `20261227150000_bot_file_removal_lists_end`
-291. `20261227150000_brick_report_cases`
-292. `20261227200000_brick_work_cards`
-293. `20261229100000_brick_devices`
-294. `20261229100100_brick_device_turns`
-295. `20261229100200_brick_device_pairing_speech`
-296. `20261229150000_artifact_name_on_link`
-297. `20261230190000_artifact_name_off_carried_over`
-298. `20261230210000_version_previews`
-299. `20261230211000_file_previews`
-300. `20261230212000_bot_files_owner_index`
-301. `20261230213000_file_origin_copies`
-302. `20261231100000_brick_device_longer_keys`
+283. `20261226170000_universe_emojis`
+284. `20261226200000_player_block_order`
+285. `20261227140000_bot_file_removal_turns`
+286. `20261227140100_bot_files_file_id_index`
+287. `20261227140200_bot_files_url_file_index`
+288. `20261227140300_nearby_shared_link_file_index`
+289. `20261227140400_nearby_shared_listed_file_index`
+290. `20261227145000_brick_run_told_event`
+291. `20261227150000_bot_file_removal_lists_end`
+292. `20261227150000_brick_report_cases`
+293. `20261227200000_brick_work_cards`
+294. `20261229100000_brick_devices`
+295. `20261229100100_brick_device_turns`
+296. `20261229100200_brick_device_pairing_speech`
+297. `20261229150000_artifact_name_on_link`
+298. `20261230120000_drive_trash_guard`
+299. `20261230130000_task_call_counted_once`
+300. `20261230190000_artifact_name_off_carried_over`
+301. `20261230210000_version_previews`
+302. `20261230211000_file_previews`
+303. `20261230212000_bot_files_owner_index`
+304. `20261230213000_file_origin_copies`
+305. `20261231100000_brick_device_longer_keys`
 <!-- migrations:end -->
 
 **Pictures of versions and previews of files (`20261230210000_version_previews` to `20261230213000_file_origin_copies`).** The first adds the picture columns to `artifact_versions` and `library_item_versions` and creates `preview_jobs`; its triggers queue a picture for every new version, whichever Orbit saves it, and list a version's pictures for removal with its file. The second adds `from_encrypted_chat` to `bot_files`, false for every row there. `20261230212000_bot_files_owner_index` builds its index concurrently, in a migration of its own. If that build is interrupted it leaves an invalid index behind: run `DROP INDEX CONCURRENTLY IF EXISTS "bot_files_owner_id_idx";`, then `npx prisma migrate resolve --rolled-back 20261230212000_bot_files_owner_index`, and deploy again. The last one passes the mark on to every copy of a file its owner has; it replaces the trigger of the second and changes no row that has no marked copy. The three that alter tables wait at most five seconds for their lock and fail rather than hold up writes; the deploy can then be run again after the same `migrate resolve`, with that migration's name. An older Orbit still serving during the deploy, or after a rollback, keeps working: the new columns have defaults, the triggers do the rest, and nothing needs to be undone.
@@ -697,49 +722,6 @@ the statements it sends keep working against the new columns, which are all null
 **Rolling Orbit back below `20261227150000_brick_report_cases`.** An older Orbit finds a case without its code. Where the only case for a problem is a coded one, the database refuses the older Orbit's report every time, so reports of that problem are lost for as long as the older code serves. Before it serves, run `DROP TRIGGER "brick_report_notes_keep_their_case" ON "brick_report_notes";`: the older Orbit then takes those reports, and they join the coded case. After rolling forward, with no container of the older Orbit left, put it back: `CREATE TRIGGER "brick_report_notes_keep_their_case" BEFORE INSERT ON "brick_report_notes" FOR EACH ROW WHEN (NEW."code" IS NULL) EXECUTE FUNCTION "brick_report_note_keeps_its_case"();`. An older Orbit still cannot move a coded case to Working on or Fixed.
 
 **Migration 260** (`20261222120500_bot_memory_forgets_done`) numbers the Forgets: it adds `number` to `bot_memory_forgets` (the few waiting rows are numbered at once), with a sequence and a trigger that numbers each new one under a per-Brick lock, and creates one empty table, `bot_memory_forgets_done`, with a second trigger that writes a note there whenever a waiting Forget's row goes. Adding the column and the triggers holds writes to `bot_memory_forgets` for an instant. An older Orbit still serving during the deploy knows nothing of either: a Forget it makes is numbered and one reported through it is noted all the same. **A restored database backup is not put back into service by these steps alone:** follow the ones below, which stop for the owner of the production data.
-
-253. `20261217120000_discover_collections`
-254. `20261217121000_discover_collections_keep_curated`
-255. `20261217122000_discover_handle_reservations`
-256. `20261217130000_discover_decision_receipts`
-257. `20261217131000_decision_spend`
-258. `20261218160000_voice_decision`
-259. `20261222120000_bot_rows_without_email`
-260. `20261222120500_bot_memory_forgets_done`
-261. `20261222160000_library_reports`
-262. `20261222170000_brick_people`
-263. `20261222170000_friend_request_reason`
-264. `20261223060000_brick_instructions_note`
-265. `20261223110000_brick_member_key`
-266. `20261223110100_brick_member_key_validate`
-267. `20261223120000_decision_connections`
-268. `20261223120000_library_platform_reports`
-269. `20261224090000_bot_file_upload_proven`
-270. `20261224120000_brick_item_held_no_usage`
-271. `20261224160000_artifact_work_identity`
-272. `20261224160050_daily_publication_work_index`
-273. `20261224160100_artifact_version_work_index`
-274. `20261224170000_player_blocks`
-275. `20261224200000_key_refusal_runs`
-276. `20261225120000_library_platform_removals`
-277. `20261225150000_library_removal_record`
-278. `20261225170000_library_removed_stays_withdrawn_repair`
-279. `20261225220000_artifact_card_pictures`
-280. `20261226100000_drive`
-281. `20261226160000_held_friend_request_reason`
-282. `20261226160100_held_friend_request_ignored`
-283. `20261226200000_player_block_order`
-284. `20261227140000_bot_file_removal_turns`
-285. `20261227140100_bot_files_file_id_index`
-286. `20261227140200_bot_files_url_file_index`
-287. `20261227140300_nearby_shared_link_file_index`
-288. `20261227140400_nearby_shared_listed_file_index`
-289. `20261227145000_brick_run_told_event`
-290. `20261227150000_bot_file_removal_lists_end`
-291. `20261227200000_brick_work_cards`
-292. `20261229100000_brick_devices`
-293. `20261229150000_artifact_name_on_link`
-<!-- migrations:end -->
 
 **Restoring a database backup.** A backup brings back what was forgotten, deleted or taken away after it was taken (Brick memory, chats, files, Bricks, accounts, access), and it does not hold the record that it was. Bot servers also keep what Orbit had not taken when they stopped, and send it later.
 
@@ -751,7 +733,7 @@ the statements it sends keep working against the new columns, which are all null
 6. Once the restored database is cleared, and before any bot server starts, set aside the memory the bot servers kept, with or without a verified number. In the bot servers' Redis (their `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD`, database `REDIS_DB_NUMBER`, which is 1 when unset): `redis-cli -h <host> -p <port> -n <db> RENAME bots:memory:held bots:memory:held:set-aside-<date>`. When Redis has a password, never type it into a command (the shell keeps its history): first run `read -rs REDISCLI_AUTH && export REDISCLI_AUTH` (in bash; type the password, which is not shown, and press Enter), then the `redis-cli` commands, and `unset REDISCLI_AUTH` after the last one. `OK` means it is set aside; `ERR no such key` means nothing was kept. Then `EXISTS bots:memory:held`, run the same way, must answer `0`. If Redis cannot be reached, do not start any bot server. **Never rename it back while the restored database is in use:** it expires by itself within 7 days. The cost is the chat memory Orbit had not yet taken.
 7. Then start Orbit, then the bot servers. A restart of a bot server does not clear what it left in Redis, so a later restore goes through all of these steps again.
 
-**Going back to an Orbit from before the Drive (`20261226100000_drive`).** The migration only adds, so the older Orbit starts and runs, but it does not know Deleted files (`drive_trash`): it can have the uploader remove a stored file that a deleted entry still needs, and its Forget leaves those entries in place, so a later move forward could put a forgotten person's file back. Before an older Orbit is allowed to write again, have the newer one clear Deleted files for good (this cannot be undone): stop the bot servers, run `UPDATE "drive_trash" SET "deleted_at" = now() - interval '31 days';`, leave the newer Orbit running until its hourly sweep has made `SELECT count(*) FROM "drive_trash";` answer 0, then switch.
+**Going back to an Orbit from before the Drive (`20261226100000_drive`).** The migration only adds, so the older Orbit starts and runs, but it does not know Deleted files (`drive_trash`): it can have the uploader remove a stored file that a deleted entry still needs, and its Forget leaves those entries in place, so a later move forward could put a forgotten person's file back. From `20261230120000_drive_trash_guard` the database refuses that removal: an older Orbit's removal poll fails while a file of Deleted files is due, so the file stays, and no other removal in that handout goes either until you come forward again. Its Forget is still unaware of the bin. Prefer fixing forward. Before an older Orbit is allowed to write again, have the newer one clear Deleted files for good (this cannot be undone): stop the bot servers, run `UPDATE "drive_trash" SET "deleted_at" = now() - interval '31 days';`, leave the newer Orbit running until its hourly sweep has made `SELECT count(*) FROM "drive_trash";` answer 0, then switch.
 
 **The removal queue's turns and the four file-link indexes.** `20261227140000_bot_file_removal_turns` adds `bot_file_removal_queue.turn_at` (a column with a default, no rewrite) and one index on that queue, under a 5 s lock timeout; the queue is new in this release, so nothing writes to it while they are made. `20261227140100_bot_files_file_id_index`, `20261227140200_bot_files_url_file_index`, `20261227140300_nearby_shared_link_file_index` and `20261227140400_nearby_shared_listed_file_index` each build one index `CONCURRENTLY`, alone in its file, so no write waits while the existing rows are read. They have no lock limit: they wait for transactions that are already open, and block nothing while they wait. **If one is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: drop that index (`DROP INDEX CONCURRENTLY IF EXISTS "<its name, in the migration file>";`), run `prisma migrate resolve --rolled-back <the migration's name>` and deploy again. To check all four: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE indexrelid::regclass::text IN ('bot_files_file_id_idx', 'bot_files_url_file_idx', 'nearby_shared_items_link_file_idx', 'nearby_shared_items_listed_file_idx');` answers true four times.
 
