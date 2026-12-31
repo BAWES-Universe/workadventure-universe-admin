@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
+import { reportFailure } from '@/lib/report-failure';
 
 /** How many members the invitation shows, highest role first. */
 const MEMBERS_SHOWN = 24;
@@ -142,6 +143,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     });
   } catch (error) {
     console.error('Error fetching invitation:', error);
+    reportFailure('api/memberships/invitations/[id]', 'Error fetching invitation', error);
     return NextResponse.json({ error: 'Failed to fetch invitation' }, { status: 500 });
   }
 }

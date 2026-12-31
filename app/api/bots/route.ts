@@ -14,6 +14,7 @@ import { checkConfigVision } from '@/lib/bot-vision';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
 import { roomBehaviorConfigSchema, startMatchingAnswers } from '@/lib/bot-answer-length';
 import { corsHeaders } from '@/lib/cors';
+import { reportFailure } from '@/lib/report-failure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -300,6 +301,7 @@ export async function GET(request: NextRequest) {
       return response;
     }
     console.error('Error fetching bots:', error);
+    reportFailure('api/bots', 'Error fetching bots', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -610,6 +612,7 @@ export async function POST(request: NextRequest) {
       return response;
     }
     console.error('Error creating bot:', error);
+    reportFailure('api/bots', 'Error creating bot', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

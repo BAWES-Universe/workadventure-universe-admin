@@ -9,7 +9,6 @@ import { visibleUserUuid } from '@/lib/visible-identity';
 import { isBotHidden } from '@/lib/bot-privacy';
 import { repliesSoFar } from '@/lib/bot-usage-report';
 import { storedPlayerId } from '@/lib/player-id';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -109,7 +108,6 @@ export async function POST(
       } catch (err) {
         // Database error during lookup - log but continue as guest
         console.error(`Error looking up user (${storedPlayerId(userUuid)}):`, err);
-        reportFailure('api/bots/[id]/conversations', 'Error looking up user (…)', err);
         finalIsGuest = true;
       }
     } else {
@@ -139,7 +137,6 @@ export async function POST(
         await prisma.$executeRaw`UPDATE "bots_conversations_recent" SET "user_uuid" = ${savedAs}, "ended_at" = CASE WHEN "ended_at" = "started_at" THEN "started_at" + interval '1 millisecond' ELSE "ended_at" END WHERE "bot_id" = ${botId} AND "user_uuid" = ${userUuid}`;
       } catch (error) {
         console.error('Error moving an earlier chat to the saved id:', error instanceof Error ? error.message : 'unknown');
-        reportFailure('api/bots/[id]/conversations', 'Error moving an earlier chat to the saved id', error);
       }
     }
 
@@ -266,7 +263,6 @@ export async function POST(
         } catch (updateError: any) {
           const msg = updateError?.message || 'Unknown error';
           console.error(`Error updating existing conversation: ${msg}`);
-          reportFailure('api/bots/[id]/conversations', 'Error updating existing conversation: …', updateError);
         }
       }
       
@@ -282,7 +278,6 @@ export async function POST(
     }
 
     console.error('Error in conversation storage endpoint:', error?.message || 'Unknown error');
-    reportFailure('api/bots/[id]/conversations', 'Error in conversation storage endpoint', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }
@@ -396,7 +391,6 @@ export async function GET(
     }
 
     console.error('Error querying conversations:', error);
-    reportFailure('api/bots/[id]/conversations', 'Error querying conversations', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import { isWaiting, verifyOrder } from '@/lib/app-direct/pay';
 import { getBrickLimits } from '@/lib/bot-limits';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -25,7 +24,6 @@ async function notice(params: Promise<{ orderId: string }>) {
     }
   } catch (error) {
     console.error('[PagePayments] A notice could not be checked:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/app-pay/notice/[orderId]', '[PagePayments] A notice could not be checked', error);
     // Our own failure (a database error, say): the service is asked to come back, never told it was handled
     return NextResponse.json({ ok: false, retry: true }, { status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '5' } });
   }

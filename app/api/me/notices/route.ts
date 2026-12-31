@@ -4,6 +4,7 @@ import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { openNotices } from '@/lib/notices';
 import { dropOrphanedToolSignInNotices } from '@/lib/tool-signin';
 import { refreshStoppedNotices } from '@/lib/ai-key-model-marks';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -36,6 +37,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('[Notices] List failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/notices', '[Notices] List failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

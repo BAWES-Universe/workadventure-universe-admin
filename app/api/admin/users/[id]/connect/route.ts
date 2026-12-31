@@ -10,7 +10,6 @@ import {
   type Account,
   type FriendAction,
 } from '@/lib/friends';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -44,7 +43,6 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     );
   } catch (error) {
     console.error('Error reading how two people stand:', error);
-    reportFailure('api/admin/users/[id]/connect', 'Error reading how two people stand', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -65,7 +63,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } catch (error) {
     if (error instanceof FriendsError) return NextResponse.json({ error: error.code }, { status: error.status });
     console.error('Error changing how two people stand:', error);
-    reportFailure('api/admin/users/[id]/connect', 'Error changing how two people stand', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

@@ -9,7 +9,6 @@ import { NOT_SYSTEM_USER } from '@/lib/system-user';
 import { canSeeWorld } from '@/lib/room-visibility';
 import { BUILT_IN_ROLES } from '@/lib/roles';
 import { notifyInvitation } from '@/lib/push-messages';
-import { reportFailure } from '@/lib/report-failure';
 
 const inviteMemberSchema = z.object({
   userId: z.string().uuid(),
@@ -165,7 +164,6 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error fetching world members:', error);
-    reportFailure('api/admin/worlds/[id]/members', 'Error fetching world members', error);
     return NextResponse.json(
       { error: 'Failed to fetch members' },
       { status: 500 }
@@ -373,7 +371,6 @@ export async function POST(
       );
     }
     console.error('Error inviting member:', error);
-    reportFailure('api/admin/worlds/[id]/members', 'Error inviting member', error);
     return NextResponse.json(
       { error: 'Failed to invite member' },
       { status: 500 }

@@ -6,6 +6,7 @@ import { acceptSorterPick, actionTitle, sortAction, withoutProvider } from '@/li
 import { readOverrides } from '@/lib/app-adapter/settings';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 import { ownActionList, type OwnAction } from '@/lib/github/actions';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Each ready-made App's list of actions, kept once for everyone (table `app_actions`), sorted by Universe (lib/app-actions/sort.ts).
@@ -96,6 +97,7 @@ async function readAndSave(toolkit: string): Promise<boolean> {
     listed = own ? fromOwnList(own) : await adapter!.actions!(toolkit);
   } catch (error) {
     console.error('[AppActions] Could not read the actions of an App:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-actions/catalog', '[AppActions] Could not read the actions of an App', error);
     await backOff();
     return false;
   }
@@ -246,6 +248,7 @@ export async function ensureAppActions(toolkit: string, waitMs = 0): Promise<Cat
     }
   } catch (error) {
     console.error('[AppActions] Could not check the list of an App:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-actions/catalog', '[AppActions] Could not check the list of an App', error);
     return null;
   }
 }

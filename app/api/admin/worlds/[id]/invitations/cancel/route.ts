@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { z } from 'zod';
 import { getSessionUser } from '@/lib/auth-session';
-import { reportFailure } from '@/lib/report-failure';
 
 const cancelInvitationSchema = z.object({
   invitationId: z.string().uuid(),
@@ -100,7 +99,6 @@ export async function POST(
       );
     }
     console.error('Error cancelling invitation:', error);
-    reportFailure('api/admin/worlds/[id]/invitations/cancel', 'Error cancelling invitation', error);
     return NextResponse.json(
       { error: 'Failed to cancel invitation' },
       { status: 500 }

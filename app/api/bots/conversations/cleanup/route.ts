@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getViewer, isPrivileged, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -188,7 +187,6 @@ export async function DELETE(request: NextRequest) {
     }
 
     console.error('Error cleaning up all conversations:', error);
-    reportFailure('api/bots/conversations/cleanup', 'Error cleaning up all conversations', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500, headers: corsHeaders(request) }

@@ -11,6 +11,7 @@ import {
   senderNameOf,
   type NearbySharedItemInput,
 } from '@/lib/nearby-shared';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -117,6 +118,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error('[NearbyShared] List failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/nearby-shared', '[NearbyShared] List failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
@@ -163,6 +165,7 @@ export async function POST(request: NextRequest) {
     return respond(request, { saved, skipped: skipped + gone });
   } catch (error) {
     console.error('[NearbyShared] Save failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/nearby-shared', '[NearbyShared] Save failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

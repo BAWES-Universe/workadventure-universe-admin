@@ -26,6 +26,7 @@ import { setupNowIn } from '@/lib/app-adapter/settings';
 import { effectiveConnect } from '@/lib/provider-apps/values';
 import { ownActionList } from '@/lib/github/actions';
 import { actionsOfCall, offActions, offWords, refusalAnswer, toolsOfCall, withoutOffActions } from '@/lib/app-actions/link-guard';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Ready-made apps through the adapter (game #2001, step 8). Everything here answers "not there" while the adapter is off (no
@@ -219,6 +220,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           const status = error instanceof AdapterError ? error.status : undefined;
           if (status !== undefined && status >= 400 && status < 500 && status !== 429 && status !== 402 && status !== 401 && status !== 403) return { status: 'refused' as const };
           console.error('[ReadyMade] Could not connect with a key:', error instanceof AdapterError ? `provider answered ${status ?? 'nothing'}` : 'failed');
+          reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Could not connect with a key', error);
           return { status: 'unavailable' as const };
         }
         madeAccount = made.providerAccountId;
@@ -363,6 +365,7 @@ async function recordOutcome(eventId: string, appKey: string, provider: 'composi
     await prisma.appUseOutcome.createMany({ data: [{ eventId, appKey, provider, outcome: ok ? 'ok' : 'failed' }], skipDuplicates: true });
   } catch (error) {
     console.error('[ReadyMade] Could not write how a run ended:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Could not write how a run ended', error);
   }
 }
 
@@ -483,6 +486,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     return { status: 'done', answer: callParams ? await boundAppAnswer(answer, input.message.id, callParams.name, callParams.arguments) : answer };
   } catch (error) {
     console.error('[ReadyMade] Link failed:', error instanceof AdapterError ? error.message : error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Link failed', error);
     if (written) await recordOutcome(written.eventId, toolkit, written.provider, false);
     return { status: 'unavailable' };
   }
@@ -641,7 +645,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
     await recordOutcome(written.eventId, toolkit, written.provider, result.ok);
     return { status: 'done', ok: result.ok, data: result.data };
   } catch (error) {
-    if (error instanceof AdapterError) console.error('[ReadyMade] Provider failed:', error.message);
+    if (error instanceof AdapterError) { console.error('[ReadyMade] Provider failed:', error.message); reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Provider failed', error); }
     else console.error('[ReadyMade] Could not use:', error instanceof Error ? error.message : 'unknown');
     await recordOutcome(written.eventId, toolkit, written.provider, false);
     return { status: 'unavailable' };
@@ -736,6 +740,7 @@ export async function testReadyMade(connection: { id: string; source: string; se
     return { success: true, toolCount: names.length, toolNames: names, ...(incomplete ? { incomplete: true } : {}), status: lastStatus };
   } catch (error) {
     console.error('[ReadyMade] Test failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/app-adapter/ready-made', '[ReadyMade] Test failed', error);
     return failed('The app could not be reached.');
   }
 }

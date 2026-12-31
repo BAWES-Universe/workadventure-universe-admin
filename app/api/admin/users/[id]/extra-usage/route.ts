@@ -8,7 +8,6 @@ import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { wakeWaitingItems } from '@/lib/brick-items';
 import { personUsage } from '@/lib/meter-person';
-import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -46,7 +45,6 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json(await personUsage(id, new Date(), viewer.id));
   } catch (error) {
     console.error('[ExtraUsage] Could not read:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/admin/users/[id]/extra-usage', '[ExtraUsage] Could not read', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -144,7 +142,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     if (error instanceof GrantRefused) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error('[ExtraUsage] Could not give:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/admin/users/[id]/extra-usage', '[ExtraUsage] Could not give', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -202,7 +199,6 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   } catch (error) {
     if (error instanceof GrantRefused) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error('[ExtraUsage] Could not change:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('api/admin/users/[id]/extra-usage', '[ExtraUsage] Could not change', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

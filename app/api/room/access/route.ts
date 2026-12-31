@@ -19,6 +19,7 @@ import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
 import { roleLabelsForViewer, type RoleLabel } from '@/lib/room-role-labels';
 import type { FetchMemberDataByUuidSuccessResponse, ErrorApiData, ErrorApiRetryData, CompanionDetail } from '@/types/workadventure';
+import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(request: NextRequest) {
   try {
@@ -398,6 +399,7 @@ export async function GET(request: NextRequest) {
           }
         } catch (error) {
           console.error('[VisitCard] Error fetching visit card:', error);
+          reportFailure('api/room/access', '[VisitCard] Error fetching visit card', error);
           // Don't fail the request if visit card lookup fails
         }
       }
@@ -597,6 +599,7 @@ export async function GET(request: NextRequest) {
         }).catch((error: unknown) => {
           // Log but don't fail the request if analytics logging fails
           console.error('Failed to log room access analytics:', error);
+          reportFailure('api/room/access', 'Failed to log room access analytics', error);
         });
       }
       
@@ -684,6 +687,7 @@ export async function GET(request: NextRequest) {
     }
     
     console.error('Error in /api/room/access:', error);
+    reportFailure('api/room/access', 'Error in /api/room/access', error);
     const errorResponse: ErrorApiData = {
       status: "error",
       type: "error",

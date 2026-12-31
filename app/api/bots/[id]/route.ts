@@ -20,7 +20,6 @@ import { corsHeaders } from '@/lib/cors';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { brickHasNoRoomText, ownsBrick } from '@/lib/brick';
-import { reportFailure } from '@/lib/report-failure';
 
 // Ensure this route runs in Node.js runtime (not Edge) to support Prisma
 export const runtime = 'nodejs';
@@ -299,7 +298,6 @@ export async function GET(
       return response;
     }
     console.error('Error fetching bot:', error);
-    reportFailure('api/bots/[id]', 'Error fetching bot', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -661,7 +659,6 @@ export async function PUT(
       return response;
     }
     console.error('Error updating bot:', error);
-    reportFailure('api/bots/[id]', 'Error updating bot', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -801,7 +798,6 @@ export async function DELETE(
       return response;
     }
     console.error('Error deleting bot:', error);
-    reportFailure('api/bots/[id]', 'Error deleting bot', error);
     const response = NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

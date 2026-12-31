@@ -5,7 +5,6 @@ import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
-import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/admin/users/[id] - Get a single user
 export async function GET(
@@ -229,7 +228,6 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching user:', error);
-    reportFailure('api/admin/users/[id]', 'Error fetching user', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

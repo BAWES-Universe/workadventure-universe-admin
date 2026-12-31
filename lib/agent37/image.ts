@@ -4,6 +4,7 @@ import type { Agent37Client } from '@/lib/agent37/client';
 import { imageFiles } from '@/lib/agent37/image-files';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * The image every Brick computer is made from, built on Agent37 by Orbit itself (build handoff v2, step 4): no registry, no local Docker, and
@@ -158,6 +159,7 @@ export async function ensureImage(client: Agent37Client, store: ImageStore = dbI
         }
         if (build.status === 'failed') {
           console.error('[Computer] The computer image did not build:', build.error?.code ?? 'failed', build.error?.message ?? '', build.log.slice(-400));
+          reportFailure('lib/agent37/image', 'The computer image did not build', build.error);
           state = { ...state, state: 'failed', failedAt: now.toISOString(), failures: state.failures + 1, error: (build.error?.message || build.error?.code || 'failed').slice(0, 300) };
           await store.set(state);
           return state;
@@ -190,6 +192,7 @@ export async function ensureImage(client: Agent37Client, store: ImageStore = dbI
     return state;
   } catch (error) {
     console.error('[Computer] Could not move the computer image on:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/agent37/image', '[Computer] Could not move the computer image on', error);
     // A build that was made but could not be uploaded or started is a failure (the next try is after the wait); a poll that failed is not
     if (justMade && state) {
       state = { ...state, state: 'failed', failedAt: now.toISOString(), failures: state.failures + 1, error: 'The build could not be started' };

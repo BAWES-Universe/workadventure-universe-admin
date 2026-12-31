@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { isMatrixUserId } from '@/lib/matrix-id';
+import { reportFailure } from '@/lib/report-failure';
 
 export async function PUT(
   request: NextRequest,
@@ -87,6 +88,7 @@ export async function PUT(
     }
     
     console.error('Error in /api/members/[memberUUID]/chatId:', error);
+    reportFailure('api/members/[memberUUID]/chatId', 'Error in /api/members/[memberUUID]/chatId', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

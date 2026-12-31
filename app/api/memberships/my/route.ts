@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { hiddenSystemOwnerId, notSystemWorld } from '@/lib/system-user';
+import { reportFailure } from '@/lib/report-failure';
 
 // GET /api/memberships/my - Get current user's world memberships
 export async function GET(request: NextRequest) {
@@ -104,6 +105,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ memberships: membershipsWithLastVisit });
   } catch (error) {
     console.error('Error fetching memberships:', error);
+    reportFailure('api/memberships/my', 'Error fetching memberships', error);
     return NextResponse.json(
       { error: 'Failed to fetch memberships' },
       { status: 500 }

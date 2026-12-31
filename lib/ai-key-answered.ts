@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { cleanModelId } from '@/lib/ai-key-models';
 import { keyConfigWhere, keyVersionOf } from '@/lib/ai-key-refusals';
+import { reportFailure } from '@/lib/report-failure';
 
 /**
  * When each of a key's models last really answered, to a Brick's reply or to Universe's own check. Kept in the key's
@@ -46,5 +47,6 @@ export async function noteAnswered(key: AnsweredKey, model: string, now = new Da
     });
   } catch (error) {
     console.error('[AiKeys] Could not keep when a model answered:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('lib/ai-key-answered', '[AiKeys] Could not keep when a model answered', error);
   }
 }

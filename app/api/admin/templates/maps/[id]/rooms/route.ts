@@ -3,7 +3,6 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
-import { reportFailure } from '@/lib/report-failure';
 
 type ListedRoom = Prisma.RoomGetPayload<{
   include: {
@@ -174,7 +173,6 @@ export async function GET(
     });
   } catch (error) {
     console.error('Error fetching rooms for map:', error);
-    reportFailure('api/admin/templates/maps/[id]/rooms', 'Error fetching rooms for map', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

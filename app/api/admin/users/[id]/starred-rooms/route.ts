@@ -3,7 +3,6 @@ import { getViewer, isPrivileged, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
-import { reportFailure } from '@/lib/report-failure';
 
 export async function GET(
   request: NextRequest,
@@ -116,7 +115,6 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
     console.error('Error fetching starred rooms:', error);
-    reportFailure('api/admin/users/[id]/starred-rooms', 'Error fetching starred rooms', error);
     return NextResponse.json(
       { error: 'Failed to fetch starred rooms' },
       { status: 500 }

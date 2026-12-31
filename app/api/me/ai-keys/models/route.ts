@@ -4,6 +4,7 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 import { toolModels } from '@/lib/ai-key-model-list';
 import { allowKeyAttempt, loadModels } from '@/lib/ai-key-models';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -42,6 +43,7 @@ export async function POST(request: NextRequest) {
     return respond(request, { ...result, ...kept });
   } catch (error) {
     console.error('[AiKeys] Load models failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/ai-keys/models', '[AiKeys] Load models failed', error);
     return respond(request, { ok: false, message: 'Something went wrong on our side. Try again.' }, 500);
   }
 }

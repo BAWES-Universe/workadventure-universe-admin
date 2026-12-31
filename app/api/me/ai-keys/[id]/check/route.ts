@@ -5,6 +5,7 @@ import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { allowKeyAttempt } from '@/lib/ai-key-models';
 import { checkAndRecord } from '@/lib/ai-key-health';
 import { askRefusedModelsNow } from '@/lib/ai-key-model-marks';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -46,6 +47,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return respond(request, now.downSince ? { status: 'down', message: `${key.name} went down while it was being checked. Check it again.` } : { status: 'working' });
   } catch (error) {
     console.error('[AiKeys] Check failed:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/ai-keys/[id]/check', '[AiKeys] Check failed', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }

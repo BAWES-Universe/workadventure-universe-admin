@@ -3,7 +3,6 @@ import webpush, { WebPushError } from 'web-push';
 import { prisma } from '@/lib/db';
 import { getPushSettings, type PushSettings, type QuietHours } from '@/lib/push-settings';
 import { vapidPublicKey } from '@/lib/push-vapid';
-import { reportFailure } from '@/lib/report-failure';
 
 /**
  * Sends a notification to every device where someone turned them on (game #863), when their settings want this kind
@@ -11,7 +10,7 @@ import { reportFailure } from '@/lib/report-failure';
  */
 
 /** The "Notify me about" switch each notification belongs to. */
-export type PushKind = 'directMessages' | 'friendRequests' | 'memberships' | 'longJobs' | 'friendInRoom' | 'friendLive';
+export type PushKind = 'directMessages' | 'friendRequests' | 'memberships' | 'friendInRoom' | 'friendLive';
 
 export interface PushMessage {
   title: string;
@@ -28,8 +27,6 @@ export interface PushOptions {
   urgency?: 'normal' | 'high';
   /** Only these of the person's devices (a direct message arrives once per device); all of them when left out. */
   deviceIds?: string[];
-  /** Recheck order and presence just before handing a job to Web Push. Remember only transient failures. */
-  job?: { current: () => Promise<boolean>; retry: (deviceId?: string) => void };
 }
 
 const DAY = 24 * 60 * 60;
@@ -71,10 +68,7 @@ export function pushTopic(tag: string): string {
 export async function sendPush(userId: string, kind: PushKind, message: PushMessage, options: PushOptions = {}): Promise<number> {
   try {
     const vapid = vapidDetails();
-    if (!vapid) {
-      options.job?.retry();
-      return 0;
-    }
+    if (!vapid) return 0;
     const now = new Date();
     if (!wantsPush(await getPushSettings(userId), kind, now)) return 0;
 
@@ -82,7 +76,7 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
       where: { userId, enabled: true, ...(options.deviceIds ? { id: { in: options.deviceIds } } : {}) },
       select: { id: true, endpoint: true, p256dh: true, auth: true },
     });
-    if (devices.length === 0 || (options.job && !(await options.job.current()))) return 0;
+    if (devices.length === 0) return 0;
 
     const payload = JSON.stringify(message);
     const sendOptions = {
@@ -102,9 +96,7 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
           if (error instanceof WebPushError && (error.statusCode === 404 || error.statusCode === 410)) {
             await prisma.pushDevice.deleteMany({ where: { id: device.id } });
           } else {
-            options.job?.retry(device.id);
             console.error('[Push] Send failed:', error instanceof WebPushError ? error.statusCode : error instanceof Error ? error.message : 'unknown');
-            reportFailure('lib/push', '[Push] Send failed', error);
           }
           return null;
         }
@@ -116,9 +108,7 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
     }
     return delivered.length;
   } catch (error) {
-    options.job?.retry();
     console.error('[Push] Notify failed:', error instanceof Error ? error.message : 'unknown');
-    reportFailure('lib/push', '[Push] Notify failed', error);
     return 0;
   }
 }

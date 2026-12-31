@@ -4,7 +4,6 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { z } from 'zod';
-import { reportFailure } from '@/lib/report-failure';
 
 const createTemplateSchema = z.object({
   categoryId: z.string().uuid(),
@@ -66,7 +65,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ templates });
   } catch (error) {
     console.error('Error fetching templates:', error);
-    reportFailure('api/admin/templates', 'Error fetching templates', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }
@@ -146,7 +144,6 @@ export async function POST(request: NextRequest) {
       );
     }
     console.error('Error creating template:', error);
-    reportFailure('api/admin/templates', 'Error creating template', error);
     return NextResponse.json(
       { error: 'Internal server error' },
       { status: 500 }

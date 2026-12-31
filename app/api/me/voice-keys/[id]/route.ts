@@ -3,6 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { VoiceKeyRefused, deleteVoiceKey, updateVoiceKey, updateVoiceKeySchema } from '@/lib/voice-keys';
 import { forgetDiscovery } from '@/lib/voice-discovery';
+import { reportFailure } from '@/lib/report-failure';
 
 export const runtime = 'nodejs';
 
@@ -37,6 +38,7 @@ export async function PATCH(request: NextRequest, { params }: Context) {
   } catch (error) {
     if (error instanceof VoiceKeyRefused) return respond(request, { error: error.message }, error.status);
     console.error('[VoiceKeys] Could not change the key:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/voice-keys/[id]', '[VoiceKeys] Could not change the key', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
@@ -54,6 +56,7 @@ export async function DELETE(request: NextRequest, { params }: Context) {
   } catch (error) {
     if (error instanceof VoiceKeyRefused) return respond(request, { error: error.message }, error.status);
     console.error('[VoiceKeys] Could not remove the key:', error instanceof Error ? error.message : 'unknown');
+    reportFailure('api/me/voice-keys/[id]', '[VoiceKeys] Could not remove the key', error);
     return respond(request, { error: 'Internal server error' }, 500);
   }
 }
