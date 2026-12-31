@@ -9,6 +9,7 @@ import { createEngine, type DecisionEngine } from '@/lib/decisions/engine';
 import { prismaDecisionStore } from '@/lib/decisions/store-prisma';
 import { createDiscoverGate } from '@/lib/decisions/subject-gate';
 import { registerProviderAdapters } from '@/lib/decisions/provider';
+import { createSelfTest } from '@/lib/decisions/health';
 
 // No company or model is preselected. A model is added by a super admin and tried on each job it is used for.
 registerProviderAdapters();
@@ -29,6 +30,7 @@ const bookTest = (test: TestEntry) => recordMeterEvent({
 });
 
 export const decisionConfig = createConfigService({ store: prismaDecisionStore, engine: decisionEngine, askVoice, book: bookTest });
+export const selfTest = createSelfTest({ store: prismaDecisionStore, askVoice, book: bookTest });
 export const decideVoice = createVoiceService({
   store: prismaDecisionStore,
   ask: askVoice,

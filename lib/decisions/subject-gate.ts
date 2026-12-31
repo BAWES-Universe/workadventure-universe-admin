@@ -101,7 +101,7 @@ export function createDiscoverGate(verifyHandOver: (answer: CommittedVerdict, st
         await prisma.$transaction(async tx => {
           const store = decisionStoreFor(tx);
           if (!(await verifyHandOver(committed, store))) throw new Error('lost_decision_claim');
-          await commitReceipt(tx, committed, fresh.subject.contains, fresh.subject.unread);
+          await commitReceipt(tx, committed, fresh.subject.contains);
         });
       } catch (error) {
         if (await seenClaim(prisma, committed)) return;

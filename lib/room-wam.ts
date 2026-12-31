@@ -195,10 +195,17 @@ async function surveyRooms(rooms: AddressedRoom[]): Promise<{ built?: Built; emp
   const end = Date.now() + 45_000;
   try {
     const host = new URL(play).hostname;
-    const addresses = rooms
-      .filter(room => [room.universe, room.world, room.slug].every(validWamSegment))
-      .flatMap(room => roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl)
-        .map(address => ({ ...address, roomId: room.id, room: `${room.universe}/${room.world}/${room.slug}` })));
+    const addresses = rooms.flatMap(room => {
+      const name = `${room.universe}/${room.world}/${room.slug}`;
+      if (![room.universe, room.world, room.slug].every(validWamSegment)) {
+        // Only a legacy room without a stored map can safely be left out of the survey.
+        if (!room.wamUrl) return [];
+        unread = name;
+        throw new Error('Invalid room address.');
+      }
+      return roomWamAddresses(storage, host, room.universe, room.world, room.slug, room.wamUrl)
+        .map(address => ({ ...address, roomId: room.id, room: name }));
+    });
     let found: Built | undefined;
     for (let from = 0; from < addresses.length; from += 8) {
       // Each batch has its own time limit too, so one slow batch does not use up the whole time.

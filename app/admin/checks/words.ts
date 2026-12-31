@@ -22,7 +22,7 @@ interface Terms {
 
 const en = {
   title: 'Automatic checks',
-  subtitle: 'Small decisions Universe makes by itself. You’re told only if one stops answering.',
+  subtitle: 'Small decisions Universe makes by itself. You’re told only if one starts getting them wrong.',
   loadError: 'Automatic checks',
   working: 'Working',
   resting: 'Resting',
@@ -31,7 +31,7 @@ const en = {
   today: (count: string) => `${count} today.`,
   noneUnsure: 'None unsure',
   unsure: {
-    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so ${n === 1 ? 'it was' : 'they were'} listed`,
+    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so ${n === 1 ? 'it was' : 'they were'} not listed`,
     voice: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so the speaker was asked`,
   } satisfies Record<JobId, unknown>,
   unsureSecond: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so your second model was asked`,
@@ -41,8 +41,8 @@ const en = {
   fixedYesterday: 'Fixed by itself yesterday',
   fixedOn: (date: string) => `Fixed by itself on ${date}`,
   fixing: 'Being fixed by itself',
-  fixedText: (job: JobId, why: 'slow' | 'down', from: string, back: string | null) => {
-    const what = { slow: 'became slow', down: 'stopped answering' }[why];
+  fixedText: (job: JobId, why: 'slow' | 'down' | 'wrong', from: string, back: string | null) => {
+    const what = { slow: 'became slow', down: 'stopped answering', wrong: 'started getting test cases wrong' }[why];
     const check = job === 'voice' ? 'The Brick check' : 'The page check';
     const did = job === 'voice' ? 'Bricks asked people instead' : 'New pages waited';
     const after = job === 'voice' ? 'Nothing was sent without asking.' : 'No page was let through unchecked.';
@@ -187,7 +187,7 @@ export type Words = typeof en;
 
 const ar: Words = {
   title: 'الفحوص التلقائية',
-  subtitle: 'قرارات صغيرة تتخذها Universe بنفسها. لا تُخبَر إلا إذا توقف أحدها عن الإجابة.',
+  subtitle: 'قرارات صغيرة تتخذها Universe بنفسها. لا تُخبَر إلا إذا بدأ أحدها يخطئ.',
   loadError: 'الفحوص التلقائية',
   working: 'يعمل',
   resting: 'متوقف مؤقتًا',
@@ -196,7 +196,7 @@ const ar: Words = {
   today: (count) => `${count} اليوم.`,
   noneUnsure: 'لا شيء منها غير مؤكد',
   unsure: {
-    community: (_n, count) => `${count} غير مؤكدة، فأُدرِجت`,
+    community: (_n, count) => `${count} غير مؤكدة، فلم تُدرَج`,
     voice: (_n, count) => `${count} غير مؤكدة، فسُئل المتحدّث`,
   },
   unsureSecond: (_n, count) => `${count} غير مؤكدة، فسُئل نموذجك الثاني`,
@@ -207,7 +207,7 @@ const ar: Words = {
   fixedOn: (date) => `أُصلح من تلقاء نفسه في ${date}`,
   fixing: 'يجري إصلاحه من تلقاء نفسه',
   fixedText: (job, why, from, back) => {
-    const what = { slow: 'صار بطيئًا', down: 'توقف عن الإجابة' }[why];
+    const what = { slow: 'صار بطيئًا', down: 'توقف عن الإجابة', wrong: 'بدأ يخطئ في أمثلة الاختبار' }[why];
     const check = job === 'voice' ? 'فحص الكلام الموجّه إلى الـ Brick' : 'فحص الصفحات';
     const did = job === 'voice' ? 'سألت الـ Bricks الناس بدلًا منه' : 'انتظرت الصفحات الجديدة';
     const after = job === 'voice' ? 'لم يُرسَل شيء دون سؤال.' : 'لم تمرّ أي صفحة دون فحص.';

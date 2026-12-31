@@ -184,32 +184,6 @@ export const CHOSEN_SHELF_SQL = Prisma.sql`(CASE
   WHEN i."maker_shelf_state" <> 'unanswered' THEN i."maker_shelf_id"
   ELSE i."shelf_auto_id" END)`;
 
-/** What an item says about its second category, as the columns hold it. */
-export interface SecondFacts {
-  secondAutoId: string | null;
-  makerSecondState: string;
-  makerSecondId: string | null;
-}
-
-/**
- * The optional second category: the maker's answer if there is one, else the automatic suggestion. It only ever sits beside a main one
- * (`main`, as `resolveShelf` answered), never repeats it, and a retired one counts as none. A lock is about the main category only.
- */
-export function resolveSecond(facts: SecondFacts, main: string | null, retired: ReadonlySet<string> = new Set()): { shelfId: string | null; source: 'maker' | 'auto' | null } {
-  const answered = facts.makerSecondState !== 'unanswered';
-  const source = answered ? 'maker' : facts.secondAutoId ? 'auto' : null;
-  const shelfId = answered ? (facts.makerSecondState === 'shelf' ? facts.makerSecondId : null) : facts.secondAutoId;
-  return { shelfId: main && shelfId && shelfId !== main && !retired.has(shelfId) ? shelfId : null, source };
-}
-
-/** The same rule for lists, before the two "not the main one, not retired" tests the join makes. */
-export const CHOSEN_SECOND_SQL = Prisma.sql`(CASE
-  WHEN i."maker_second_state" <> 'unanswered' THEN i."maker_second_id"
-  ELSE i."second_auto_id" END)`;
-
-/** The maker's tags once they have answered, else the automatic ones. */
-export const CHOSEN_TAGS_SQL = Prisma.sql`(CASE WHEN i."tags_by_maker" THEN i."maker_tags" ELSE i."auto_tags" END)`;
-
 /** A shelf the maker may pick: it exists and is not retired. */
 export async function activeShelf(db: Db, id: string): Promise<DiscoverShelf> {
   const shelf = await db.discoverShelf.findUnique({ where: { id } });

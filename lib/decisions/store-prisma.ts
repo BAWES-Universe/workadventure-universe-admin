@@ -223,6 +223,26 @@ function build(db: Db): DecisionStore {
         },
       });
     },
+    async lastSelfTest(slot, revisionId) {
+      // Each is read on its own: however many runs could not finish since, what the last finished one said stands
+      const last = (evidence?: Prisma.DecisionEventWhereInput) => db.decisionEvent.findFirst({
+        where: { slot, revisionId, action: 'selftest', ...evidence },
+        orderBy: { createdAt: 'desc' }, select: { evidence: true, createdAt: true },
+      });
+      const latest = await last();
+      if (!latest) return null;
+      const [verdict, doubt] = await Promise.all([
+        last({ OR: [{ evidence: { path: ['passed'], equals: true } }, { evidence: { path: ['passed'], equals: false } }] }),
+        last({ evidence: { path: ['doubt'], equals: true } }),
+      ]);
+      const passedIn = (row: { evidence: unknown } | null) => (row?.evidence as { passed?: unknown } | null)?.passed;
+      return {
+        passed: (passedIn(verdict) as boolean | undefined) ?? null,
+        finished: typeof passedIn(latest) === 'boolean' && !(latest.evidence as { again?: boolean } | null)?.again,
+        doubt: !!doubt && (!verdict || doubt.createdAt > verdict.createdAt),
+        at: latest.createdAt,
+      };
+    },
     async getSpend(slot) {
       const [row] = await db.$queryRaw<Array<{ committed: bigint; retries: number | null }>>`
         SELECT "committed_micros" AS committed, "paid_reject_retries" AS retries FROM "decision_spend" WHERE "slot" = ${slot}`;

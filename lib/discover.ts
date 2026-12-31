@@ -1,7 +1,6 @@
 import { Prisma, type DiscoverItem, type DiscoverListing } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { MAX_TAGS, cleanTags, isTag } from '@/lib/discover-tags';
 import {
   CHOSEN_SHELF_SQL,
   DiscoverError,
@@ -10,9 +9,6 @@ import {
   resolveShelf,
   type ChoiceState,
   type ShelfSource,
-  CHOSEN_SECOND_SQL,
-  CHOSEN_TAGS_SQL,
-  resolveSecond,
 } from '@/lib/discover-shelves';
 import {
   isCantVerifyReason,
@@ -21,7 +17,7 @@ import {
   type CantVerifyReason,
   type NeedsChangesReason,
   type OffReason,
-  type ReasonCode, isUndecidedReason,
+  type ReasonCode,
 } from '@/lib/discover-reasons';
 
 /**
@@ -627,7 +623,7 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsCh
       await logListing(tx, item, started, found!.state, 'checking', null, actorId);
     }
   }
-  if (started) await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null, secondAutoId: null, autoTags: [] } });
+  if (started) await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
 }
 
 /**
@@ -698,20 +694,12 @@ export type ShelfInput = 'auto' | 'none' | { shelfId: string };
 export interface DiscoverInput {
   on?: boolean;
   shelf?: ShelfInput;
-  /** The optional second category. */
-  second?: ShelfInput;
-  /** The maker's tags, or "auto" to go back to the suggested ones. An empty list means none. */
-  tags?: 'auto' | string[];
 }
 
-const shelfInput = z.union([z.literal('auto'), z.literal('none'), z.string().uuid().transform((shelfId) => ({ shelfId }))]).optional();
-
-/** The body of the maker's request: a category is "auto", "none" or a shelf id; tags are "auto" or up to five known tags. */
+/** The body of the maker's request: "auto", "none" or a shelf id. */
 export const discoverFields = {
   on: z.boolean().optional(),
-  shelf: shelfInput,
-  second: shelfInput,
-  tags: z.union([z.literal('auto'), z.array(z.string().refine(isTag, 'Not a tag')).max(MAX_TAGS).transform(cleanTags)]).optional(),
+  shelf: z.union([z.literal('auto'), z.literal('none'), z.string().uuid().transform((shelfId) => ({ shelfId }))]).optional(),
 };
 export const discoverInputSchema = z.object(discoverFields).strict();
 
@@ -737,9 +725,7 @@ async function logShelf(tx: Db, before: DiscoverItem, after: DiscoverItem, level
   const retired = await retiredIds(tx);
   const from = resolveShelf(before, retired);
   const to = resolveShelf(after, retired);
-  const second = resolveSecond(after, to.shelfId, retired).shelfId;
-  const tags = after.tagsByMaker ? after.makerTags : after.autoTags;
-  await tx.discoverEvent.create({ data: { itemId: after.id, kind: level === 'lock' ? 'lock' : 'shelf', actorId, data: { level, from: from.shelfId, to: to.shelfId, source: to.source, second, tags } } });
+  await tx.discoverEvent.create({ data: { itemId: after.id, kind: level === 'lock' ? 'lock' : 'shelf', actorId, data: { level, from: from.shelfId, to: to.shelfId, source: to.source } } });
 }
 
 /**
@@ -748,36 +734,20 @@ async function logShelf(tx: Db, before: DiscoverItem, after: DiscoverItem, level
  * between shelves never republishes, never undoes a check and never restarts D13: only the shelf columns change.
  */
 export async function setOnDiscover(ref: ItemRef, input: DiscoverInput, actorId: string, now: Date = new Date()): Promise<DiscoverStatus> {
-  if (input.on === undefined && input.shelf === undefined && input.second === undefined && input.tags === undefined) throw new DiscoverError('nothing_to_change', 422, 'Say what to change.');
+  if (input.on === undefined && input.shelf === undefined) throw new DiscoverError('nothing_to_change', 422, 'Say whether it is on Discover, a shelf, or both.');
   await prisma.$transaction(async (tx) => {
     await lockSubject(tx, ref);
     const item = await ensureItem(tx, ref, now);
-    const picked = async (answer: ShelfInput): Promise<{ state: ChoiceState; shelfId: string | null }> => {
-      if (answer === 'auto') return { state: 'unanswered', shelfId: null };
-      if (answer === 'none') return { state: 'none', shelfId: null };
-      const shelf = await activeShelf(tx, answer.shelfId);
-      assertShelfFits(shelf, ref.kind);
-      return { state: 'shelf', shelfId: shelf.id };
-    };
-    // One request may change all three, so swapping the two categories never passes through a state where both are the same
-    const data: Prisma.DiscoverItemUncheckedUpdateInput = {};
-    let next: DiscoverItem = item;
     if (input.shelf !== undefined) {
-      const main = await picked(input.shelf);
-      const change = { makerShelfState: main.state, makerShelfId: main.shelfId };
-      Object.assign(data, change);
-      next = { ...next, ...change };
-    }
-    if (input.second !== undefined) {
-      const second = await picked(input.second);
-      if (second.shelfId && second.shelfId === resolveShelf(next, await retiredIds(tx)).shelfId) throw new DiscoverError('same_category', 422, 'The second category must differ from the main one.');
-      Object.assign(data, { makerSecondState: second.state, makerSecondId: second.shelfId });
-    }
-    if (input.tags !== undefined) {
-      Object.assign(data, input.tags === 'auto' ? { tagsByMaker: false, makerTags: [] } : { tagsByMaker: true, makerTags: cleanTags(input.tags) });
-    }
-    if (Object.keys(data).length) {
-      const saved = await tx.discoverItem.update({ where: { id: item.id }, data });
+      let choice: { makerShelfState: ChoiceState; makerShelfId: string | null };
+      if (input.shelf === 'auto') choice = { makerShelfState: 'unanswered', makerShelfId: null };
+      else if (input.shelf === 'none') choice = { makerShelfState: 'none', makerShelfId: null };
+      else {
+        const picked = await activeShelf(tx, input.shelf.shelfId);
+        assertShelfFits(picked, ref.kind);
+        choice = { makerShelfState: 'shelf', makerShelfId: picked.id };
+      }
+      const saved = await tx.discoverItem.update({ where: { id: item.id }, data: choice });
       await logShelf(tx, item, saved, 'maker', actorId);
     }
     if (input.on !== undefined && input.on !== item.onDiscover) {
@@ -839,8 +809,6 @@ export interface DiscoverStatus {
   held?: true;
   /** The Discover item (null until the setting or the shelf was first set): what an admin lock names. */
   itemId: string | null;
-  /** When the listed version went on Discover. */
-  listedAt?: string;
   /** The maker's setting. */
   on: boolean;
   /**
@@ -860,13 +828,6 @@ export interface DiscoverStatus {
     /** Set by Universe: who is a role, never a person's id or name. */
     lock: { state: 'shelf' | 'none'; shelfId: string | null; by: 'universe'; at: string | null } | null;
   };
-  second: {
-    chosen: string | null;
-    source: 'maker' | 'auto' | null;
-    maker: { state: ChoiceState; shelfId: string | null };
-    auto: string | null;
-  };
-  tags: { chosen: string[]; source: 'maker' | 'auto' | null };
 }
 
 /**
@@ -920,12 +881,8 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
     }
   }
   const retired = new Set((await prisma.discoverShelf.findMany({ where: { retiredAt: { not: null } }, select: { id: true } })).map((shelf) => shelf.id));
-  const facts = item ?? { shelfAutoId: null, makerShelfState: 'unanswered', makerShelfId: null, lockState: 'unlocked', lockShelfId: null, secondAutoId: null, makerSecondState: 'unanswered', makerSecondId: null, tagsByMaker: false, makerTags: [] as string[], autoTags: [] as string[] };
+  const facts = item ?? { shelfAutoId: null, makerShelfState: 'unanswered', makerShelfId: null, lockState: 'unlocked', lockShelfId: null };
   const resolved = resolveShelf(facts, retired);
-  const also = resolveSecond(facts, resolved.shelfId, retired);
-  const second: DiscoverStatus['second'] = { chosen: also.shelfId, source: also.source, maker: { state: facts.makerSecondState as ChoiceState, shelfId: facts.makerSecondId }, auto: facts.secondAutoId };
-  const chosenTags = facts.tagsByMaker ? facts.makerTags : facts.autoTags;
-  const tags: DiscoverStatus['tags'] = { chosen: cleanTags(chosenTags), source: facts.tagsByMaker ? 'maker' : chosenTags.length ? 'auto' : null };
   const shelf: DiscoverStatus['shelf'] = {
     chosen: resolved.shelfId,
     source: resolved.source,
@@ -933,33 +890,31 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
     auto: facts.shelfAutoId,
     lock: item && item.lockState !== 'unlocked' ? { state: item.lockState as 'shelf' | 'none', shelfId: item.lockShelfId, by: 'universe', at: item.lockedAt?.toISOString() ?? null } : null,
   };
-  if (!item || !item.onDiscover || !candidate) return { itemId: item?.id ?? null, on: false, state: 'off', version: null, reason: null, shelf, second, tags };
-  if (candidate.version === null) return { itemId: item.id, on: true, state: 'not_listed', version: null, reason: reasonOf(candidate.whyNone), shelf, second, tags };
+  if (!item || !item.onDiscover || !candidate) return { itemId: item?.id ?? null, on: false, state: 'off', version: null, reason: null, shelf };
+  if (candidate.version === null) return { itemId: item.id, on: true, state: 'not_listed', version: null, reason: reasonOf(candidate.whyNone), shelf };
   // A maker who is banned from everywhere is in no list: said as "not listed", whatever the listing says (it is left as it is for when the ban ends)
-  if (candidate.banned) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: reasonOf('unavailable'), shelf, second, tags };
+  if (candidate.banned) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: reasonOf('unavailable'), shelf };
   const listing = item.listings.find((one) => one.versionNumber === candidate!.version);
   // A hold that reaches the item in the SAME snapshot decides what is said, whatever the stored listing says yet (the repair above, or the step that fans a hold out to a copy, may not have written it), whatever counter the
   // listing carries (a legacy writer may have ended and restored the publication again since) and even when the version has no listing at all (a legacy writer published a new version after the repair): the lists and the
   // queue already leave a held item out, so it is "needs changes" with the hold's reason, never "Checking" for a check nobody will be asked, and never "not listed" without the reason. A listing that is off from an earlier time (a version
   // that was published before, then ended, and published again by a legacy writer) is no exception: what it says is the old state, and the maker is told why the item is held.
-  if (hold) return { held: true, itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf, second, tags };
+  if (hold) return { held: true, itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
   // Only a listing that is there says where it stands; a version with none (and no hold) is simply not listed (never "Checking" with nothing queued)
-  if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf, second, tags };
+  if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   // The listing and the counter come from one snapshot: a listing made under another counter than the publication has now (its publication was ended and restored by something that did not tell
   // Discover, after the repair above or when the repair could not run) says nothing about what is published now. It is not listed until the sweep (or the next read) has asked again
-  if (listing.gateGen !== gate) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf, second, tags };
+  if (listing.gateGen !== gate) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   // An approval or a question asked before a hold that reached this item was released (the release is in this snapshot, its fan-out to this item has not run yet) is not the one the queue will answer: it is asked again
   // by the next step, and until then it is not listed (a question asked after the release says "Checking" as before)
-  if (releasedAfter(listing, released) !== null) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf, second, tags };
-  // "On Discover since": told only while it is listed
-  const since = listing.state === 'on_discover' && listing.listedAt ? { listedAt: listing.listedAt.toISOString() } : {};
-  return { itemId: item.id, on: true, state: listing.state as ListingState, ...since, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf, second, tags };
+  if (releasedAfter(listing, released) !== null) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
+  return { itemId: item.id, on: true, state: listing.state as ListingState, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
 }
 
 // ---- The check engine's side --------------------------------------------------------------------------------------
 
 export type CheckOutcome =
-  | { kind: 'pass'; /** The automatic shelf, when the check is sure of one. Never a Pick. */ shelfId?: string | null; secondId?: string | null; tags?: string[] }
+  | { kind: 'pass'; /** The automatic shelf, when the check is sure of one. Never a Pick. */ shelfId?: string | null }
   | { kind: 'needs_changes'; reason: NeedsChangesReason }
   | { kind: 'cant_verify'; reason: CantVerifyReason };
 
@@ -1096,17 +1051,11 @@ export type Accepted = { accepted: true; state: ListingState } | { accepted: fal
 
 /** A check's answer must be one of the three shapes, with a fixed reason where it has one: nothing a check sends is trusted as it comes. */
 function checkedOutcome(outcome: unknown): CheckOutcome {
-  const given = outcome as { kind?: unknown; reason?: unknown; shelfId?: unknown; secondId?: unknown; tags?: unknown } | null;
+  const given = outcome as { kind?: unknown; reason?: unknown; shelfId?: unknown } | null;
   switch (given?.kind) {
     case 'pass':
       if (given.shelfId !== undefined && given.shelfId !== null && (typeof given.shelfId !== 'string' || given.shelfId.length === 0)) throw new DiscoverError('invalid_outcome', 422, 'That is not an answer Discover knows.');
-      // The extras never make a pass invalid: anything that is not what it should be is left out
-      return {
-        kind: 'pass',
-        ...(given.shelfId !== undefined ? { shelfId: given.shelfId as string | null } : {}),
-        ...(typeof given.secondId === 'string' && given.secondId ? { secondId: given.secondId } : {}),
-        ...(Array.isArray(given.tags) ? { tags: cleanTags(given.tags.filter((tag): tag is string => typeof tag === 'string')) } : {}),
-      };
+      return { kind: 'pass', ...(given.shelfId !== undefined ? { shelfId: given.shelfId as string | null } : {}) };
     case 'needs_changes':
       if (!isNeedsChangesReason(given.reason)) throw new DiscoverError('invalid_reason', 422, 'That is not a reason Discover knows.');
       return { kind: 'needs_changes', reason: given.reason };
@@ -1152,7 +1101,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     const replacement = handover?.replace;
     if (replacement) {
       const answered = listing.state === 'on_discover' || (listing.state === 'needs_changes' && !!listing.heldReason)
-        || (listing.state === 'cant_verify' && isUndecidedReason(listing.reasonCode));
+        || (listing.state === 'cant_verify' && listing.reasonCode === 'coverage_missing');
       if (!answered) return stale;
       const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
       if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
@@ -1194,14 +1143,8 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         if (asked.retiredAt) autoShelf = null;
       }
       await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
-      // The second category is an extra: one that is gone, retired or does not fit is left out, never a reason to refuse the pass
-      let autoSecond = outcome.secondId ?? null;
-      if (autoSecond) {
-        const also = await tx.discoverShelf.findUnique({ where: { id: autoSecond }, select: { artifactsOnly: true, retiredAt: true } });
-        if (!also || also.retiredAt || (also.artifactsOnly && ref.kind !== 'artifact') || autoSecond === autoShelf) autoSecond = null;
-      }
       if (outcome.shelfId !== undefined) {
-        const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf, secondAutoId: autoSecond, autoTags: cleanTags(outcome.tags ?? []) } });
+        const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);
       }
       await logListing(tx, item, listing, listing.state, 'on_discover', null, null);
@@ -1258,7 +1201,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
  * is too large (asking again would end the same way; a smaller version is a new version); a listing that needs changes waits for a new
  * version, as the maker is told. The wait grows each time (recheckDelayMs).
  */
-export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: CantVerifyReason }): Promise<boolean> {
+export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: 'check_unavailable' | 'coverage_missing' }): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return false;
   const ref = refOf(found.item);
@@ -1286,7 +1229,7 @@ export async function recheckListing(listingId: string, askedNow?: Date, expecte
     }
     const { released } = reaching;
     const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, askedAtTick(clock, released), gate), listedAt: null } });
-    await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null, secondAutoId: null, autoTags: [] } });
+    await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
     await logListing(tx, item, next, 'cant_verify', 'checking', null, null);
     return true;
   });
@@ -1555,15 +1498,11 @@ export interface ListedItem {
   listedAt: Date;
   /** The shelf it sits on, or null: shown in New only. */
   shelfId: string | null;
-  secondShelfId: string | null;
-  tags: string[];
 }
 
 export interface ListOptions {
   /** A shelf id, or "new" for everything that is On Discover, newest first. */
   shelf: string;
-  /** Only what carries this tag. */
-  tag?: string;
   limit?: number;
   /** Where the last page ended. */
   after?: { listedAt: Date; listingId: string } | null;
@@ -1666,18 +1605,10 @@ export function discoverListingSql(now: Date): Prisma.Sql {
     LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
     LEFT JOIN "bots" b ON b."id" = t."bot_id"
     LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL
-    LEFT JOIN "discover_shelves" sh2 ON sh2."id" = ${CHOSEN_SECOND_SQL} AND sh2."retired_at" IS NULL AND sh2."id" <> sh."id"
     WHERE l."state" = 'on_discover' AND l."listed_at" IS NOT NULL
       AND ${stillEligibleSql(now)}
       AND ${notHeldSql()}
       AND NOT ${staleSql()}`;
-}
-
-/** A category holds what has it as its main one or its second; a tag narrows that further. */
-export function shelfClause(options: Pick<ListOptions, 'shelf' | 'tag'>): Prisma.Sql {
-  const shelf = options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND (sh."id" = ${options.shelf} OR sh2."id" = ${options.shelf})`;
-  const tag = options.tag ? Prisma.sql`AND ${options.tag} = ANY(${CHOSEN_TAGS_SQL})` : Prisma.empty;
-  return Prisma.sql`${shelf} ${tag}`;
 }
 
 /**
@@ -1688,10 +1619,10 @@ export function shelfClause(options: Pick<ListOptions, 'shelf' | 'tag'>): Prisma
  */
 export async function listOnDiscover(options: ListOptions, now: Date = new Date(), filter: Prisma.Sql = Prisma.empty): Promise<{ items: ListedItem[]; next: { listedAt: Date; listingId: string } | null }> {
   const limit = Math.max(1, Math.min(options.limit ?? 24, 100));
-  const onShelf = shelfClause(options);
+  const onShelf = options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND sh."id" = ${options.shelf}`;
   const after = options.after ? Prisma.sql`AND (l."listed_at", l."id") < (${options.after.listedAt}, ${options.after.listingId})` : Prisma.empty;
-  const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null; second_shelf_id: string | null; tags: string[] }>>(Prisma.sql`
-    SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id, sh2."id" AS second_shelf_id, ${CHOSEN_TAGS_SQL} AS tags
+  const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null }>>(Prisma.sql`
+    SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id
     ${discoverListingSql(now)}
       ${onShelf}
       ${filter}
@@ -1706,8 +1637,6 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
     version: row.version_number,
     listedAt: row.listed_at,
     shelfId: row.shelf_id,
-    secondShelfId: row.second_shelf_id,
-    tags: row.tags,
   }));
   const last = page[page.length - 1];
   return { items, next: rows.length > limit && last ? { listedAt: last.listed_at, listingId: last.listing_id } : null };

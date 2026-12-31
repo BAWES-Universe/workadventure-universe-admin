@@ -231,7 +231,7 @@ export const gameZone = (headers: Pick<Headers, 'get'>): string | undefined => h
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
 
-/** `shelf`, `second`: "auto" (Universe chooses), "none" or a shelf id. `tags`: "auto" or up to five tags. */
+/** `shelf`: "auto" (Universe chooses), "none" (New only) or a shelf id. */
 export const discoverSchema = z.object({ viewer: viewerSchema, ...discoverFields }).strict();
 
 export const deleteSchema = z.object({ viewer: viewerSchema }).strict();
@@ -243,8 +243,7 @@ export const mineSchema = z.object({ person: personSchema }).strict();
 /** Where a page of a list starts: 0 for the first, then the `next` the previous page gave. */
 export const listOffset = z.number().int().min(0).max(1_000_000);
 
-/** `botId` and `kind`: only what that Brick made, or only one kind (the Drive's filters). */
-export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional(), botId: z.string().min(1).max(255).optional(), kind: z.enum(ARTIFACT_KINDS).optional() }).strict();
+export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional() }).strict();
 
 /** `botId`: a direct chat with a bot also lists what that bot made for this person in other chats (nearby chat, say). */
 export const chatListSchema = z.object({

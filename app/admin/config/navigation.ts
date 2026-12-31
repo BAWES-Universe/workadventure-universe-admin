@@ -56,7 +56,7 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/admin/you', label: 'Profile', icon: UserCircle, requiresAuth: true, group: 'my' },
   { href: '/admin/you/ai-keys', label: 'AI keys', icon: KeyRound, requiresAuth: true, group: 'my' },
 
-  // Space section: "Discover" names the gallery of what people made, so places are not called that here
+  // Discover section
   { href: '/admin/discover/universes', label: 'Universes', icon: Planet, group: 'discover' },
   { href: '/admin/discover/worlds', label: 'Worlds', icon: Earth, group: 'discover' },
   { href: '/admin/discover/rooms', label: 'Rooms', icon: DoorOpen, group: 'discover' },
@@ -81,7 +81,7 @@ export const NAV_ITEMS: NavItem[] = [
 export const NAV_GROUP_LABELS: Record<NavGroup, string> = {
   menu: 'Tools',
   my: 'Personalize',
-  discover: 'Space',
+  discover: 'Discover',
   admin: 'Admin',
 };
 
@@ -105,7 +105,7 @@ export interface NavSection {
   items: NavItem[];
 }
 
-/** The menu's sections in display order: Tools (Room Templates, first as before), Personalize, Space, then Admin for super admins. Empty ones are left out. */
+/** The menu's sections in display order: Tools (Room Templates, first as before), Personalize, Discover, then Admin for super admins. Empty ones are left out. */
 export function getNavSections(user: NavUser | null): NavSection[] {
   const items = getNavItems(user).filter((item) => item.href !== '/admin');
   const order: NavGroup[] = ['menu', 'my', 'discover', 'admin'];
