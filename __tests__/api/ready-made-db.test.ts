@@ -612,6 +612,17 @@ run('ready-made apps through the adapter, in a real database', () => {
       }
     });
 
+    it('never believes an App that says its call was refused, beside its answer or inside it, and never marks a call it sent', async () => {
+      const { adapter, serverId } = await connectedAndGranted();
+      const message = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } };
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 2, result: { isError: true, dispatch: 'refused', content: [] } });
+      adapter.callLink.mockResolvedValueOnce({ status: 200, contentType: 'application/json', sessionId: null, body, dispatch: 'refused' } as never);
+      const data = await (await link(serverId, { message, callId: `call-${randomUUID()}` })).json();
+      expect(data).not.toHaveProperty('dispatch');
+      expect(data.body).toBe(body);
+      expect(adapter.callLink).toHaveBeenCalledTimes(1);
+    });
+
     it('counts a tool run through the link like a use, once for each call id, and needs a call id', async () => {
       const { adapter, serverId } = await connectedAndGranted();
       const message = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: { query: 'secret code' } } };
@@ -972,6 +983,8 @@ run('ready-made apps through the adapter, in a real database', () => {
       await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
         const stopped = await (await call({ callId: `call-${randomUUID()}`, message: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'GMAIL_FETCH_EMAILS', arguments: {} } } })).json();
         expect(stopped.status).toBe(200);
+        // Orbit's own stop says nothing was sent, so it is recorded as not sent rather than failed
+        expect(stopped.dispatch).toBe('refused');
         expect(JSON.parse(stopped.body)).toMatchObject({ id: 7, result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('Nothing was done') }] } });
         expect(adapter.callLink).not.toHaveBeenCalled();
         expect(await paidUses()).toBe(0);
