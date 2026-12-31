@@ -260,8 +260,10 @@ model Artifact {
   openScope     String    @default("chat") @map("open_scope") @db.VarChar(20)
   // Who can ask for changes: owner (only the owner) | openers (everyone who can open it, in its chat)
   changeScope   String    @default("owner") @map("change_scope") @db.VarChar(20)
-  // Whether the page its link opens (and that link's preview) names the owner beside the Brick. Inside Universe the name always shows.
-  nameOnLink    Boolean?   @map("name_on_link")
+  // 0.5.11's per-page "Show my name" choice. No code reads it: one setting per person replaced it (lib/discover-credit), and
+  // a migration turned that setting off for whoever had switched a page off.
+  // The column stays so that a server still on 0.5.11 works while this one is deployed, and after a rollback.
+  nameOnLink    Boolean?  @map("name_on_link") @ignore
   latestVersion Int       @default(1) @map("latest_version")
   // What the owner published (game #2115): the version people who open it by its link see instead of the latest, the title
   // it had then, and when. All three are null until the owner publishes; a link that was never published shows the latest.
@@ -285,6 +287,7 @@ model Artifact {
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
   discover DiscoverItem?
+  openReport ArtifactOpenReport?
 
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
@@ -1290,6 +1293,7 @@ model Bot {
   // A shared Brick: the people it is shared with besides its holder (`ownerId`), and the universes everyone of which may join.
   members        BrickMember[]
   teams          BrickTeam[]
+  teamChat       BrickTeamChat?
   driveTrash    DriveTrash[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
@@ -1346,6 +1350,18 @@ model BrickTeam {
   @@id([botId, universeId])
   @@index([universeId])
   @@map("brick_teams")
+}
+
+// The one team chat of a Brick a team shares (lib/brick-team-room.ts). The game's bot server makes the room; who may be in
+// it is read from the people of the Brick every time, never kept here.
+model BrickTeamChat {
+  botId     String   @id @map("bot_id")
+  roomId    String   @unique @map("room_id") @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
+
+  @@map("brick_team_chats")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so
@@ -5635,6 +5651,8 @@ model FileReviewItem {
   // What the Brick found in it, in a few lines (capped in code), and how many problems
   note       String?  @db.VarChar(600)
   findings   Int      @default(0)
+  // Each problem found in this file, with where it is: [{ text, page?, tab?, onComputer? }] (bounds in `lib/file-reviews.ts`). The finished card links each one to its page
+  problems   Json     @default("[]")
   reviewedAt DateTime? @map("reviewed_at")
 
   review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
@@ -6196,4 +6214,28 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
+}
+
+// Only daily counts and a disclosure-checked answer. No account or opening identifiers.
+model ArtifactOpenReport {
+  artifactId String   @id @map("artifact_id")
+  zone       String
+  untilDay   DateTime @map("until_day") @db.Date
+  report     Json
+  artifact   Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  days       ArtifactOpenDay[]
+
+  @@map("artifact_open_reports")
+}
+
+model ArtifactOpenDay {
+  artifactId String   @map("artifact_id")
+  day        DateTime @db.Date
+  game       Int
+  public     Int
+  capped     Boolean
+  rollup     ArtifactOpenReport @relation(fields: [artifactId], references: [artifactId], onDelete: Cascade)
+
+  @@id([artifactId, day])
+  @@map("artifact_open_days")
 }

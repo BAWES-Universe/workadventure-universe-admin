@@ -78,7 +78,7 @@ describe('artifact lists for people (#1474)', () => {
     resetPruneClock();
     addUser('owner');
     addUser('friend');
-    addBot('bot1', 'Scout');
+    addBot('bot1', 'Brick');
     (checkBotAccess as jest.Mock).mockReset().mockResolvedValue({ allowed: true, code: 'allowed', reason: null });
     (loadBotPrivacy as jest.Mock).mockReset().mockResolvedValue({ universeHides: false, choice: 'follow', hidden: false });
   });
@@ -224,7 +224,7 @@ describe('artifact lists for people (#1474)', () => {
       const direct = await makeOne(person('owner'), DM, 'Direct');
       const res = await openMine('owner', direct.id);
       expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ title: 'Direct', kind: 'page', makerName: 'Scout', version: 1 });
+      expect(res.body).toMatchObject({ title: 'Direct', kind: 'page', makerName: 'Brick', version: 1 });
       expect(typeof res.body.url).toBe('string');
       expect((await openMine('friend', direct.id)).status).toBe(404);
       expect((await openMine('owner', '00000000-0000-4000-8000-000000000000')).status).toBe(404);

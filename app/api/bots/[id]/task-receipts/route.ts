@@ -5,6 +5,7 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { closeReceipt, openReceipt, renewReceipt } from '@/lib/task-receipts';
 import { paidBy } from '@/lib/paid-by';
+import { onBrickTeam } from '@/lib/brick-team-room';
 
 export const runtime = 'nodejs';
 
@@ -14,6 +15,8 @@ const bodySchema = z
   .object({
     userId: z.string().min(1).max(255),
     isGuest: z.boolean().optional(),
+    // open only: the task was asked in the Brick's team chat, so whoever asked pays, not the Brick's owner
+    team: z.boolean().optional(),
     // The task: a computer job id, or the id the bot server gives an Instant task. One receipt for each Brick and task.
     taskKey: z.string().min(1).max(255),
     // open: the task begins. renew: the task is alive (a run starts, a turn ends). close: it ended (done), a failure on our side took nothing
@@ -72,7 +75,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!person.personId) return NextResponse.json({ ok: false, reason: 'not_allowed' });
     if (body.action === 'open') {
       if (!body.title) return NextResponse.json({ error: 'A title is required to open a receipt' }, { status: 400 });
-      const opened = await openReceipt({ botId: id, personId: person.personId, taskKey: body.taskKey, title: body.title, runId: body.runId, category: body.category, boundMicros: body.boundMicros });
+      if (body.team && !(await onBrickTeam(id, person.personId))) return NextResponse.json({ ok: false, reason: 'not_allowed' });
+      const asker = body.team ? { payer: { kind: 'person' as const, personId: person.personId, name: null } } : {};
+      const opened = await openReceipt({ botId: id, personId: person.personId, taskKey: body.taskKey, title: body.title, runId: body.runId, category: body.category, boundMicros: body.boundMicros, ...asker });
       const { payer, leaseUntil, ...receipt } = opened;
       return NextResponse.json({ ...receipt, leaseUntil: leaseUntil?.toISOString() ?? null, paidBy: paidBy(payer, person.personId) }, { status: opened.created ? 201 : 200 });
     }
