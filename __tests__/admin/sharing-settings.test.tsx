@@ -190,4 +190,34 @@ describe('Show my name on pages I share', () => {
     expect(theSwitch().hasAttribute('aria-busy')).toBe(false);
     expect(theSwitch().getAttribute('aria-checked')).toBe('false');
   });
+
+  it('says it is saving, and says a failure beside its own choice until that choice is tried again', async () => {
+    const answers: ((ok: boolean) => void)[] = [];
+    answer({});
+    await ready();
+    fetchMock.mockImplementation(() => new Promise((resolve) => {
+      answers.push((ok) => resolve({ ok, status: ok ? 200 : 500, json: async () => ({}) }));
+    }));
+    const state = (id: string) => screen.getByTestId(`${id}-state`).textContent;
+    theSwitch().focus();
+    fireEvent.click(theSwitch());
+    expect(state('share-name')).toBe('Saving…');
+    expect(state('share-room')).toBe('');
+    // The keyboard stays on the control being saved
+    expect(document.activeElement).toBe(theSwitch());
+    await act(async () => answers[0](false));
+    expect(state('share-name')).toBe('Couldn’t save that. Try again.');
+    // Another choice saved meanwhile leaves that message where it is
+    fireEvent.click(screen.getByTestId('share-room'));
+    fireEvent.click(screen.getByRole('option', { name: 'Friends' }));
+    await act(async () => answers[1](true));
+    expect(state('share-name')).toBe('Couldn’t save that. Try again.');
+    expect(state('share-room')).toBe('');
+    fireEvent.click(theSwitch());
+    expect(state('share-name')).toBe('Saving…');
+    await act(async () => answers[2](true));
+    expect(state('share-name')).toBe('');
+    expect(theSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByTestId('share-room').textContent).toContain('Friends');
+  });
 });

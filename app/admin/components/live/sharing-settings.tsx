@@ -21,10 +21,20 @@ type Choices = { room: Audience; passport: Audience; name: boolean };
 
 const KEY: Record<keyof Choices, string> = { room: SHARE_ROOM_KEY, passport: SHARE_PASSPORT_KEY, name: NAME_ON_PAGES_KEY };
 
+/** `set` with `field` in it or not, as a new set. */
+function marked<T>(set: ReadonlySet<T>, field: T, on: boolean): ReadonlySet<T> {
+  const next = new Set(set);
+  if (on) next.add(field);
+  else next.delete(field);
+  return next;
+}
+
 /** The caller's sharing choices, saved the moment one changes; a failed save puts the old choice back. */
 function useSharing() {
   const [choices, setChoices] = useState<Choices | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [unreadable, setUnreadable] = useState(false);
+  // The choices whose last save failed, so each says so beside itself
+  const [failed, setFailed] = useState<ReadonlySet<keyof Choices>>(new Set());
   // The choices with a save on its way: the ref refuses a second tap at once, the state marks the control as saving
   const inFlight = useRef(new Set<keyof Choices>());
   const [saving, setSaving] = useState<ReadonlySet<keyof Choices>>(new Set());
@@ -40,7 +50,7 @@ function useSharing() {
         if (!cancelled) setChoices({ room: shareRoomFromRows(rows), passport: sharePassportFromRows(rows), name });
       })
       .catch(() => {
-        if (!cancelled) setFailed(true);
+        if (!cancelled) setUnreadable(true);
       });
     return () => {
       cancelled = true;
@@ -55,7 +65,7 @@ function useSharing() {
     const before = choices[field];
     // Only this choice is set, and only it is put back: another saved meanwhile keeps its own answer
     setChoices((now) => (now ? { ...now, [field]: value } : now));
-    setFailed(false);
+    setFailed((now) => marked(now, field, false));
     try {
       const response = await authenticatedFetch('/api/me/preferences', {
         method: 'PUT',
@@ -64,13 +74,13 @@ function useSharing() {
       if (!response.ok) throw new Error(`Preferences answered ${response.status}`);
     } catch {
       setChoices((now) => (now ? { ...now, [field]: before } : now));
-      setFailed(true);
+      setFailed((now) => marked(now, field, true));
     } finally {
       inFlight.current.delete(field);
       setSaving(new Set(inFlight.current));
     }
   };
-  return { choices, failed, saving, change };
+  return { choices, unreadable, failed, saving, change };
 }
 
 /** The name a shared page would show for the caller, or null while it is unknown or there is none. */
@@ -224,9 +234,20 @@ function AudiencePick({ id, label, value, disabled, busy, onPick }: { id: string
   );
 }
 
+const SAVE_FAILED = 'Couldn’t save that. Try again.';
+
+/** Under a choice: its save on the way, told to screen readers only (the control dims), or that it failed. Always there, so changes are read out. */
+function SaveState({ id, saving, failed }: { id: string; saving: boolean; failed: boolean }) {
+  return (
+    <p className={styles.hint} role="status" data-testid={`${id}-state`}>
+      {saving ? <span className="sr-only">Saving…</span> : failed ? SAVE_FAILED : null}
+    </p>
+  );
+}
+
 /** Who sees which room you are in, who sees your passport, and whether shared pages name you. On, or everyone, until you choose otherwise. */
 export function SharingSettings() {
-  const { choices, failed, saving, change } = useSharing();
+  const { choices, unreadable, failed, saving, change } = useSharing();
   const myName = useShownName();
   // Only a choice that could not be read is locked: after a failed save it can be tried again
   const unread = choices === null;
@@ -240,6 +261,7 @@ export function SharingSettings() {
           <p className={styles.hint} id="share-room-hint">
             Shows in Live now and your friends’ list.
           </p>
+          <SaveState id="share-room" saving={saving.has('room')} failed={failed.has('room')} />
         </div>
         <AudiencePick id="share-room" label="Share which room I’m in with" value={choices?.room ?? null} disabled={unread} busy={saving.has('room')} onPick={(value) => change('room', value)} />
       </div>
@@ -251,6 +273,7 @@ export function SharingSettings() {
           <p className={styles.hint} id="share-passport-hint">
             The stamps on your profile.
           </p>
+          <SaveState id="share-passport" saving={saving.has('passport')} failed={failed.has('passport')} />
         </div>
         <AudiencePick id="share-passport" label="Show my passport to" value={choices?.passport ?? null} disabled={unread} busy={saving.has('passport')} onPick={(value) => change('passport', value)} />
       </div>
@@ -262,6 +285,7 @@ export function SharingSettings() {
           <p className={styles.hint} id="share-name-hint">
             {myName ? <>“By <bdi>{myName}</bdi> with Brick”. Off: </> : null}“By Brick”. For all your pages, old and new.
           </p>
+          <SaveState id="share-name" saving={saving.has('name')} failed={failed.has('name')} />
         </div>
         <button
           type="button"
@@ -277,9 +301,9 @@ export function SharingSettings() {
           data-testid="share-name"
         />
       </div>
-      {failed && (
+      {unreadable && (
         <p className={styles.hint} role="status">
-          Couldn’t save that. Try again.
+          {SAVE_FAILED}
         </p>
       )}
     </section>
