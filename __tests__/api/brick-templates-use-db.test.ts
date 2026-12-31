@@ -232,6 +232,22 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
       expect(await prisma.botMcpServer.count({ where: { botId: brickId } })).toBe(1);
     });
 
+    it('makes nothing when the template is no longer at the version the person read', async () => {
+      const id = await share();
+      await prisma.brickTemplate.update({ where: { id }, data: { currentVersion: 2, versions: { create: { number: 2, name: 'Recipe Brick', contentHash: `two-${tag}` } } } });
+      as(omar);
+      const before = await prisma.bot.count({ where: { ownerId: omar.id } });
+      const use = (query: string) => postUse(new NextRequest(`http://localhost/api/brick-templates/${id}/use${query}`, { method: 'POST' }), ids(id));
+      const stale = await use('?version=1');
+      expect(stale.status).toBe(409);
+      expect((await json(stale)).code).toBe('changed');
+      expect((await use('?version=abc')).status).toBe(400);
+      expect(await prisma.bot.count({ where: { ownerId: omar.id } })).toBe(before);
+      const current = await use('?version=2');
+      expect(current.status).toBe(201);
+      await remember(current);
+    });
+
     it('refuses a body that is not JSON before anything is made, and still takes no body at all', async () => {
       const id = await share();
       as(omar);
@@ -652,6 +668,28 @@ run('Brick templates: using one, finding one, taking an update, in a real databa
         await saveServerLimits({ bricks: { templateList: 10 } }, sara.id);
       }
       expect((await lists()).starred).toHaveLength(2);
+    });
+  });
+
+  describe('the maker’s name', () => {
+    it('is their maker page name while that is on, else the name they go by, and never an email address', async () => {
+      const id = await share();
+      as(omar);
+      const botId = (await remember(await makeFrom(id))).brick.id;
+      const seen = async () => [(await json(await preview(id))).template.maker, (await json(await madeFrom(botId))).madeFrom.maker];
+      expect(await seen()).toEqual([{ name: 'Sara A.' }, { name: 'Sara A.' }]);
+      await prisma.discoverMaker.create({ data: { userId: sara.id, handle: `sara-${tag}`, name: 'Chef S', enabled: true } });
+      try {
+        expect(await seen()).toEqual([{ name: 'Chef S' }, { name: 'Chef S' }]);
+      } finally {
+        await prisma.discoverMaker.deleteMany({ where: { userId: sara.id } });
+      }
+      await prisma.user.update({ where: { id: sara.id }, data: { name: 'sara@example.test' } });
+      try {
+        expect(await seen()).toEqual([{ name: 'Someone' }, { name: 'Someone' }]);
+      } finally {
+        await prisma.user.update({ where: { id: sara.id }, data: { name: 'Sara A.' } });
+      }
     });
   });
 
