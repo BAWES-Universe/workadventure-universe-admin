@@ -65,4 +65,23 @@ run('the outside list of a chat, in a real database', () => {
     // Each says the time of what is shown: never a draft's change time
     for (const artifact of seen) expect(Date.parse(artifact.updatedAt)).toBe(expected.find((e) => e.id === artifact.id)?.at);
   });
+
+  it('names each owner for the visitor, but not one who turned their name off', async () => {
+    const room = { kind: 'nearby' as const, ref: `outside-${randomUUID()}` };
+    const owner = async (name: string) => (await prisma.user.create({ data: { uuid: randomUUID(), name } })).id;
+    const sara = await owner('Sara');
+    const off = await owner('Melon');
+    await prisma.userPreference.create({ data: { userId: off, key: 'sharing.nameOnPages', value: false } });
+    for (const [title, ownerId] of [['Sara one', sara], ['Sara two', sara], ['Melon one', off]]) {
+      const id = randomUUID();
+      made.push(id);
+      await prisma.artifact.create({
+        data: { id, ownerId, makerBotId: 'bot-outside', makerName: 'Brick', title, kind: 'page', openScope: 'link', followsLatest: true, chatKind: room.kind, chatRef: room.ref },
+      });
+    }
+    const list = await listChatArtifacts({ person: { signedIn: false, name: 'Visitor' }, inChat: false, chat: room }, 0);
+    expect(Object.fromEntries(list.artifacts.map((a) => [a.title, a.owner?.name ?? null]))).toEqual({ 'Sara one': 'Sara', 'Sara two': 'Sara', 'Melon one': null });
+    await prisma.artifact.deleteMany({ where: { ownerId: { in: [sara, off] } } });
+    await prisma.user.deleteMany({ where: { id: { in: [sara, off] } } });
+  });
 });

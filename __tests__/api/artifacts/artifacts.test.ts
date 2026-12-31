@@ -13,7 +13,7 @@ import { POST as copy } from '@/app/api/artifacts/[id]/copy/route';
 import { DELETE as remove } from '@/app/api/artifacts/[id]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
-import { openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
+import { openArtifact, openByLink, pruneExpired, resetPruneClock } from '@/lib/artifact-service';
 import { addBot, addUser, db, fakeFiles, fakePrisma, legacyLink } from '../../helpers/artifacts-db';
 
 jest.mock('@/lib/db', () => ({ prisma: jest.requireActual('../../helpers/artifacts-db').fakePrisma }));
@@ -71,7 +71,7 @@ describe('artifacts', () => {
     addUser('owner');
     addUser('friend');
     addUser('stranger');
-    addBot('bot1', 'Scout');
+    addBot('bot1', 'Brick');
     (checkBotAccess as jest.Mock).mockReset().mockResolvedValue({ allowed: true, code: 'allowed', reason: null });
     (loadBotPrivacy as jest.Mock).mockReset().mockResolvedValue({ universeHides: false, choice: 'follow', hidden: false });
   });
@@ -102,7 +102,7 @@ describe('artifacts', () => {
   describe('make', () => {
     it('keeps the artifact under the person who asked, with the bot as its maker and version 1 in the bucket', async () => {
       const made = await makeApp();
-      expect(made.artifact).toMatchObject({ title: 'Quests board', kind: 'app', makerBotId: 'bot1', makerName: 'Scout', owner: { name: 'Owner' }, version: 1, openScope: 'chat', changeScope: 'owner', chatKind: 'nearby', expiresAt: null });
+      expect(made.artifact).toMatchObject({ title: 'Quests board', kind: 'app', makerBotId: 'bot1', makerName: 'Brick', owner: { name: 'Owner' }, version: 1, openScope: 'chat', changeScope: 'owner', chatKind: 'nearby', expiresAt: null });
       expect(made.version).toMatchObject({ number: 1, summary: 'First version', askedByName: 'owner', sizeBytes: Buffer.byteLength(APP) });
       expect(made.hidden).toBe(false);
       expect(db.files.get(bucketKeys()[0])).toBe(APP);
@@ -142,9 +142,9 @@ describe('artifacts', () => {
     });
 
     it('refuses someone the bot does not allow, and stores nothing', async () => {
-      (checkBotAccess as jest.Mock).mockResolvedValue({ allowed: false, code: 'not_allowed', reason: "Scout's owner limits who can chat with it." });
+      (checkBotAccess as jest.Mock).mockResolvedValue({ allowed: false, code: 'not_allowed', reason: "Brick's owner limits who can chat with it." });
       const res = await call(make, { botId: 'bot1', person: person('stranger'), chat: NEARBY, title: 'T', kind: 'app', content: APP });
-      expect(res).toMatchObject({ status: 403, body: { error: 'not_allowed', message: "Scout's owner limits who can chat with it." } });
+      expect(res).toMatchObject({ status: 403, body: { error: 'not_allowed', message: "Brick's owner limits who can chat with it." } });
       expect(db.artifacts).toHaveLength(0);
       expect(bucketKeys()).toHaveLength(0);
     });
@@ -940,7 +940,7 @@ describe('artifacts', () => {
         const made = await makeApp();
         const copied = await call(copy, { viewer: viewer(person('friend')) }, { id: made.artifact.id, ...asGame });
         const copyId = copied.body.artifact.id;
-        // The copy is the friend's, made from Scout's artifact: Scout finds it, another bot only when pointed at
+        // The copy is the friend's, made from Brick's artifact: Brick finds it, another bot only when pointed at
         const asOwner = { botId: 'bot1', person: person('friend'), chat: DM };
         expect((await call(read, asOwner, { id: copyId })).status).toBe(200);
         expect((await call(change, { ...asOwner, content: '<p>mine</p>' }, { id: copyId })).status).toBe(200);
@@ -1014,7 +1014,7 @@ describe('artifacts', () => {
       legacyLink(made.artifact.id);
       const res = await call(copy, { viewer: viewer(person('stranger'), false) }, { id: made.artifact.id, ...asGame });
       expect(res.status).toBe(200);
-      expect(res.body.artifact).toMatchObject({ title: 'Quests board', owner: { name: 'Stranger' }, version: 1, makerName: 'Scout', chatKind: null, copiedFromId: made.artifact.id, openScope: 'chat', changeScope: 'owner' });
+      expect(res.body.artifact).toMatchObject({ title: 'Quests board', owner: { name: 'Stranger' }, version: 1, makerName: 'Brick', chatKind: null, copiedFromId: made.artifact.id, openScope: 'chat', changeScope: 'owner' });
       expect(res.body.you.owner).toBe(true);
       const copyId = res.body.artifact.id;
       expect(copyId).not.toBe(made.artifact.id);
@@ -1174,138 +1174,74 @@ describe('artifacts', () => {
       await call(change, { botId: 'bot1', person: person('owner'), chat: NEARBY, content: '<p>2</p>' }, { id });
       await sharing(id, { openScope: 'link' });
       const view = await page(id);
-      expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, content: null });
+      expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Brick', version: 2, content: null });
       expect(view.url).toContain(db.versions.find((v) => v.artifactId === id && v.number === 2)!.fileKey);
       expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'makerName', 'title', 'url', 'version']);
     });
 
-    it('names nobody on the link until its owner has been offered the choice, as every page that existed has not', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      const shared = await sharing(id, { openScope: 'link' });
-      expect(shared.body.artifact.nameOnLink).toBeNull();
-      expect((await page(id)).byName).toBeNull();
-    });
+    const ownerOf = (id: string) => db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
+    const nameSwitch = (userId: string, value: unknown) => {
+      db.preferences.length = 0;
+      db.preferences.push({ userId, key: 'sharing.nameOnPages', value });
+    };
 
-    it('names the owner beside the Brick once they share it with the choice on, until they turn it off', async () => {
+    it('names the owner beside the Brick on every page shared by link, with nothing asked of them', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
-      const artifact = db.artifacts.find((a) => a.id === id)!;
-      db.users.find((user) => user.id === artifact.ownerId)!.name = 'AH(Melon)';
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect((await page(id)).byName).toBe('AH(Melon)');
-      const editedAt = db.artifacts.find((a) => a.id === id)!.updatedAt;
-      const off = await sharing(id, { nameOnLink: false });
-      expect(off.status).toBe(200);
-      expect(off.body.artifact).toMatchObject({ openScope: 'link', nameOnLink: false, owner: { name: 'AH(Melon)' } });
-      // Not an edit of the page
-      expect(db.artifacts.find((a) => a.id === id)!.updatedAt).toEqual(editedAt);
-      expect((await page(id)).byName).toBeNull();
-      await sharing(id, { nameOnLink: true });
-      expect((await page(id)).byName).toBe('AH(Melon)');
-    });
-
-    it('takes a name sent with a share only as the first offer: a window left behind cannot undo what was chosen since', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      await sharing(id, { nameOnLink: false });
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(kept()).toBe(false);
-      await sharing(id, { openScope: 'chat' });
-      expect((await sharing(id, { openScope: 'link', nameOnLink: true })).status).toBe(200);
-      expect(kept()).toBe(false);
-    });
-
-    it('keeps a link that was already open without a name nameless when it is closed and opened again', async () => {
-      const made = await makeApp();
-      const id = made.artifact.id;
-      const kept = () => db.artifacts.find((a) => a.id === id)!.nameOnLink;
-      // Open by link with no choice: a page from before, or one shared from a window without the switch
+      ownerOf(id).name = 'AH(Melon)';
       await sharing(id, { openScope: 'link' });
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(kept()).toBeNull();
-      await sharing(id, { openScope: 'chat' });
-      expect(kept()).toBe(false);
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(kept()).toBe(false);
-      expect((await page(id)).byName).toBeNull();
+      expect((await page(id)).byName).toBe('AH(Melon)');
+      // One published before there was a switch is no different
+      Object.assign(db.artifacts.find((a) => a.id === id)!, { followsLatest: false, publishedVersion: 1, publishedTitle: 'Quests board', publishedAt: new Date() });
+      expect((await page(id)).byName).toBe('AH(Melon)');
     });
 
-    it.each(['me', 'chat'])('keeps a name choice saved while the files of a page being shared as %s are moved', async (openScope) => {
-      // A private page needs Orbit's own address to be served from
-      const before = process.env.NEXT_PUBLIC_API_URL;
-      process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example';
-      try {
-        const made = await makeApp();
-        const id = made.artifact.id;
-        // Open by its link with no choice yet, showing every change: sharing it another way moves its files
-        await sharing(id, { openScope: 'link' });
-        const step = fakePrisma.$transaction;
-        const spy = jest.spyOn(fakePrisma, '$transaction').mockImplementationOnce(async (fn: unknown) => {
-          // Another window turns the name on while the first one is still copying
-          expect((await sharing(id, { nameOnLink: true })).status).toBe(200);
-          return step(fn as never);
-        });
-        expect((await sharing(id, { openScope })).status).toBe(200);
-        spy.mockRestore();
-        expect(db.artifacts.find((a) => a.id === id)).toMatchObject({ openScope, followsLatest: false, nameOnLink: true });
-      } finally {
-        if (before === undefined) delete process.env.NEXT_PUBLIC_API_URL;
-        else process.env.NEXT_PUBLIC_API_URL = before;
-      }
-    });
-
-    it('keeps a page that was published before nameless when its link is opened again, until its owner turns the name on', async () => {
+    it('leaves the Brick alone outside the page’s chat while its owner’s switch is off, and names them again when it is on', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
-      // Published, then taken off the link before there was a choice: opening the link again shows that version at once
-      Object.assign(db.artifacts.find((a) => a.id === id)!, { publishedVersion: 1, publishedTitle: 'Quests board', publishedAt: new Date() });
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      expect(db.artifacts.find((a) => a.id === id)!.nameOnLink).toBeNull();
+      const owner = ownerOf(id);
+      owner.name = 'AH(Melon)';
+      await sharing(id, { openScope: 'link' });
+      const seen = async (who: string, inChat: boolean) =>
+        (await openArtifact(id, viewer(person(who), inChat, inChat ? NEARBY : null) as Parameters<typeof openArtifact>[1], null, { files: fakeFiles, now: new Date() })).artifact.owner;
+      nameSwitch(owner.id, false);
       expect((await page(id)).byName).toBeNull();
-      await sharing(id, { nameOnLink: true });
-      expect((await page(id)).byName).not.toBeNull();
+      expect(await seen('stranger', false)).toEqual({ name: null });
+      // Its owner and the people in its own chat see who made it either way
+      expect(await seen('owner', false)).toEqual({ name: 'AH(Melon)' });
+      expect(await seen('friend', true)).toEqual({ name: 'AH(Melon)' });
+      nameSwitch(owner.id, true);
+      expect((await page(id)).byName).toBe('AH(Melon)');
+      expect(await seen('stranger', false)).toEqual({ name: 'AH(Melon)' });
     });
 
-    it('never puts an email address on the page as a name, and takes only true or false', async () => {
+    it('reads only the owner’s own switch', async () => {
       const made = await makeApp();
       const id = made.artifact.id;
-      const owner = db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
+      ownerOf(id).name = 'AH(Melon)';
+      await sharing(id, { openScope: 'link' });
+      nameSwitch('someone-else', false);
+      expect((await page(id)).byName).toBe('AH(Melon)');
+    });
+
+    it('names them by their maker page where they chose a name for it, and never by an email address', async () => {
+      const made = await makeApp();
+      const id = made.artifact.id;
+      const owner = ownerOf(id);
+      await sharing(id, { openScope: 'link' });
+      const chosen = jest.spyOn(fakePrisma.discoverMaker, 'findMany').mockResolvedValue([{ userId: owner.id, name: 'Melon Studio' }] as never);
+      expect((await page(id)).byName).toBe('Melon Studio');
+      chosen.mockRestore();
       owner.name = 'melon@example.com';
-      await sharing(id, { openScope: 'link', nameOnLink: true });
       expect((await page(id)).byName).toBeNull();
-      expect((await sharing(id, { nameOnLink: 'no' })).status).toBe(400);
     });
 
-    it('lets only the owner say whether the link names them', async () => {
+    it('ignores the name choice a 0.5.11 game window still sends with a share, and refuses it sent alone', async () => {
       const made = await makeApp();
-      const id = made.artifact.id;
-      await sharing(id, { openScope: 'link', nameOnLink: true });
-      const refused = await sharing(id, { nameOnLink: false, viewer: viewer(person('someone-else'), false, null) });
-      expect(refused.status).toBe(403);
-      expect(db.artifacts.find((a) => a.id === id)!.nameOnLink).toBe(true);
-    });
-
-    it('keeps the choice when the page becomes Just you, and takes one sent along with it', async () => {
-      // A private page needs Orbit's own address to be served from
-      const before = process.env.NEXT_PUBLIC_API_URL;
-      process.env.NEXT_PUBLIC_API_URL = 'https://orbit.example';
-      try {
-        const made = await makeApp();
-        const id = made.artifact.id;
-        const kept = () => db.artifacts.find((a) => a.id === id)!;
-        await sharing(id, { nameOnLink: false });
-        expect((await sharing(id, { openScope: 'me' })).status).toBe(200);
-        expect(kept()).toMatchObject({ openScope: 'me', nameOnLink: false });
-        await sharing(id, { openScope: 'link' });
-        expect((await sharing(id, { openScope: 'me', nameOnLink: true })).status).toBe(200);
-        expect(kept()).toMatchObject({ openScope: 'me', nameOnLink: true });
-      } finally {
-        if (before === undefined) delete process.env.NEXT_PUBLIC_API_URL;
-        else process.env.NEXT_PUBLIC_API_URL = before;
-      }
+      const shared = await sharing(made.artifact.id, { openScope: 'link', nameOnLink: false });
+      expect(shared.status).toBe(200);
+      expect((await page(made.artifact.id)).byName).toBe('Owner');
+      expect(await sharing(made.artifact.id, { nameOnLink: false })).toMatchObject({ status: 422, body: { error: 'nothing_to_change' } });
     });
 
     it('says the same for what is not shared by link, what is switched off again, what is deleted and what is not there', async () => {
