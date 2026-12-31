@@ -20,7 +20,7 @@ export interface ArtifactFiles {
   /** A file's bytes, or the part asked for, as they come from the bucket: for the media of a private artifact (game #1994). */
   read(key: string, range?: { start: number; end: number }): Promise<ReadableStream<Uint8Array> | Uint8Array>;
   /** A copy inside the bucket, for media a new version keeps from an older one; nothing passes through Orbit. */
-  copy(fromKey: string, toKey: string): Promise<void>;
+  copy(fromKey: string, toKey: string, options?: { ifAbsent: true }): Promise<void>;
   remove(keys: string[]): Promise<void>;
   /** The address a file is served from (opens in the locked box). */
   urlFor(key: string): string;
@@ -86,10 +86,10 @@ export const artifactFiles: ArtifactFiles = {
     if (!found.Body) throw new ArtifactError('file_missing', 502, 'The file could not be read.');
     return found.Body.transformToWebStream() as ReadableStream<Uint8Array>;
   },
-  async copy(fromKey, toKey) {
+  async copy(fromKey, toKey, options) {
     const { s3: s3Client, bucket } = s3();
     // The type and caching headers come with it. The keys only hold letters, digits and . _ - /, so nothing to escape
-    await s3Client.send(new CopyObjectCommand({ Bucket: bucket, Key: toKey, CopySource: `${bucket}/${fromKey}` }));
+    await s3Client.send(new CopyObjectCommand({ Bucket: bucket, Key: toKey, CopySource: `${bucket}/${fromKey}`, ...(options?.ifAbsent ? { IfNoneMatch: '*' } : {}) }));
   },
   async remove(keys) {
     if (keys.length === 0) return;

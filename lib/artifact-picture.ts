@@ -6,7 +6,7 @@
  * ARTIFACT_PICTURES_URL is the address of that service (`http://name:password@host:3000` when it asks for a sign-in).
  * Without it cards have no picture and nothing else changes. docs/artifact-pictures.md says how it is to be run.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { drawingPolicy } from '@/lib/artifact-pass';
 import type { ArtifactKind, MediaFile } from '@/lib/artifacts';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
@@ -190,17 +190,6 @@ async function bytesOf(files: ArtifactFiles, key: string): Promise<Uint8Array> {
 const known = new Map<string, { at: number; made: Promise<boolean> }>();
 const failed = new WeakSet<Promise<boolean>>();
 
-/**
- * Its row goes: it is a version's picture, to be kept. When that cannot be said now, what was answered is forgotten, so
- * the next ask finds the picture and says it.
- */
-function settle(key: string, fileKey: string): Promise<void> {
-  return soon(prisma.libraryPendingFile.deleteMany({ where: { key } })).then(
-    () => undefined,
-    () => void known.delete(fileKey),
-  );
-}
-
 async function take(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[]): Promise<boolean> {
   const key = pictureKeyFor(fileKey);
   const images: { name: string; body: Uint8Array }[] = [];
@@ -211,44 +200,53 @@ async function take(files: ArtifactFiles, service: string, fileKey: string, kind
     images.push({ name: file.name, body: await bytesOf(files, file.key) });
   }
   const picture = await takePicture(service, pictureDocument(await soon(files.get(fileKey)), kind), images);
-  // Listed before it is stored: if anything below fails, or Orbit stops half way, the pass that removes old files takes it
-  await soon(prisma.libraryPendingFile.deleteMany({ where: { key } }));
-  await soon(prisma.libraryPendingFile.createMany({ data: [{ key, notBefore: new Date(Date.now() + UNSETTLED_FOR_MS) }], skipDuplicates: true }));
-  /** Whether no version of the page is at this address any more: deleted, or moved ("Just you", unpublished). */
+  // Each server writes to its own staging key. A failed or late write can only clean up that key.
+  const stage = `picture-staging/${randomUUID()}.webp`;
+  const notBefore = new Date(Date.now() + UNSETTLED_FOR_MS);
+  await soon(prisma.libraryPendingFile.createMany({ data: [{ key: stage, notBefore }] }));
   const gone = async () => (await soon(prisma.artifactVersion.count({ where: { fileKey } }))) === 0;
-  const written = files.put(key, picture, 'image/webp');
-  try {
-    await soon(written);
-    // Its page went while it was being made: the picture goes too
-    if (await gone()) {
-      await soon(files.remove([key]));
-      return false;
+  const publish = async () => {
+    try {
+      await files.put(stage, picture, 'image/webp');
+      if (await gone()) return false;
+      if (await stored(files, key)) return true;
+      // Cover a stop during the copy, including a page deleted while the copy was in flight.
+      // Never take another attempt's row. The ordinary cleanup pass checks the current version before removing a card.
+      const pending = await soon(prisma.libraryPendingFile.createMany({ data: [{ key, notBefore }], skipDuplicates: true }));
+      try {
+        await files.copy(stage, key, { ifAbsent: true });
+      } catch (error) {
+        // Another server won the conditional copy, or the response to our copy was lost.
+        if (!(await stored(files, key))) throw error;
+      }
+      if (await gone()) {
+        await soon(files.remove([key]));
+        return false;
+      }
+      if (pending.count) await soon(prisma.libraryPendingFile.deleteMany({ where: { key, notBefore } })).catch(() => undefined);
+      return true;
+    } finally {
+      // Leave the pending row for cleanup when removal fails, including a lost response.
+      await soon(files.remove([stage]))
+        .then(() => soon(prisma.libraryPendingFile.deleteMany({ where: { key: stage } })))
+        .catch(() => undefined);
     }
+  };
+  // A timed-out operation may still finish. Let it clean its own stage and forget only its own failed answer.
+  const attempt = known.get(fileKey);
+  const writing = publish();
+  try {
+    return await soon(writing);
   } catch (error) {
-    // A write that was given up on may still land, after the removal below: looked at again when it does. A page that is
-    // still there keeps it
-    written
-      .then(async () => {
-        if (await gone()) return files.remove([key]);
-        await settle(key, fileKey);
-        known.delete(fileKey);
-      })
-      .catch(() => undefined);
-    // Its row stays, so whatever did land is removed even if this does not manage it
-    await soon(files.remove([key])).catch(() => undefined);
+    writing.then((made) => {
+      if (made && known.get(fileKey) === attempt) known.delete(fileKey);
+    }).catch(() => undefined);
     throw error;
   }
-  await settle(key, fileKey);
-  return true;
 }
 
 async function make(files: ArtifactFiles, service: string, fileKey: string, kind: ArtifactKind, media: MediaFile[], owner: string): Promise<boolean> {
-  const key = pictureKeyFor(fileKey);
-  if (await stored(files, key)) {
-    // It is this version's picture: nothing is to take it away, even if Orbit stopped before saying so
-    await settle(key, fileKey);
-    return true;
-  }
+  if (await stored(files, pictureKeyFor(fileKey))) return true;
   return inTurn(owner, () => take(files, service, fileKey, kind, media));
 }
 

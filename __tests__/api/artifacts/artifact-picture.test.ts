@@ -258,6 +258,65 @@ describe('the picture of a page', () => {
     return fileKey;
   };
 
+  it('a failed writer cannot remove a picture another server finished meanwhile', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fileKey = lonePage('shared');
+    const card = pictureKeyFor(fileKey);
+    const winner = Uint8Array.of(1, 2, 3);
+    const remove = jest.spyOn(fakeFiles, 'remove');
+    const write = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (key, bytes) => {
+      db.files.set(key, bytes);
+      db.files.set(card, winner);
+      throw new Error('lost the write response');
+    });
+
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(false);
+    expect(db.files.get(card)).toEqual(winner);
+    const [stage] = write.mock.calls[0];
+    expect(stage).not.toBe(card);
+    expect(remove).toHaveBeenCalledWith([stage]);
+    expect(db.files.has(stage)).toBe(false);
+  });
+
+  it('a late attempt finds the other server’s picture and only clears its own staging file', async () => {
+    const fileKey = lonePage('race');
+    const card = pictureKeyFor(fileKey);
+    const winner = Uint8Array.of(4, 5, 6);
+    const copy = jest.spyOn(fakeFiles, 'copy');
+    const write = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (key, bytes) => {
+      db.files.set(card, winner);
+      db.files.set(key, bytes);
+    });
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(db.files.get(card)).toEqual(winner);
+    expect(copy).not.toHaveBeenCalled();
+    expect(db.files.has(write.mock.calls[0][0])).toBe(false);
+  });
+
+  it('keeps the winner when another server publishes between the read and the copy', async () => {
+    const fileKey = lonePage('copy-race');
+    const card = pictureKeyFor(fileKey);
+    const winner = Uint8Array.of(7);
+    const copy = jest.spyOn(fakeFiles, 'copy').mockImplementationOnce(async () => {
+      db.files.set(card, winner);
+      throw new Error('precondition failed');
+    });
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
+    expect(copy).toHaveBeenCalledWith(expect.stringMatching(/^picture-staging\//), card, { ifAbsent: true });
+    expect(db.files.get(card)).toEqual(winner);
+    expect(db.files.has(copy.mock.calls[0][0])).toBe(false);
+  });
+
+  it('removes the promoted copy if the page disappeared while copying', async () => {
+    const fileKey = lonePage('gone-while-copying');
+    jest.spyOn(fakeFiles, 'copy').mockImplementationOnce(async (from, to) => {
+      db.files.set(to, db.files.get(from)!);
+      db.versions.length = 0;
+    });
+    expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(false);
+    expect([...db.files.keys()]).toEqual([fileKey]);
+  });
+
   it('removes a picture whose write lands after it was given up on, if the page has gone', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const fileKey = lonePage('late');
@@ -311,16 +370,19 @@ describe('the picture of a page', () => {
     expect(service).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a finished picture when only saying so fails, and says so at the next ask', async () => {
+  it('keeps a finished picture when unlisting its stage fails and never clears another writer’s pending row', async () => {
     const fileKey = lonePage('unsaid');
-    const unlist = jest.spyOn(fakePrisma.libraryPendingFile, 'deleteMany');
-    unlist.mockResolvedValueOnce({ count: 0 }).mockRejectedValueOnce(new Error('the database went away'));
+    const unlist = jest.spyOn(fakePrisma.libraryPendingFile, 'deleteMany').mockRejectedValueOnce(new Error('the database went away'));
+    const listed = jest.spyOn(fakePrisma.libraryPendingFile, 'createMany');
     expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
     expect(pictures()).toHaveLength(1);
-    expect(unlist).toHaveBeenCalledTimes(2);
+    expect(listed).toHaveBeenCalledWith(expect.objectContaining({ data: [expect.objectContaining({ key: pictureKeyFor(fileKey) })], skipDuplicates: true }));
+    expect(unlist).toHaveBeenCalledTimes(1);
+    expect(unlist).toHaveBeenCalledWith({ where: { key: expect.stringMatching(/^picture-staging\//) } });
 
+    forgetPictures();
     expect(await ensurePicture(fakeFiles, fileKey, 'page', [], 'me')).toBe(true);
-    expect(unlist).toHaveBeenCalledTimes(3);
+    expect(unlist).toHaveBeenCalledTimes(1);
     expect(service).toHaveBeenCalledTimes(1);
   });
 
@@ -346,7 +408,7 @@ describe('the picture of a page', () => {
     const id = await makePage();
     expect((await ask(id)).body.picture).toBeNull();
     expect(pictures()).toEqual([]);
-    expect(listed.mock.calls[0][0]).toEqual(expect.objectContaining({ data: [expect.objectContaining({ key: expect.stringMatching(PICTURE) })] }));
+    expect(listed.mock.calls[0][0]).toEqual(expect.objectContaining({ data: [expect.objectContaining({ key: expect.stringMatching(/^picture-staging\//) })] }));
   });
 
   it('is not kept when the service answers with more than a picture could be', async () => {
