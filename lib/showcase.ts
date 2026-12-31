@@ -121,12 +121,15 @@ export async function showcaseView(tx: Tx, universeId: string, viewer: Viewer) {
     organiser,
     intro: (organiser ? showcase?.intro : showcase?.shownIntro) ?? '',
     introState: checking(showcase?.wordsState ?? 'passed'),
+    // While new words wait, whether others still see earlier ones. A collection with neither is on show to organisers only.
+    introEarlier: checking(showcase?.wordsState ?? 'passed') && showcase?.shownIntro ? true : undefined,
     entries: added,
     collections: collections.map(collection => ({
       id: collection.id,
       title: organiser ? collection.title : collection.shownTitle!,
       intro: organiser ? collection.intro : collection.shownIntro,
       state: checking(collection.wordsState),
+      earlier: checking(collection.wordsState) && collection.shownTitle !== null ? true : undefined,
       entryIds: collection.items.map(item => item.entryId).filter(entryId => inShowcase.has(entryId)),
     })),
     mine: userId ? offers.filter(row => row.makerId === userId).flatMap(waiting) : [],

@@ -377,7 +377,9 @@ run('Showcase', () => {
     await save('Made by us');
 
     // New words are for organisers alone
-    expect(await get(place.id, place.owner)).toMatchObject({ intro: 'Made by us', introState: 'checking', collections: [{ title: 'Summer', state: 'checking' }] });
+    const first = await get(place.id, place.owner);
+    expect(first).toMatchObject({ intro: 'Made by us', introState: 'checking', collections: [{ title: 'Summer', state: 'checking' }] });
+    expect([first.introEarlier, first.collections[0].earlier]).toEqual([undefined, undefined]);
     const hidden = await get(place.id, rami);
     expect([hidden.intro, hidden.introState, hidden.collections]).toEqual(['', undefined, []]);
     expect((await webPage(place.id)).html).not.toMatch(/Summer|Made by us/);
@@ -395,6 +397,7 @@ run('Showcase', () => {
     await rename('Winter');
     await save('Changed');
     expect(await get(place.id, null)).toMatchObject({ intro: 'Made by us', collections: [{ title: 'Summer' }] });
+    expect(await get(place.id, place.owner)).toMatchObject({ introEarlier: true, collections: [{ state: 'checking', earlier: true }] });
     await judge('g:' + made, 'needs_changes');
     expect(await get(place.id, place.owner)).toMatchObject({ collections: [{ title: 'Winter', state: 'needs_changes' }] });
     expect(await get(place.id, null)).toMatchObject({ collections: [{ title: 'Summer' }] });
