@@ -61,10 +61,8 @@ export const SPEECH_CONSENT = 1;
 export const ACT_CONSENT = 2;
 
 /**
- * The warning on the link screen, which is what ACT_CONSENT means: change these words and that number goes up with them.
- * PROPOSED, NOT APPROVED (31 Dec 2026): not to be shipped before the owner's yes.
+ * The warning on the link screen, which is what ACT_CONSENT means: change what it says and that number goes up with it
+ * once links have been made under it. The first two sentences are the owner's words of 31 Dec 2026.
  */
-export const LINK_WARNING = {
-  lead: 'Only link it if it’s in your hand.',
-  rest: 'Whoever holds it can use your Bricks and your Apps like you do. Paying and deleting for good still need a tap on your phone.',
-} as const;
+export const LINK_WARNING =
+  'This gives that device access to your Bricks and your Apps. Paying and deleting still need your phone. Be careful who holds it if it can reach private things, or if you’re watching your usage.';

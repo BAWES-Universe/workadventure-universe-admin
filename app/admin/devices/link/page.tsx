@@ -316,7 +316,7 @@ export default function LinkDevicePage() {
         <div id="device-warning" className={styles.warning}>
           <ShieldAlert size={20} aria-hidden="true" />
           <span>
-            <strong>Only continue if this device is in your hand.</strong> Never enter a code someone sent you.
+            Never enter a code someone sent you.
           </span>
         </div>
         <Button type="submit" size="lg" disabled={busy || code.length !== 6}>
@@ -368,7 +368,7 @@ export default function LinkDevicePage() {
             <div className={styles.warning}>
               <ShieldAlert size={20} aria-hidden="true" />
               <span>
-                <strong>{LINK_WARNING.lead}</strong> {LINK_WARNING.rest}
+                {LINK_WARNING}
               </span>
             </div>
           </>
