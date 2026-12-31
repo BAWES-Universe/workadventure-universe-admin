@@ -259,6 +259,28 @@ run('pictures and origins, in a real database', () => {
       for (const row of [other, empty]) expect(await marked(row.id)).toBe(false);
     });
 
+    it('keeps the mark through Deleted files: for a copy written later, and for a copy that waits there', async () => {
+      const trash = (row: Record<string, unknown>) =>
+        prisma.driveTrash.create({ data: { id: randomUUID(), ownerId: owner.id, botId: bots[0], name: 'notes.rtf', kind: 'document', row: row as object } });
+      const flag = async (id: string) => ((await prisma.driveTrash.findUniqueOrThrow({ where: { id } })).row as { fromEncryptedChat: boolean }).fromEncryptedChat;
+      // The marked file is already in Deleted files when its copy is written, under each way of naming it
+      const id = randomUUID();
+      await trash({ fromEncryptedChat: true, bucket: 'one', fileId: `${id}.rtf`, url: null, sha256: 'c'.repeat(64) });
+      const byId = await file({ bucket: 'one', fileId: `${id}.rtf` });
+      const byLink = await file({ url: `https://files.example.test/user-refs/${id}.rtf` }, bots[1]);
+      const byWords = await file({ bucket: 'two', fileId: randomUUID(), sha256: 'c'.repeat(64) });
+      const other = await file({ bucket: 'one', fileId: randomUUID() });
+      for (const row of [byId, byLink, byWords]) expect(await marked(row.id)).toBe(true);
+      expect(await marked(other.id)).toBe(false);
+      // A copy waiting in Deleted files takes the mark from a file marked afterwards, so it comes back marked
+      const later = randomUUID();
+      const waiting = await trash({ fromEncryptedChat: false, bucket: 'one', fileId: `${later}.rtf`, url: null, sha256: null });
+      const unrelated = await trash({ fromEncryptedChat: false, bucket: 'one', fileId: randomUUID(), url: null, sha256: null });
+      await file({ bucket: 'one', fileId: `${later}.rtf`, fromEncryptedChat: true });
+      expect(await flag(waiting.id)).toBe(true);
+      expect(await flag(unrelated.id)).toBe(false);
+    });
+
     it('marks both of two copies written at the same moment', async () => {
       for (let round = 0; round < 15; round++) {
         const store = { bucket: 'one', fileId: `${randomUUID()}.rtf` };
