@@ -19,8 +19,16 @@ import { POST as makerRoute } from '@/app/api/makers/route';
 import { POST as adminRoute } from '@/app/api/admin/discover/collections/route';
 import { GET as makerPage } from '@/app/makers/[handle]/route';
 import { GET as collectionPage } from '@/app/collections/[id]/route';
+import { GET as ownProfile, PUT as saveOwnProfile } from '@/app/api/admin/profile/route';
 
-jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+jest.mock('@/lib/auth-session', () => {
+  const getSessionUser = jest.fn();
+  return { getSessionUser, requireSession: async (request: unknown) => {
+    const user = await getSessionUser(request);
+    if (!user) throw new Error('Unauthorized');
+    return user;
+  } };
+});
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 
 it('keeps locking statements inside the 5 second migration window', () => {
@@ -141,6 +149,19 @@ async function passCheck(artifactId: string) {
     new Date(Math.max(Date.now(), check.checkQueuedAt?.getTime() ?? 0) + 1));
   expect(result.accepted).toBe(true);
 }
+
+/** The signed-in person in Orbit: their profile as its form reads and saves it. */
+const signInOnce = (person: Person) => jest.mocked(getSessionUser).mockResolvedValueOnce({ id: person.id, uuid: person.uuid, email: person.email,
+  name: person.name, tags: [], isSuperAdmin: false });
+const saveProfile = (person: Person, body: object) => {
+  signInOnce(person);
+  return saveOwnProfile(new NextRequest('https://orbit.example.test/', { method: 'PUT', body: JSON.stringify(body) }));
+};
+const readProfile = async (person: Person) => {
+  const { name } = await prisma.user.findUniqueOrThrow({ where: { id: person.id }, select: { name: true } });
+  signInOnce({ ...person, name: name! });
+  return (await answer(ownProfile(new NextRequest('https://orbit.example.test/'))));
+};
 
 /** "Show my name on pages I share" on Orbit's Sharing page. */
 const nameSwitch = (userId: string, value: boolean) => prisma.userPreference.upsert({
@@ -463,7 +484,7 @@ run('Discover collections and makers', () => {
     await choosePin(author, artifactId);
     expect(await profilePins(author.id)).toMatchObject([{ artifactId, makerName: 'Brick' }]);
 
-    await answer(maker({ action: 'save', handle: 'nadia-' + tag, name: 'N. Builds', enabled: true }, author));
+    await answer(saveProfile(author, { name: 'N. Builds' }));
     expect((await openArtifact(artifactId, nobody)).artifact.owner).toEqual({ name: 'N. Builds' });
     expect((await openByLink(artifactId)).byName).toBe('N. Builds');
   });
@@ -995,7 +1016,7 @@ run('Discover collections and makers', () => {
     // An Orbit from before reservations let another account claim it: the row is written with no check, the reservation is still there
     await prisma.discoverMaker.create({ data: { userId: holder.id, handle: 'shared-' + tag, name: 'Holder', enabled: true } });
     // The account that holds it can still edit its page, and cannot be refused its own address
-    expect((await answer(save('shared', holder))).profile).toMatchObject({ handle: 'shared-' + tag, name: 'Artist shared' });
+    expect((await answer(save('shared', holder))).profile).toMatchObject({ handle: 'shared-' + tag, name: 'Holder' });
     // The account it was kept for cannot take a handle another account serves
     await answer(save('shared', first), 409);
     // When the holder gives it up, the reservation stays the first account's (it does not pass to the holder), so the first account takes it back
@@ -1056,9 +1077,8 @@ run('Discover collections and makers', () => {
     expect(results.map(r => r.status).sort()).toEqual([200, 409]);
     const [owner, other] = results[0].ok ? [one, two] : [two, one];
     await answer(maker(save, other), 409);
-    expect((await answer(maker({ action: 'me' }, owner))).profile).toEqual({ handle: save.handle.toLowerCase(), name: 'Artist', bio: 'Games', enabled: true });
-    expect((await answer(maker({ action: 'preview' }, owner))).maker.name).toBe('Artist');
-    await answer(maker({ ...save, bio: 'a'.repeat(281) }, owner), 400);
+    expect((await answer(maker({ action: 'me' }, owner))).profile).toEqual({ handle: save.handle.toLowerCase(), name: owner.name, bio: '', enabled: true });
+    expect((await answer(maker({ action: 'preview' }, owner))).maker.name).toBe(owner.name);
     await answer(maker({ ...save, handle: 'admin' }, owner), 400);
   });
 
@@ -1073,8 +1093,8 @@ run('Discover collections and makers', () => {
     await answer(collection({ action: 'publish', id }, author));
     expect(await pass(id, await revision(id))).toBe(true);
     await createFor(author);
-    const save = { action: 'save', handle: handleName, name: 'سارة', bio: '<img onerror=alert(1)>', enabled: true };
-    await answer(maker(save, author));
+    await answer(saveProfile(author, { address: handleName, name: 'سارة', bio: '<img onerror=alert(1)>\nSecond line',
+      links: [{ label: '<b>Site</b>', url: 'https://example.test/?a=1&b=2' }] }));
     const get = { action: 'get', handle: handleName };
     expect((await answer(maker(get, null))).maker.items[0].brickName).toBe('Brick');
 
@@ -1086,7 +1106,9 @@ run('Discover collections and makers', () => {
     const pin = { artifactId, version: 1, title: 'Pixel Quiz', kind: 'app', why: 'An example' };
     await choosePin(author, artifactId);
     const { maker: visitor } = await answer(maker(get, null));
-    expect(Object.keys(visitor).sort()).toEqual(['bio', 'collections', 'handle', 'items', 'name', 'picture', 'pin']);
+    // Name, line and links from the profile; nothing else of it, so no passport stamps (a passport can be for friends only)
+    expect(Object.keys(visitor).sort()).toEqual(['bio', 'collections', 'handle', 'items', 'links', 'name', 'picture', 'pin']);
+    expect(visitor).toMatchObject({ name: 'سارة', bio: '<img onerror=alert(1)>\nSecond line', links: [{ label: '<b>Site</b>', url: 'https://example.test/?a=1&b=2' }] });
     expect(visitor.picture.length).toBeGreaterThan(0);
     expect(visitor.pin).toEqual(pin);
     expect(visitor.items).toHaveLength(2);
@@ -1094,7 +1116,7 @@ run('Discover collections and makers', () => {
     expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'epoch', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
     expect(visitor.collections).toHaveLength(1);
     expect(Object.keys(visitor.collections[0]).sort()).toEqual(['curated', 'entries', 'id', 'intro', 'ownerName', 'state', 'title']);
-    // On a maker page the collection goes by the name the maker chose for that page, not by the account's name
+    // A collection on the page goes by the same name
     expect(visitor.collections[0].ownerName).toBe('سارة');
     for (const field of [author.id, author.uuid, author.email, secret, 'Private', 'Draft title', brick.id]) {
       expect(JSON.stringify(visitor)).not.toContain(field);
@@ -1110,6 +1132,9 @@ run('Discover collections and makers', () => {
     expect(html).toContain('dir="rtl"');
     expect(html).toContain('&lt;img onerror=');
     expect(html).not.toContain('<img onerror=');
+    expect(html).toContain('white-space:pre-wrap');
+    expect(html).toContain('&lt;img onerror=alert(1)&gt;\nSecond line');
+    expect(html).toContain('rel="noopener noreferrer nofollow ugc" href="https://example.test/?a=1&amp;b=2">&lt;b&gt;Site&lt;/b&gt;</a>');
     // A card opens the version it was approved at (listed version 1), not whatever the link shows later; the version is in the path, which an older Orbit does not have
     expect(html).toContain(`href="/a/${artifactId}/v/1"`);
     await prisma.brickTemplate.update({ where: { id: tpl.id }, data: { audience: 'link' } });
@@ -1265,7 +1290,7 @@ run('Discover collections and makers', () => {
     expect(await candidates()).not.toContain(artifactId);
   });
 
-  it('credits by the name the account goes by until a different one is written for the page', async () => {
+  it('credits by the name in the profile, and a rename shows on the page and in credits', async () => {
     const author = await makePerson('Private Account Name');
     const artifactId = await page(author);
     const id = await createFor(author);
@@ -1274,21 +1299,132 @@ run('Discover collections and makers', () => {
     expect(await pass(id, await revision(id))).toBe(true);
     const name = 'shown-' + tag;
     const entry = async () => (await live(id)).entries[0];
+    const shown = async () => (await answer(maker({ action: 'get', handle: name }, null))).maker;
     // No page row yet: named, with nowhere to lead
     expect(await entry()).toMatchObject({ makerName: 'Private Account Name', makerHandle: null, brickName: 'Brick' });
-    // Saving the account's own name keeps it following: a renamed account is credited by the new one
-    await answer(maker({ action: 'save', handle: name, name: 'Private Account Name' }, author));
-    await prisma.user.update({ where: { id: author.id }, data: { name: 'Renamed' } });
+    expect(await answer(saveProfile(author, { address: name }))).toMatchObject({ name: 'Private Account Name', address: name });
+    await answer(saveProfile(author, { name: 'Renamed' }));
     expect(await entry()).toMatchObject({ makerName: 'Renamed', makerHandle: name });
-    expect((await answer(maker({ action: 'get', handle: name }, null))).maker.name).toBe('Renamed');
-    expect((await answer(maker({ action: 'me' }, author))).profile.name).toBe('Renamed');
-    await answer(maker({ action: 'save', handle: name, name: 'Chosen Name' }, author));
-    await prisma.user.update({ where: { id: author.id }, data: { name: 'Renamed again' } });
-    expect((await live(id)).ownerName).toBe('Chosen Name');
-    expect(await entry()).toMatchObject({ makerName: 'Chosen Name', makerHandle: name });
+    expect((await live(id)).ownerName).toBe('Renamed');
+    expect((await shown()).name).toBe('Renamed');
+    // A game from before one profile still sends a name and a line with the address: only the address is taken
+    expect((await answer(maker({ action: 'save', handle: name, name: 'Typed in a game', bio: 'a'.repeat(400), enabled: false }, author))).profile)
+      .toEqual({ handle: name, name: 'Renamed', bio: '', enabled: true });
+    expect(await shown()).toMatchObject({ name: 'Renamed', bio: '' });
     await nameSwitch(author.id, false);
     expect(await entry()).toMatchObject({ makerName: null, makerHandle: null, brickName: 'Brick' });
     expect(JSON.stringify((await live(id)).entries)).not.toContain('Renamed');
+  });
+
+  /** A page as Orbit 0.5.11 saved it. */
+  const olderPage = (userId: string, address: string, name: string, bio: string, enabled: boolean) =>
+    prisma.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, bio, enabled) VALUES (${userId}, ${address}, ${name}, ${bio}, ${enabled})`;
+  async function listedAuthor(account: string) {
+    const author = await makePerson(account);
+    const artifactId = await page(author);
+    const id = await createFor(author);
+    await answer(collection({ action: 'add', id, ...ref(artifactId) }, author));
+    await answer(collection({ action: 'publish', id }, author));
+    expect(await pass(id, await revision(id))).toBe(true);
+    return { author, id };
+  }
+  /** Every place that names the person: their page, its form in a game, and both kinds of credit. */
+  async function namedAs(author: Person, id: string, address: string, name: string) {
+    expect((await answer(maker({ action: 'get', handle: address }, null))).maker.name).toBe(name);
+    expect((await answer(maker({ action: 'me' }, author))).profile).toMatchObject({ name, enabled: true });
+    expect((await live(id)).entries[0]).toMatchObject({ makerName: name, makerHandle: address });
+    expect((await live(id)).ownerName).toBe(name);
+  }
+
+  it('keeps a pen name saved on a page until its owner next saves their profile', async () => {
+    const { author, id } = await listedAuthor('Own Name');
+    const address = 'pen-' + tag;
+    await olderPage(author.id, address, 'Nightowl', '', true);
+    await namedAs(author, id, address, 'Nightowl');
+    // The form is told which name others still see
+    expect(await readProfile(author)).toMatchObject({ name: 'Own Name', address, pageName: 'Nightowl' });
+    await answer(maker({ action: 'disable' }, author));
+    await answer(maker({ action: 'save', handle: address, name: 'Another' }, author));
+    await namedAs(author, id, address, 'Nightowl');
+    // Saving the profile, whatever it changes, ends it
+    await answer(saveProfile(author, { bio: 'New line' }));
+    await namedAs(author, id, address, 'Own Name');
+    expect((await answer(maker({ action: 'get', handle: address }, null))).maker.bio).toBe('New line');
+    expect((await readProfile(author)).pageName).toBeNull();
+  });
+
+  it('never shows the words of a page that was off, or a name that is an email address', async () => {
+    const { author, id } = await listedAuthor('Older');
+    const address = 'older-' + tag;
+    await olderPage(author.id, address, 'Pen name', 'Private line', false);
+    const hidden = async () => {
+      await namedAs(author, id, address, 'Older');
+      const answered = JSON.stringify([await answer(maker({ action: 'get', handle: address }, null)), await answer(maker({ action: 'me' }, author)),
+        await readProfile(author)]);
+      expect(answered).not.toContain('Pen name');
+      expect(answered).not.toContain('Private line');
+    };
+    await hidden();
+    await answer(maker({ action: 'save', handle: address, name: 'Pen name', bio: 'Private line' }, author));
+    await answer(saveProfile(author, {}));
+    await hidden();
+    await prisma.discoverMaker.update({ where: { userId: author.id }, data: { name: 'someone.else@example.test', enabled: true } });
+    await namedAs(author, id, address, 'Older');
+    await prisma.user.update({ where: { id: author.id }, data: { name: 'older.private@example.test' } });
+    expect((await answer(maker({ action: 'get', handle: address }, null))).maker.name).toBe(address);
+    expect((await live(id)).entries[0]).toMatchObject({ makerName: null, makerHandle: null });
+  });
+
+  it('saves neither name, line, links nor address when the address is taken', async () => {
+    const holder = await makePerson('Taken'), wanting = await makePerson('Wanting');
+    await answer(saveProfile(holder, { address: 'taken-' + tag }));
+    await answer(saveProfile(wanting, { address: 'wanting-' + tag, bio: 'Before' }));
+    const change = { name: 'New name', bio: 'After', links: [{ label: 'Site', url: 'https://example.test' }] };
+    expect(await answer(saveProfile(wanting, { ...change, address: 'Taken-' + tag }), 409)).toEqual({ error: 'handle_taken', field: 'address' });
+    await answer(saveProfile(wanting, { ...change, address: 'admin' }), 400);
+    expect(await readProfile(wanting)).toMatchObject({ name: wanting.name, bio: 'Before', links: [], address: 'wanting-' + tag });
+    // The address already held is no claim, and a free one is taken with the rest; the old one is kept as before
+    await answer(saveProfile(wanting, { address: 'wanting-' + tag }));
+    expect(await answer(saveProfile(wanting, { ...change, address: 'onward-' + tag }))).toMatchObject({ ...change, address: 'onward-' + tag });
+    expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'wanting-' + tag } })).toMatchObject({ userId: wanting.id });
+  });
+
+  it('gives a page only the web links of a profile', async () => {
+    const author = await makePerson('Linker');
+    const links = [{ label: 'Bad', url: 'javascript:alert(1)' }, { label: 'Data', url: 'data:text/html,x' }, { label: 'Good', url: 'https://example.test/' }];
+    await prisma.visitCard.create({ data: { userId: author.id, links } });
+    await page(author);
+    await ensureMakerPage(author.id);
+    const { handle: address } = await prisma.discoverMaker.findUniqueOrThrow({ where: { userId: author.id } });
+    expect((await answer(maker({ action: 'get', handle: address }, null))).maker.links).toEqual([links[2]]);
+    const html = await (await makerPage(new Request('https://orbit.example.test/'), { params: Promise.resolve({ handle: address }) })).text();
+    expect(html).toContain('href="https://example.test/"');
+    expect(html).not.toMatch(/javascript:|data:text/);
+  });
+
+  it('moves the line of a page that was on into a profile with none, and leaves every other word where it is', async () => {
+    const sql = readFileSync('prisma/migrations/20261231110000_discover_maker_pages_always_on/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
+    expect(sql).toMatch(/^SET lock_timeout = '5s';/);
+    expect(sql).toMatch(/RESET lock_timeout;$/);
+    const bare = await makePerson('MoveBare'), empty = await makePerson('MoveEmpty'), written = await makePerson('MoveWritten'), off = await makePerson('MoveOff');
+    await prisma.visitCard.create({ data: { userId: empty.id, bio: '  ', links: [{ label: 'Kept', url: 'https://example.test/' }] } });
+    await prisma.visitCard.create({ data: { userId: written.id, bio: 'In the profile', links: [] } });
+    const rollback = new Error('rollback');
+    await expect(prisma.$transaction(async tx => {
+      for (const [person, name, enabled] of [[bare, bare.name, true], [empty, 'Nightowl', true], [written, written.name, true], [off, off.name, false]] as const) {
+        await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, bio, enabled) VALUES (${person.id}, ${person.name.toLowerCase() + tag}, ${name}, ${'Line of ' + person.name}, ${enabled})`;
+      }
+      for (const statement of sql.split(';').filter(part => part.trim())) await tx.$executeRawUnsafe(statement);
+      const after = async (person: Person) => ({
+        card: await tx.visitCard.findUnique({ where: { userId: person.id }, select: { bio: true, links: true } }),
+        pen: (await tx.discoverMaker.findUniqueOrThrow({ where: { userId: person.id } })).enabled,
+      });
+      expect(await after(bare)).toEqual({ card: { bio: 'Line of ' + bare.name, links: [] }, pen: false });
+      expect(await after(empty)).toEqual({ card: { bio: 'Line of ' + empty.name, links: [{ label: 'Kept', url: 'https://example.test/' }] }, pen: true });
+      expect(await after(written)).toEqual({ card: { bio: 'In the profile', links: [] }, pen: false });
+      expect(await after(off)).toEqual({ card: null, pen: false });
+      throw rollback;
+    })).rejects.toBe(rollback);
   });
 
   it('gives an account an address from the name it goes by, once, and never from an email address', async () => {
@@ -1350,7 +1486,7 @@ run('Discover collections and makers', () => {
     const person = await makePerson('Existing' + tag), visitor = await makePerson('Passing' + tag);
     await prisma.user.update({ where: { id: visitor.id }, data: { isGuest: true } });
     expect(await runMakerPageStep(2)).toBeGreaterThan(0);
-    expect(await prisma.discoverMaker.findUnique({ where: { userId: person.id } })).toMatchObject({ handle: 'existing' + tag, copiedName: 'Existing' + tag });
+    expect(await prisma.discoverMaker.findUnique({ where: { userId: person.id } })).toMatchObject({ handle: 'existing' + tag, name: '', enabled: false });
     expect(await prisma.discoverMaker.findUnique({ where: { userId: visitor.id } })).toBeNull();
     expect(await ensureMakerPage(visitor.id)).toBe(false);
     expect(await runMakerPageStep(2)).toBe(0);
@@ -1397,53 +1533,6 @@ run('Discover collections and makers', () => {
     await nameSwitch(author.id, false);
     await status(404);
     expect((await answer(maker({ action: 'preview' }, author))).maker).toMatchObject({ items: [], pin: null });
-  });
-
-  it('keeps words written while a page was not shown private until they are saved again, and the page itself always on', async () => {
-    const author = await makePerson('Older');
-    const artifactId = await page(author);
-    const id = await createFor(author);
-    await answer(collection({ action: 'add', id, ...ref(artifactId) }, author));
-    await answer(collection({ action: 'publish', id }, author));
-    expect(await pass(id, await revision(id))).toBe(true);
-    const address = 'older-' + tag;
-    // The Orbit before this one writes a row switched off, without saying whose name it is
-    await prisma.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, bio, enabled) VALUES (${author.id}, ${address}, 'Pen name', 'Private line', false)`;
-    const get = { action: 'get', handle: address };
-    const hidden = async () => {
-      expect((await answer(maker(get, null))).maker).toMatchObject({ name: 'Older', bio: '' });
-      expect((await live(id)).entries[0]).toMatchObject({ makerName: 'Older', makerHandle: address });
-      expect((await live(id)).ownerName).toBe('Older');
-      expect(JSON.stringify((await answer(maker(get, null))).maker)).not.toContain('Pen name');
-      expect((await answer(maker({ action: 'me' }, author))).profile).toEqual({ handle: address, name: 'Pen name', bio: 'Private line', enabled: false });
-    };
-    await hidden();
-    // Today's game saves with `enabled: false` until its page is shown, and can ask to hide: neither takes the page away
-    await answer(maker({ action: 'save', handle: address, name: 'Pen name', bio: 'Private line', enabled: false }, author));
-    await answer(maker({ action: 'disable' }, author));
-    await hidden();
-    await answer(maker({ action: 'save', handle: address, name: 'Pen name', bio: 'Private line' }, author));
-    expect((await answer(maker(get, null))).maker).toMatchObject({ name: 'Pen name', bio: 'Private line' });
-    expect((await live(id)).entries[0]).toMatchObject({ makerName: 'Pen name' });
-    expect((await answer(maker({ action: 'me' }, author))).profile.enabled).toBe(true);
-    // Asking to hide changes nothing
-    await answer(maker({ action: 'disable' }, author));
-    expect((await answer(maker(get, null))).maker.bio).toBe('Private line');
-  });
-
-  it('takes a new name saved by the Orbit before this one while both run, on a page that followed the account', async () => {
-    const author = await makePerson('Overlap');
-    const artifactId = await page(author);
-    const id = await createFor(author);
-    await answer(collection({ action: 'add', id, ...ref(artifactId) }, author));
-    await answer(collection({ action: 'publish', id }, author));
-    expect(await pass(id, await revision(id))).toBe(true);
-    await answer(maker({ action: 'save', handle: 'overlap-' + tag, name: 'Overlap' }, author));
-    // That Orbit writes the name and `enabled`, and has never heard of the copy
-    await prisma.$executeRaw`UPDATE discover_makers SET name = 'Studio', enabled = true WHERE user_id = ${author.id}`;
-    expect((await live(id)).entries[0]).toMatchObject({ makerName: 'Studio' });
-    expect((await live(id)).ownerName).toBe('Studio');
-    expect((await answer(maker({ action: 'get', handle: 'overlap-' + tag }, null))).maker.name).toBe('Studio');
   });
 
   it('limits how many collections one member can make, but not another member or a curator', async () => {

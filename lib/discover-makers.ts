@@ -4,12 +4,13 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { publicPins } from '@/lib/daily-publishing/read';
-import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
+import { activeAccount, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed, withStars } from './discover-selection';
 import { publicCollections } from './discover-collections';
-import { writtenName } from './discover-credit';
+import { penName } from './discover-credit';
 import { shownName } from './shown-name';
 import { NOT_SYSTEM_USER, NOT_SYSTEM_USER_SQL } from './system-user';
+import { webLinks } from './web-links';
 
 // github.com/shinnn/github-username-regex documents GitHub's single internal
 // hyphens and 39-character maximum. Reserve routes and service roles following
@@ -32,10 +33,8 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('preview') }),
   z.strictObject({ action: z.literal('me') }),
   z.strictObject({ action: z.literal('disable') }),
-  // `disable` is what a game from before every page was on still sends: taken, and it changes nothing. `enabled` never decides whether a page
-  // exists, only whether this text was saved for a page that is on: that older game saves `false` while its page is not shown. A row made
-  // automatically stores `false` too, so an Orbit from before never opens it; with nothing written on it, its owner is answered `true`.
-  z.strictObject({ action: z.literal('save'), handle, name: displayName, bio: description.optional(), enabled: z.boolean().optional() }),
+  // `disable`, and everything in `save` but the address, is what a game from before one profile still sends: taken, and it changes nothing
+  z.strictObject({ action: z.literal('save'), handle, name: z.string().optional(), bio: z.string().optional(), enabled: z.boolean().optional() }),
 ]);
 
 // #1138 owns permission, withdrawal and the pin (publicPins). It is read here in the same snapshot as the rest of the page, so the pin shown
@@ -73,9 +72,6 @@ export function addressFrom(name: string | null | undefined, email?: string | nu
 
 const ending = (length: number) => Array.from({ length }, () => randomInt(36).toString(36)).join('');
 
-/** The name a page copies from its account: none where the account has no name a public page may show. */
-const copied = (name: string | null) => shownName(name)?.slice(0, 100).trim() ?? '';
-
 /**
  * Gives an account its page and web address if it has none yet. Every signed-in account has one; guests have none. Running it again, or two
  * at once, changes nothing.
@@ -98,8 +94,8 @@ export async function ensureMakerPage(userId: string): Promise<boolean> {
       if (!free
         || await tx.discoverMaker.findUnique({ where: { handle: candidate }, select: { userId: true } })
         || await tx.discoverHandleReservation.findUnique({ where: { handle: candidate }, select: { userId: true } })) continue;
-      const name = copied(user.name);
-      await tx.discoverMaker.create({ data: { userId, handle: candidate, name, copiedName: name } });
+      // The row holds the address. The name, bio and links are read from the profile.
+      await tx.discoverMaker.create({ data: { userId, handle: candidate, name: '' } });
       return true;
     }
     throw new Error('No free maker address');
@@ -153,6 +149,48 @@ export function startMakerPageSweep(): void {
   void run();
 }
 
+/**
+ * Takes a web address for an account, making its row if it has none, and keeps the one it gives up for it. Throws `handle_taken`, so nothing else
+ * in the caller's transaction is saved either.
+ */
+export async function claimAddress(tx: Tx, userId: string, address: string): Promise<void> {
+  // One person's saves one at a time (so the handle they hold is the one that is read below), then the handles this save touches (the new
+  // one, and the one it gives up) in one sorted order: serialized before checking, so neither a duplicate handle nor a losing request's
+  // private profile reaches a database error message.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle-owner'), hashtext(${userId}))`;
+  const where = { userId };
+  const current = await tx.discoverMaker.findUnique({ where, select: { handle: true } });
+  for (const name of [...new Set([address, current?.handle ?? address])].sort()) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle'), hashtext(${name}))`;
+  }
+  // The maker row is read before the reservation: a save that gives a handle up writes the reservation in the same transaction that frees
+  // the handle, so one of the two reads always sees it.
+  const taken = await tx.discoverMaker.findUnique({ where: { handle: address }, select: { userId: true } });
+  if (taken && taken.userId !== userId) throw new GalleryError('handle_taken');
+  const kept = await tx.discoverHandleReservation.findUnique({ where: { handle: address }, select: { userId: true } });
+  // A handle an account gave up is its own to take back, and nobody else's. An account that already holds the handle keeps holding it (an
+  // Orbit from before reservations can have let it claim a handle that was kept for another account): it can still edit its page, and the
+  // reservation stays as it is for the account it belongs to.
+  if (kept && kept.userId !== userId && current?.handle !== address) throw new GalleryError('handle_taken');
+  if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: address, userId } });
+  await tx.discoverMaker.upsert({ where, create: { userId, handle: address, name: '' }, update: { handle: address } });
+  if (current && current.handle !== address) {
+    // The order handles were given up in is explicit: each one is stamped later than every other this account kept (never earlier than the
+    // clock, never equal to another), under this account's lock, so a save that began earlier but finished later cannot be taken for older.
+    // A reservation this account already has for the handle (an older Orbit let it hold the handle again without removing it) is stamped again,
+    // so it counts from now; one that belongs to another account stays exactly as it is.
+    const stamp = Prisma.sql`GREATEST(clock_timestamp()::timestamp(3), COALESCE((SELECT max(retired_at) + interval '1 millisecond' FROM discover_handle_reservations WHERE user_id = ${userId}), '-infinity'::timestamp))`;
+    await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${current.handle}, ${userId}, ${stamp})
+      ON CONFLICT (handle) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE discover_handle_reservations.user_id = EXCLUDED.user_id`;
+    // An account keeps only its latest few given-up handles: renaming over and over cannot hold an unlimited number of names
+    await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${userId} AND handle NOT IN (
+      SELECT handle FROM discover_handle_reservations WHERE user_id = ${userId} ORDER BY retired_at DESC, handle LIMIT ${MAX_RESERVED_HANDLES})`;
+  }
+}
+
+/** The parts of a profile a page shows. They are written only there. */
+const PROFILE = { name: true, visitCard: { select: { bio: true, links: true } } } as const;
+
 const safePicture = (layer: string) => {
   try { return ['http:', 'https:'].includes(new URL(layer).protocol); } catch { return false; }
 };
@@ -179,15 +217,13 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
   // No open connection while the picture is read. The handle is read again after it.
   const picture = await wokaLayersFor(userId);
   return snapshot(async tx => {
-    const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, copiedName: true, bio: true, enabled: true } });
+    const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, enabled: true } });
     if (!live || !await activeAccount(tx, userId)) unavailable();
     const { handle: address } = live;
-    // What was written while the page was not shown stays private until it is saved again
-    const bio = live.enabled ? live.bio : '';
-    const written = writtenName(live) && live.enabled;
-    // The name its owner wrote for the page, else the name they go by now
-    const account = written ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-    const name = (written ? live.name : copied(account?.name ?? null)) || address;
+    const account = await tx.user.findUnique({ where: { id: userId }, select: PROFILE });
+    const name = penName(live, account?.name) ?? shownName(account?.name) ?? address;
+    const bio = account?.visitCard?.bio ?? '';
+    const links = webLinks(account?.visitCard?.links);
     // Work whose "Show my name" is off is not put under the maker's name, here either
     const items = (await listed(tx, { maker: userId }))
       .filter(item => item.named)
@@ -195,7 +231,7 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
     const collections = await publicCollections(tx, { maker: userId });
     const pin = await pinFor(tx, userId, items);
     if (!items.length && !collections.length && !preview && !await ownPage(tx, userId, viewer)) unavailable();
-    return { handle: address, name, bio, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };
+    return { handle: address, name, bio, links, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };
   });
 }
 
@@ -222,57 +258,18 @@ export async function makers(viewer: Viewer, input: unknown) {
   if (command.action === 'preview') return { maker: await page({ userId: self }, true) };
   return prisma.$transaction(async tx => {
     const userId = await signedIn(tx, viewer);
-    const where = { userId };
-    const select = { handle: true, name: true, copiedName: true, bio: true, enabled: true };
-    if (command.action === 'save') {
-      // One person's saves one at a time (so the handle they hold is the one that is read below), then the handles this save touches (the new
-      // one, and the one it gives up) in one sorted order: serialized before checking, so neither a duplicate handle nor a losing request's
-      // private profile reaches a database error message.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle-owner'), hashtext(${userId}))`;
-      const current = await tx.discoverMaker.findUnique({ where, select: { handle: true } });
-      for (const name of [...new Set([command.handle, current?.handle ?? command.handle])].sort()) {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle'), hashtext(${name}))`;
-      }
-      // The maker row is read before the reservation: a save that gives a handle up writes the reservation in the same transaction that frees
-      // the handle, so one of the two reads always sees it.
-      const taken = await tx.discoverMaker.findUnique({ where: { handle: command.handle }, select: { userId: true } });
-      if (taken && taken.userId !== userId) throw new GalleryError('handle_taken');
-      const kept = await tx.discoverHandleReservation.findUnique({ where: { handle: command.handle }, select: { userId: true } });
-      // A handle an account gave up is its own to take back, and nobody else's. An account that already holds the handle keeps holding it (an
-      // Orbit from before reservations can have let it claim a handle that was kept for another account): it can still edit its page, and the
-      // reservation stays as it is for the account it belongs to.
-      if (kept && kept.userId !== userId && current?.handle !== command.handle) throw new GalleryError('handle_taken');
-      if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: command.handle, userId } });
-      // A name that is the account's own goes on following it; any other is kept as written
-      const account = await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-      const data = { handle: command.handle, name: command.name, copiedName: command.name === copied(account?.name ?? null) ? command.name : null, enabled: command.enabled ?? true, ...(command.bio === undefined ? {} : { bio: command.bio }) };
-      const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
-      if (current && current.handle !== command.handle) {
-        // The order handles were given up in is explicit: each one is stamped later than every other this account kept (never earlier than the
-        // clock, never equal to another), under this account's lock, so a save that began earlier but finished later cannot be taken for older.
-        // A reservation this account already has for the handle (an older Orbit let it hold the handle again without removing it) is stamped again,
-        // so it counts from now; one that belongs to another account stays exactly as it is.
-        const stamp = Prisma.sql`GREATEST(clock_timestamp()::timestamp(3), COALESCE((SELECT max(retired_at) + interval '1 millisecond' FROM discover_handle_reservations WHERE user_id = ${userId}), '-infinity'::timestamp))`;
-        await tx.$executeRaw`INSERT INTO discover_handle_reservations (handle, user_id, retired_at) VALUES (${current.handle}, ${userId}, ${stamp})
-          ON CONFLICT (handle) DO UPDATE SET retired_at = EXCLUDED.retired_at WHERE discover_handle_reservations.user_id = EXCLUDED.user_id`;
-        // An account keeps only its latest few given-up handles: renaming over and over cannot hold an unlimited number of names
-        await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${userId} AND handle NOT IN (
-          SELECT handle FROM discover_handle_reservations WHERE user_id = ${userId} ORDER BY retired_at DESC, handle LIMIT ${MAX_RESERVED_HANDLES})`;
-      }
-      return { profile: await shownProfile(tx, userId, profile) };
-    }
-    const profile = await tx.discoverMaker.findUnique({ where, select });
-    return { profile: profile && await shownProfile(tx, userId, profile) };
+    if (command.action === 'save') await claimAddress(tx, userId, command.handle);
+    const page = await tx.discoverMaker.findUnique({ where: { userId }, select: { handle: true, name: true, enabled: true } });
+    return { profile: page && await shownProfile(tx, userId, page) };
   });
 }
 
 /**
- * What the owner edits: the stored words, also those not shown yet, so they are there to be saved. `enabled: false` in the answer means some
- * of them are not shown yet; a page with no words of its own has none waiting, whatever its row stores.
+ * What a game from before one profile fills its form with: the address, and the name and bio the page shows. `enabled: true`, so it never asks
+ * for a page to be turned on.
  */
-async function shownProfile(tx: Tx, userId: string, profile: { handle: string; name: string; copiedName: string | null; bio: string; enabled: boolean }) {
-  const { handle: address, name, bio, enabled } = profile;
-  const ownName = writtenName(profile);
-  const account = ownName ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
-  return { handle: address, name: ownName ? name : copied(account?.name ?? null), bio, enabled: enabled || (!ownName && !bio) };
+async function shownProfile(tx: Tx, userId: string, page: { handle: string; name: string; enabled: boolean }) {
+  const account = await tx.user.findUnique({ where: { id: userId }, select: PROFILE });
+  const name = penName(page, account?.name) ?? shownName(account?.name) ?? '';
+  return { handle: page.handle, name, bio: account?.visitCard?.bio ?? '', enabled: true };
 }

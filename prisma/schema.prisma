@@ -6076,9 +6076,9 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). No avatar is copied; `name` is the page's own only when
-// it differs from `copiedName` (the account name it was copied from), else readers take the account's. `enabled` never decides whether the page exists: it says `name` and `bio` were saved for a page
-// that is on, so words written while a page was not shown stay private until saved again.
+// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). It holds the web address; the name, bio and links on the
+// page are read from the person's profile. `name` and `bio` are what an earlier Orbit saved on the page itself: `enabled` keeps such a name as a
+// pen name until the person next saves their profile (lib/discover-credit.ts). Nothing new is written to any of the three.
 // The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
@@ -6086,7 +6086,6 @@ model DiscoverMaker {
   name     String  @db.VarChar(100)
   bio      String  @default("") @db.VarChar(280)
   enabled  Boolean @default(false)
-  copiedName String? @map("copied_name") @db.VarChar(100)
 
   @@map("discover_makers")
 }
