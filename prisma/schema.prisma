@@ -1845,6 +1845,7 @@ model BrickTemplateStar {
   userId     String   @map("user_id")
   templateId String   @map("template_id")
   createdAt  DateTime @default(now()) @map("created_at")
+  countedAt  DateTime? @map("counted_at")
 
   user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   template BrickTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
@@ -5842,6 +5843,8 @@ model ArtifactFact {
   byOwner             Boolean?  @map("by_owner")
   sourceId            String?   @map("source_id")
   sourceVersion       Int?      @map("source_version")
+  // An opening that may count its person: of a page on Discover, not from a chat (lib/discover-counts)
+  publicOpen          Boolean?  @map("public_open")
 
   @@index([artifactId, version, occurredAt])
   @@index([verifiedRenderedAt, artifactId, version])
@@ -5874,6 +5877,8 @@ model ArtifactStar {
   userId     String   @map("user_id")
   artifactId String   @map("artifact_id")
   createdAt  DateTime @default(now()) @map("created_at")
+  // When everyone's count began to include it; null is a private save
+  countedAt  DateTime? @map("counted_at")
 
   @@id([userId, artifactId])
   @@index([userId, createdAt, artifactId])

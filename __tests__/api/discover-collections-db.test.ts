@@ -1085,7 +1085,7 @@ run('Discover collections and makers', () => {
     expect(visitor.pin).toEqual(pin);
     expect(visitor.items).toHaveLength(2);
     expect(visitor.items.map((e: { brickName: string }) => e.brickName).sort()).toEqual(['Brick', 'Public recipe']);
-    expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'epoch', 'kind', 'listingId', 'makerHandle', 'makerName', 'reviewReplacement', 'subjectId', 'title', 'unavailable', 'version']);
+    expect(Object.keys(visitor.items[0]).sort()).toEqual(['artifactKind', 'brickName', 'epoch', 'isNew', 'kind', 'listingId', 'makerHandle', 'makerName', 'own', 'reviewReplacement', 'starCounted', 'subjectId', 'title', 'unavailable', 'version']);
     expect(visitor.collections).toHaveLength(1);
     expect(Object.keys(visitor.collections[0]).sort()).toEqual(['curated', 'entries', 'id', 'intro', 'ownerName', 'state', 'title']);
     // On a maker page the collection goes by the name the maker chose for that page, not by the account's name

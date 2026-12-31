@@ -54,7 +54,7 @@ A request that carries `DNT: 1` or `Sec-GPC: 1` sends nothing to PostHog: the pu
 
 ## Popular Apps by version
 
-These are read-only HogQL examples for internal use. Replace the two illustrative UTC dates with the start and exclusive end of the period. Count each account once across the entire period for one App version, even if it opened on several days or surfaces. A new version starts with no evidence. This query describes the versions people saw and does not determine whether an App may be listed.
+These are read-only HogQL examples for internal use. Replace the two illustrative UTC dates with the start and exclusive end of the period. Count each account once across the entire period for one App version, even if it opened on several days or surfaces. This query counts each version on its own; Discover's public numbers instead keep a creation's history across versions (below). This query describes the versions people saw and does not determine whether an App may be listed.
 
 ```sql
 SELECT properties.artifact_hash AS app_hash,
@@ -120,3 +120,7 @@ A single statement handles either arrival order. A verified receipt may reach Or
 The parent checks a visible draw and positive evidence of it. A public Markdown document uses its existing policy-pinned layout measurement. A frame's load callback alone fires on errors too, and Chromium hides the status of a file on another origin, so for a URL frame only the page itself can say it was drawn: it posts `universe-artifact-drawn` to the page around it, and only a message from that frame's own window counts. The public page asks again when its frame loads, forgets what was said before that, and reports nothing after a second load. The game counts the first such message of an opening, or for a picture the decoded image from the address that was asked for. A page served without the line, and a public drawing shown as a file, stay opens with unknown render status. The message is the App's own word: a running App could send it itself. Do not interpret an unmatched opening as a failed page or compare formats without checking coverage.
 
 [The database tests](../../__tests__/migrations/artifact-facts.test.ts) run the migrations on disposable PGlite and check both write orders, ownership, missing evidence and distinct people across multiple days. The [endpoint tests](../../__tests__/api/artifacts/artifact-render.test.ts) and [public host tests](../../__tests__/components/public-artifact-render.test.tsx) cover the trust boundary and exclusions.
+
+## Public numbers in Discover
+
+[lib/discover-counts.ts](../../lib/discover-counts.ts) holds the rules and [lib/discover-rank.ts](../../lib/discover-rank.ts) the ordering. A star is public only when the person's game said so (`counted_at`); every earlier save stays private. "People who opened it" are different accounts, one each across versions, from verified renders of openings with `public_open`: the page was on Discover and the window was not opened from a chat. Guests, the maker and accounts under a week old never count. No number below five leaves Orbit, only what is on Discover now has numbers, and nobody is ever named. Rows and places are worked out over whole UTC days.

@@ -39,11 +39,12 @@ export function serverOptedOut(request: Pick<Headers, 'get'>): boolean {
  * A member's save can be undone and done again, so it is exported only when it is a NEW fact (the first save of that version by that member,
  * inside the minute's budget): the database decides what a save counts for, and PostHog hears the same.
  */
-export async function recordArtifact(event: ArtifactEvent, userId: string | null, occurredAt: number, doNotTrack = false): Promise<void> {
+export async function recordArtifact(event: ArtifactEvent, userId: string | null, occurredAt: number, doNotTrack = false, fromChat = false): Promise<void> {
   if (event.name === 'discover_activity' && event.action === 'star') {
     if (userId && (await recordSave(event, userId, occurredAt))) captureArtifact(event, userId, occurredAt, doNotTrack);
     return;
   }
   captureArtifact(event, userId, occurredAt, doNotTrack);
-  await recordFact(event, userId, occurredAt);
+  if (fromChat) await recordFact(event, userId, occurredAt, undefined, true);
+  else await recordFact(event, userId, occurredAt);
 }

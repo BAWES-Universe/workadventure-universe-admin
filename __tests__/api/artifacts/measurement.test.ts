@@ -218,7 +218,8 @@ it('ties the returned window receipt to the exact open fact, even with no PostHo
   await flush();
   expect(recordFact).toHaveBeenCalledWith({
     name: 'artifact_opened', surface: 'game', viewer: 'person', artifactId: id, version: Number(version), openingId,
-  }, reader, Number(when));
+  // This window was opened from a chat, so the fact says so: it never adds to a public number
+  }, reader, Number(when), undefined, true);
   expect(recordFact.mock.calls.map(([event]: [{ name: string }]) => event.name)).toEqual([
     'artifact_made', 'artifact_opened', 'artifact_opened', 'artifact_opened', 'artifact_sharing_changed',
     'artifact_published', 'artifact_made', 'artifact_copy_completed', 'artifact_unpublished',
