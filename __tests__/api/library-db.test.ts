@@ -480,6 +480,69 @@ run('the team Library (real database)', () => {
       expect(await versions(item.id)).toEqual([1, 3]);
     });
 
+    test('stopped following while a publish is on its way: the Library keeps what its maker chose', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id, 1);
+      const put = fakeFiles.put.bind(fakeFiles);
+      // While version 2 is being copied, its maker takes the item out and adds version 1 back without following
+      const again = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+        await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      });
+      expect(await receipt(source.id, 2)).toEqual({ complete: true, places: [] });
+      again.mockRestore();
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    test('“Keep it updated” on an item taken out meanwhile says it is not there, not that it follows', async () => {
+      const source = await makeArtifact('maker', { versions: 1 });
+      const item = await add('maker', source.id, 1, false);
+      const real = prisma.libraryItem.updateMany.bind(prisma.libraryItem) as unknown as (args: unknown) => Promise<unknown>;
+      // Taken out just before the yes is written down
+      const out = jest.spyOn(prisma.libraryItem, 'updateMany').mockImplementationOnce((async (args: unknown) => {
+        await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+        return real(args);
+      }) as never);
+      expect(await refused(followTeamCopy(item.id, personOf('maker'), undefined, ctx()))).toBe('not_found');
+      out.mockRestore();
+      expect((await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { followsSince: true } }))?.followsSince).toBeNull();
+    });
+
+    test('adding back a newer version at the version limit is not offered; the version it holds still is', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id, 1, false);
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      const limit = jest.spyOn(prisma.appSetting, 'findUnique').mockResolvedValue({ key: 'bot-limits', value: { artifacts: { versions: 1 } } } as never);
+      const check = (version: number) => checkTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version }, ctx());
+      try {
+        expect(await check(2)).toMatchObject({ action: 'none', reason: 'too_many_versions' });
+        expect(await check(1)).toMatchObject({ action: 'add' });
+      } finally {
+        limit.mockRestore();
+      }
+    });
+
+    test('a removal by Universe that lands while an item is being added back keeps it out', async () => {
+      const source = await makeArtifact('maker', { versions: 1 });
+      const item = await add('maker', source.id);
+      // A second copy of the very same page
+      const twin = await makeArtifact('maker');
+      const keyOf = async (artifactId: string) => (await prisma.artifactVersion.findUniqueOrThrow({ where: { artifactId_number: { artifactId, number: 1 } } })).fileKey;
+      await fakeFiles.put(await keyOf(twin.id), await fakeFiles.get(await keyOf(source.id)), 'text/html');
+      const other = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: twin.id }, ctx())).item;
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      const real = prisma.$transaction.bind(prisma) as unknown as (...args: unknown[]) => Promise<unknown>;
+      // The removal of the same page commits after the first look and before the write
+      const between = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+        await removeForUniverse(other.id, people.root.id, 'Not allowed here', ctx());
+        return real(...args);
+      }) as never);
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx()))).toBe('removed_by_universe');
+      between.mockRestore();
+      expect((await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { withdrawnAt: true } }))?.withdrawnAt).not.toBeNull();
+    });
+
     test('a publish beaten to the write by another one goes again', async () => {
       const source = await makeArtifact('maker', { versions: 3 });
       const item = await add('maker', source.id);
