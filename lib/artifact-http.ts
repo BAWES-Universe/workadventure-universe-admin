@@ -212,7 +212,8 @@ export const openSchema = z.object({ viewer: viewerSchema, version: versionNumbe
 
 export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
-export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
+// nameOnLink: a game window opened on 0.5.11 may still send it with a share. It is taken and ignored; sent alone it changes nothing.
+export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional(), nameOnLink: z.boolean().optional() }).strict();
 
 /**
  * The IANA zone of the person's browser, for the daily record, as the Game sends it. A header and not part of the body, so an
