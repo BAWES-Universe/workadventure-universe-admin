@@ -89,7 +89,7 @@ describe('artifact Publish', () => {
     addUser('owner');
     addUser('friend');
     addUser('stranger');
-    addBot('bot1', 'Scout');
+    addBot('bot1', 'Brick');
     addBot('bot2', 'Pixel');
     (checkBotAccess as jest.Mock).mockReset().mockResolvedValue({ allowed: true, code: 'allowed', reason: null });
     (loadBotPrivacy as jest.Mock).mockReset().mockResolvedValue({ universeHides: false, choice: 'follow', hidden: false });
