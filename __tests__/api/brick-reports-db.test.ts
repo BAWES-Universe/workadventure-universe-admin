@@ -46,8 +46,8 @@ import {
   takeBackReportNote,
   withdrawUndelivered,
 } from '@/lib/brick-reports';
-import { claimFixNotice, LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
-import { DETAILS_KEPT_DAYS, forgetOldDetails, sweepReports } from '@/lib/report-triage';
+import { acknowledgeFix, claimFixNotice, LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
+import { DETAILS_KEPT_DAYS, forgetOldDetails, markOrbitFixesLive, ORBIT_HOLD_MS, sweepReports } from '@/lib/report-triage';
 import { POST as sendNote } from '@/app/api/bricks/reports/route';
 import { POST as takeBack } from '@/app/api/me/brick-reports/take-back/route';
 import { POST as addWords } from '@/app/api/me/brick-reports/words/route';
@@ -1371,6 +1371,57 @@ run('Brick reports', () => {
     await claim('?states=2');
     expect(await prisma.brickReportGame.findUniqueOrThrow({ where: { id: 'first:v0.0.1' } })).toEqual(first);
     await prisma.brickReportNotice.delete({ where: { key: notice.key } });
+  });
+
+  it('a rolled back Orbit fix stops reading Fixed and holds its notice, one older copy changes nothing, and a re-release brings it back', async () => {
+    const [brick] = await freshPair();
+    await prisma.user.update({ where: { id: sara }, data: { matrixChatId: '@fixture:example.invalid' } });
+    const sent = await send(note(brick, 'rolled', { personKey: 'person:sara-' + tag }));
+    const problemId = await problemOf(sent.json.id);
+    const before = process.env.RELEASE_VERSION;
+    const runs = (version: string) => { process.env.RELEASE_VERSION = version; };
+    const liveAt = async () => (await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: problemId }, select: { liveAt: true } })).liveAt;
+    const later = (ms: number) => new Date(Date.now() + ms);
+    try {
+      runs('v0.9.2');
+      expect(await patcher(problemId)({ state: 'fixed', by: 'orbit', release: 'v0.9.2', since: (await reportProblem(problemId))!.stateAt })).toBe(200);
+      await anHourOn(problemId);
+      expect(await statusOf(sent)).toBe('fixed');
+      // An older copy beside a newer one, during a rollout: nothing changes
+      runs('v0.9.1');
+      await markOrbitFixesLive(new Date());
+      expect(await liveAt()).not.toBeNull();
+      // And it never gives the notice itself
+      for (let other = await claimFixNotice('v0.0.1', new Date(), true); other; other = await claimFixNotice('v0.0.1', new Date(), true)) expect(other.botId).not.toBe(brick);
+      // Rolled back: no copy that has it has said so for the whole hold
+      await markOrbitFixesLive(later(ORBIT_HOLD_MS + 60_000));
+      expect(await liveAt()).toBeNull();
+      expect(await statusOf(sent)).toBe('working');
+      // The closing decision stays as history; only the live mark goes
+      expect(await reportProblem(problemId)).toMatchObject({ state: 'fixed', release: 'v0.9.2', fixKind: 'orbit', live: false, tab: 'working' });
+      // Released again: Fixed again, and the notice goes once
+      runs('v0.9.3');
+      const again = later(ORBIT_HOLD_MS + 120_000);
+      // Other tests' fixes may be offered first: each claim holds one, so the next call gives the next
+      let notice = await claimFixNotice('v0.0.1', again, true);
+      while (notice && notice.botId !== brick) notice = await claimFixNotice('v0.0.1', again, true);
+      expect(notice).toMatchObject({ botId: brick, release: 'v0.9.2' });
+      expect(await statusOf(sent)).toBe('fixed');
+      // Once the chat has it, another rollback and release never sends it again
+      await acknowledgeFix(notice!.key);
+      runs('v0.9.1');
+      await markOrbitFixesLive(later(3 * ORBIT_HOLD_MS));
+      expect(await statusOf(sent)).toBe('working');
+      runs('v0.9.3');
+      const after = later(4 * ORBIT_HOLD_MS);
+      for (let other = await claimFixNotice('v0.0.1', after, true); other; other = await claimFixNotice('v0.0.1', after, true)) expect(other.key).not.toBe(notice!.key);
+      expect(await statusOf(sent)).toBe('fixed');
+      await prisma.brickReportNotice.delete({ where: { key: notice!.key } });
+    } finally {
+      if (before === undefined) delete process.env.RELEASE_VERSION;
+      else process.env.RELEASE_VERSION = before;
+      await prisma.brickReportProblem.update({ where: { id: problemId }, data: { state: 'quiet' } });
+    }
   });
 
   it('an idea that was built reads Built where the game has the line', async () => {
