@@ -38,6 +38,12 @@ const STORE_GIVES_UP_AFTER_MS = 10_000;
 export const serviceAddress = (): string | null => process.env.ARTIFACT_PICTURES_URL?.replace(/\/+$/, '') || null;
 
 export type PictureSize = 'card' | 'link';
+/**
+ * How the page is pictured. The service renames the page (`/tmp/…/<random>.html`), so its name says nothing: only a page that sent
+ * itself elsewhere is refused. Once the wait is over the page gets no more frames, or a heavy 3D scene keeps the browser busy until
+ * the time is up. The service sets the picture's size only then, and a resized canvas is empty, so each resize gives one frame more, and
+ * one after it for a page that redraws over two.
+ */
 export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: boolean) {
   const app = kind === 'app';
   const link = size === 'link';
@@ -55,11 +61,26 @@ export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: bo
     format: link ? 'jpeg' : 'webp',
     quality: link ? 85 : 80,
     waitForExpression: `(() => {
-      if (location.protocol !== 'file:' || !location.pathname.endsWith('/index.html')) return false;
+      if (location.protocol !== 'file:' || !location.pathname.endsWith('.html')) return false;
       if (window.__stillSince === undefined) {
         window.__stillSince = performance.now();
         new MutationObserver(() => { window.__stillSince = performance.now() })
           .observe(document, { childList:true, subtree:true, characterData:true, attributes:true });
+        const next = window.requestAnimationFrame.bind(window);
+        const stop = window.cancelAnimationFrame.bind(window);
+        // A held frame has a number of its own, below zero as no browser's is, and the page can take it back, let go or not
+        const held = new Map(), given = new Map();
+        let last = 0, released = false;
+        window.requestAnimationFrame = (draw) => (released || performance.now() < ${wait} ? next(draw) : (held.set(--last, draw), last));
+        window.cancelAnimationFrame = (frame) => { if (!held.delete(frame)) stop(given.get(frame) ?? frame); };
+        addEventListener('resize', () => [...held].forEach(([frame, draw]) => {
+          held.delete(frame);
+          given.set(frame, next((at) => {
+            given.delete(frame);
+            released = true;
+            try { return draw(at); } finally { released = false; }
+          }));
+        }));
       }
       return performance.now() >= ${wait} && ${ready};
     })()`,
@@ -100,6 +121,8 @@ export function pictureDocument(content: string, kind: ArtifactKind): string {
       : '';
   if (kind === 'markdown') {
     return markdownDocument(content)
+      // Its one script tells the page around it how tall it is. Alone here it would answer itself for ever, and never be still
+      .replace(/<script>[\s\S]*?<\/script>/, '')
       .replace('img-src https: data:', 'img-src data:')
       .replace(
         '</head>',

@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 // Also used by schedule_version_preview for new saves. Backfill sees a new method as new work.
-export const METHOD = 2;
+export const METHOD = 3;
 type Kind = 'still' | 'clip' | 'office';
 export type PreviewJob = { target: string; kind: string; method: number; owner: string; lease: string; tries: number };
 
