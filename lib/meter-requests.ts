@@ -86,15 +86,6 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   return within ? answer(within) : prisma.$transaction(answer);
 }
 
-/**
- * A goal, task or job that Universe AI pays for was just let in for the first time: the share goals and tasks may use has
- * room again, so an ask for more of it is over, as a chat reply ends one for replies. Only for one never let in before: the
- * own calls of a later try are left out of the share, so its being let in proves nothing.
- */
-export async function closeTasksRequest(personId: string, now: Date, within: Prisma.TransactionClient): Promise<void> {
-  await within.meterRequest.updateMany({ where: { personId, what: 'tasks', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } });
-}
-
 /** `answerRequests` for many people at once, inside the caller's transaction: two round trips however long the list is. */
 export async function answerRequestsOfMany(personIds: readonly string[], grantKey: string, now: Date, what: AskedFor, within: Prisma.TransactionClient): Promise<void> {
   if (personIds.length === 0) return;

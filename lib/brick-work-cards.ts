@@ -8,7 +8,7 @@ import { getServerLimitsOrThrow } from './bot-limits';
 import { UNIVERSE_AI_REF } from './universe-ai';
 import { windowStart } from './reply-limits';
 import { goalsRoom, MAX_TRIES } from './brick-items';
-import { askForMore, closeTasksRequest, openRequestFor } from './meter-requests';
+import { askForMore, openRequestFor } from './meter-requests';
 import { cancelWorkActions, sweepWorkActions } from './bot-actions';
 import { privatePeers, privateStarter, workOwner } from './brick-work-access';
 import { FORGET_NOTE_KEPT_MS, idsOfAccount } from './bot-memory-person';
@@ -192,8 +192,11 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
     if (!room.ok) return 'usage';
     await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
+    // A job starting shows the share has room again, so an ask for more of it is over, as a chat reply ends one for replies.
     // A job let in before proves nothing: its own calls were left out of the share just now
-    if (!Object.keys(row.admitted as Prisma.JsonObject).length) await closeTasksRequest(row.ownerId, now, tx);
+    if (!Object.keys(row.admitted as Prisma.JsonObject).length) {
+      await tx.meterRequest.updateMany({ where: { personId: row.ownerId, what: 'tasks', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now } });
+    }
   }
   // `held` names the run the place below is kept for, so that run can hand it back after the job closed
   const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim };
@@ -463,28 +466,18 @@ export async function readWorkRecord(ownerId: string, id: string, now: Date = ne
   } });
   const ownKey = ((admitted as Prisma.JsonObject)[attempts] as WorkRoute | undefined)?.source === 'own-key';
   const usedUp = row.status === 'ended' && row.reason === 'usage' ? await usedUpNow(ownerId, now) : null;
-  // False only when no try was ever let in, so nothing was done at all. No replies counted does not say that: a try on
-  // their own key, or one that failed, counts none
-  const started = Object.keys(admitted as Prisma.JsonObject).length > 0;
-  return { ...row, replies, ownKey, started, ...(usedUp ? { usedUp } : {}) };
+  return { ...row, replies, ownKey, ...(usedUp ? { usedUp } : {}) };
 }
 
 /**
  * "Ask for more" on a job that stopped for want of replies: only where more would help, and for what is used up now. The
  * ask is made through the Brick whose chat the card is in. Null: no such job; false: there is nothing to ask for.
  */
-export async function askMoreForWork(ownerId: string, id: string, clock: () => Date = () => new Date()): Promise<boolean | null> {
-  const now = clock();
+export async function askMoreForWork(ownerId: string, id: string, now: Date = new Date()): Promise<boolean | null> {
   const record = await readWorkRecord(ownerId, id, now);
   if (!record) return null;
   if (!record.usedUp?.canAsk) return false;
-  const { request, created } = await askForMore(ownerId, now, record.usedUp.limit, record.fromId);
-  // Room came back while this was being written: take back only the ask this call made, and only while it is unanswered
-  // The time is read again: the window may have ended while the ask waited to be written
-  if (created && !await usedUpNow(ownerId, clock())) {
-    await prisma.meterRequest.deleteMany({ where: { id: request.id, answeredAt: null } });
-    return false;
-  }
+  await askForMore(ownerId, now, record.usedUp.limit, record.fromId);
   return true;
 }
 

@@ -55,7 +55,7 @@ const addTo = (split: Split, channel: string | null, n: number) => {
  * look at an image. The tabs that hide a bot's chats say this number and point to Usage.
  */
 export function repliesSoFar(botId: string): Promise<number> {
-  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false, midReplyCheck: false, providerId: { not: null } } });
+  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false, providerId: { not: null } } });
 }
 
 export function readTimeZone(value: string | null): string {
@@ -98,14 +98,14 @@ export async function botUsageReport(
              "channel", "talked_person_id" AS person_id, "talked_guest" AS guest,
              CASE WHEN "talked_guest" THEN "talked_user_id" END AS guest_id,
              "provider_id", "key_owner_id",
-             (count(*) FILTER (WHERE "error" = false AND "mid_reply_check" = false))::int AS replies,
+             (count(*) FILTER (WHERE "error" = false))::int AS replies,
              coalesce(sum("tokens_used") FILTER (WHERE "error" = false OR "key_owner_id" IS NOT NULL), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
              sum("cost_micros") FILTER (WHERE "cost_basis" = 'estimated')::float8 AS estimate_micros,
-             (count(*) FILTER (WHERE "error" = false AND "mid_reply_check" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join([...PRICED, 'estimated'])}))))::int AS unpriced,
+             (count(*) FILTER (WHERE "error" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join([...PRICED, 'estimated'])}))))::int AS unpriced,
              (count(*) FILTER (WHERE ${counted} AND "cost_basis" IN (${Prisma.join(PRICED)})))::int AS priced,
              min("timestamp") FILTER (WHERE ${counted}) AS first_at, max("timestamp") FILTER (WHERE ${counted}) AS last_at,
-             max("timestamp") FILTER (WHERE "error" = false AND "mid_reply_check" = false) AS last_reply_at
+             max("timestamp") FILTER (WHERE "error" = false) AS last_reply_at
         FROM "bots_ai_usage"
        WHERE "bot_id" = ${bot.id} AND "image_read" = false AND "provider_id" IS NOT NULL AND "timestamp" >= ${roughSince}
          AND to_char(("timestamp" AT TIME ZONE 'UTC') AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') >= ${first}
