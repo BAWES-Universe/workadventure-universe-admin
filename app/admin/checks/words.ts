@@ -187,7 +187,7 @@ export type Words = typeof en;
 
 const ar: Words = {
   title: 'الفحوص التلقائية',
-  subtitle: 'قرارات صغيرة تتخذها Universe بنفسها. لا تُخبَر إلا إذا بدأ أحدها يخطئ.',
+  subtitle: 'قرارات صغيرة تتخذها Universe بنفسها. لا تُخبَر إلا إذا توقف أحدها عن الإجابة.',
   loadError: 'الفحوص التلقائية',
   working: 'يعمل',
   resting: 'متوقف مؤقتًا',
