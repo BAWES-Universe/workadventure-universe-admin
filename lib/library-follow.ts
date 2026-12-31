@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { ArtifactError, isOpenByLink } from '@/lib/artifacts';
 import type { Context, Person } from '@/lib/artifact-service';
@@ -17,12 +18,17 @@ const notFound = () => new ArtifactError('not_found', 404, 'No such Library item
 const ATTEMPTS = 3;
 
 /** Is the maker still the unbroken member they were when the item began to follow them? */
-export async function follows(item: { universeId: string; addedById: string | null; followsSince: Date | null }, userId: string, now: Date): Promise<boolean> {
-  if (!item.followsSince || item.addedById !== userId || !(await libraryAccess(item.universeId, userId, now))) return false;
-  const universe = await prisma.universe.findUnique({ where: { id: item.universeId }, select: { ownerId: true } });
+export async function follows(item: { universeId: string; addedById: string | null; followsSince: Date | null }, userId: string, now: Date, db: Prisma.TransactionClient = prisma): Promise<boolean> {
+  if (!item.followsSince || item.addedById !== userId || !(await libraryAccess(item.universeId, userId, now, db))) return false;
+  const universe = await db.universe.findUnique({ where: { id: item.universeId }, select: { ownerId: true } });
   if (universe?.ownerId === userId) return true;
-  const member = await prisma.universeMember.findUnique({ where: { universeId_userId: { universeId: item.universeId, userId } }, select: { joinedAt: true } });
+  const member = await db.universeMember.findUnique({ where: { universeId_userId: { universeId: item.universeId, userId } }, select: { joinedAt: true } });
   return !!member && member.joinedAt <= item.followsSince;
+}
+
+/** What a write made because an item follows is held to: it follows still, from the same moment, by the same unbroken member. */
+function stillFollowing(item: { universeId: string; addedById: string | null; followsSince: Date | null }, userId: string, now: Date) {
+  return { since: item.followsSince as Date, check: (tx: Prisma.TransactionClient) => follows(item, userId, now, tx) };
 }
 
 /**
@@ -46,17 +52,14 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   const taking = { itemId: item.id, artifactId: source.id, person, timeZone };
-  const asked = versionToShare(source);
-  // The tap never takes the Library back: its maker may have put a newer version there by hand than the one they have out
-  await takeShared(taking, ctx, { forwardOnly: true });
-  await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
+  await takeShared(taking, ctx);
+  const marked = await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
+  // Taken out or deleted while the version was on its way: nothing follows, and the answer does not say it does
+  if (marked.count !== 1) throw notFound();
   // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
-  const after = await prisma.artifact.findUnique({ where: { id: source.id } });
-  if (after && versionToShare(after) !== asked) {
-    await takeShared(taking, ctx).catch((error) => {
-      if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
-    });
-  }
+  await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: now }, who.id, now)).catch((error) => {
+    if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
+  });
   return { follows: true };
 }
 
@@ -70,17 +73,18 @@ async function heldBy(itemId: string): Promise<{ teamVersion: number; sourceVers
 
 /**
  * Brings one item to the version its maker has out, never to one they have moved past: the write is made only while that is
- * still the version, and another try reads it again. `forwardOnly`: leave an item that holds that version or a newer one.
+ * still the version, and another try reads it again. An item that holds that version or a newer one is left as it is: the
+ * maker may have put a newer one there by hand than the one they have out.
  */
-async function takeShared(input: { itemId: string; artifactId: string; person: Person; timeZone?: string }, ctx?: Context, options: { forwardOnly?: boolean } = {}): Promise<void> {
+async function takeShared(input: { itemId: string; artifactId: string; person: Person; timeZone?: string }, ctx?: Context, following?: ReturnType<typeof stillFollowing>): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     const source = await prisma.artifact.findUnique({ where: { id: input.artifactId } });
     if (!source) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
     const version = versionToShare(source);
-    const held = options.forwardOnly ? await heldBy(input.itemId) : null;
+    const held = await heldBy(input.itemId);
     if (held?.sourceVersion != null && held.sourceVersion >= version) return;
     try {
-      await updateTeamCopy({ itemId: input.itemId, person: input.person, version, teamVersion: held?.teamVersion, timeZone: input.timeZone }, ctx, { stillShared: versionToShare });
+      await updateTeamCopy({ itemId: input.itemId, person: input.person, version, teamVersion: held?.teamVersion, timeZone: input.timeZone }, ctx, { stillShared: versionToShare, following });
       return;
     } catch (error) {
       const code = error instanceof ArtifactError ? error.code : undefined;
@@ -113,7 +117,7 @@ export interface FollowReceipt {
 }
 
 /** Answers of the update that mean "try again", not "no". */
-const PASSING = new Set(['busy', 'stale_version']);
+const PASSING = new Set(['busy', 'stale_version', 'too_slow']);
 
 /**
  * Brings every item that follows this artifact to the version that was just published, one at a time, and says what happened to
@@ -136,8 +140,10 @@ export async function followPublish(input: { artifactId: string; version: number
       const place = { itemId: item.id, universeId: item.universeId, name: item.universe.name };
       for (let attempt = 1; ; attempt++) {
         try {
-          if (!(await follows(item, who.id, now))) break;
-          await updateTeamCopy({ itemId: item.id, person: input.person, version: input.version, timeZone: input.timeZone }, ctx, { whilePublished: true });
+          // Read again on another try: its maker may have taken it out, or stopped it following, in between
+          const mark = attempt === 1 ? item : await prisma.libraryItem.findFirst({ where: { id: item.id, withdrawnAt: null }, select: { universeId: true, addedById: true, followsSince: true } });
+          if (!mark || !(await follows(mark, who.id, now))) break;
+          await updateTeamCopy({ itemId: item.id, person: input.person, version: input.version, timeZone: input.timeZone }, ctx, { whilePublished: true, following: stillFollowing(mark, who.id, now) });
           places.push({ ...place, result: 'updated' });
         } catch (error) {
           const code = error instanceof ArtifactError ? error.code : undefined;
