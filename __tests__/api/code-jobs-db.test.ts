@@ -928,9 +928,15 @@ run('code jobs for Apps, in a real database', () => {
     });
 
     it('ends a job whose worker is still waiting past its deadline, from the sweep, and the worker does not settle it again', async () => {
-      provider.state.runs.push(provider.hang);
+      // The clock moves only once the worker is waiting on its run: before that it reads its own deadline and ends the job itself
+      let reached!: () => void;
+      const waiting = new Promise<void>((resolve) => (reached = resolve));
+      provider.state.runs.push((ctx) => {
+        reached();
+        return provider.hang(ctx);
+      });
       const job = jobOf(await start({ code: 'while True: pass' }));
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await waiting;
       // Not yet: inside its time and the time to copy files
       expect((await sweepCodeJobs(deps())).stopped).toBe(0);
       clock.offset += 10_000 + 60_000 + 1_000;
@@ -1152,7 +1158,9 @@ run('code jobs for Apps, in a real database', () => {
         message('composio_remote_bash_tool', { command: 'ls' }),
         message('COMPOSIO_MULTI_EXECUTE_TOOL', { tools: [{ tool_slug: 'CRM_THING', arguments: {} }, { tool_slug: ' composio_remote_workbench ', arguments: { code_to_execute: 'x' } }] }),
       ]) {
-        const result = await toolResult(await link(msg));
+        const outcome = await link(msg);
+        expect(outcome).toMatchObject({ dispatch: 'refused' });
+        const result = await toolResult(outcome);
         expect(result.isError).toBe(true);
         expect(JSON.stringify(result.body)).toContain('UNIVERSE_CODE_JOB_START');
       }
