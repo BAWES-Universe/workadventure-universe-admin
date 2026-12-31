@@ -40,6 +40,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/worlds/[id]/visitors', title: 'Visitors', parent: '/admin/worlds/[id]' },
   { pattern: '/admin/worlds/[id]/members', title: 'Members', parent: '/admin/worlds/[id]' },
   { pattern: '/admin/worlds/[id]/safety', title: 'Safety', parent: '/admin/worlds/[id]' },
+  { pattern: '/admin/worlds/[id]/uploads', title: 'Uploads', parent: '/admin/worlds/[id]' },
   { pattern: '/admin/rooms/new', title: 'New room', parent: '/admin/space' },
   { pattern: '/admin/rooms/[id]', title: 'Room', parent: '/admin/space' },
   { pattern: '/admin/rooms/[id]/visitors', title: 'Visitors', parent: '/admin/rooms/[id]' },
