@@ -376,6 +376,18 @@ run('the team Library (real database)', () => {
       expect(await versions(item.id)).toEqual([1, 3]);
     });
 
+    test('“Keep it updated” never takes the Library back from a newer version it was given by hand', async () => {
+      const source = await makeArtifact('maker', { versions: 6, openScope: 'link' });
+      const item = await add('maker', source.id, 5, false);
+      await published(source.id, 3);
+      expect(await followTeamCopy(item.id, personOf('maker'), undefined, ctx())).toEqual({ follows: true });
+      expect(await versions(item.id)).toEqual([5]);
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: true, behind: false });
+      expect(await publish(source.id, 5)).toMatchObject([{ itemId: item.id, result: 'current' }]);
+      expect(await publish(source.id, 6)).toMatchObject([{ itemId: item.id, result: 'updated' }]);
+      expect(await versions(item.id)).toEqual([5, 6]);
+    });
+
     test('a rule that refuses keeps the Library’s version and says which', async () => {
       const source = await makeArtifact('maker', { versions: 3 });
       const item = await add('maker', source.id);
