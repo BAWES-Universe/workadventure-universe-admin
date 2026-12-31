@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
@@ -6,6 +7,8 @@ import { publicPins } from '@/lib/daily-publishing/read';
 import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed, withStars } from './discover-selection';
 import { publicCollections } from './discover-collections';
+import { shownName } from './shown-name';
+import { NOT_SYSTEM_USER, NOT_SYSTEM_USER_SQL } from './system-user';
 
 // github.com/shinnn/github-username-regex documents GitHub's single internal
 // hyphens and 39-character maximum. Reserve routes and service roles following
@@ -28,40 +31,154 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('preview') }),
   z.strictObject({ action: z.literal('me') }),
   z.strictObject({ action: z.literal('disable') }),
-  z.strictObject({ action: z.literal('save'), handle, name: displayName, bio: description.optional(), enabled: z.boolean() }),
+  // `disable` and `enabled` are what a game from before every page was on still sends: taken, and they change nothing
+  z.strictObject({ action: z.literal('save'), handle, name: displayName, bio: description.optional(), enabled: z.boolean().optional() }),
 ]);
 
 // #1138 owns permission, withdrawal and the pin (publicPins). It is read here in the same snapshot as the rest of the page, so the pin shown
 // is the one Orbit's own eligibility decision gives at that moment: still chosen for the publication it was made for (a withdrawal and a new
-// publication drop it), not under a ban or a moderation hold, and open by link or publicly. Only the fields below leave this boundary; the
+// publication drop it), not under a ban or a moderation hold. Only the fields below leave this boundary; the
 // underlying Brick's private name never does.
-async function pinFor(tx: Tx, userId: string) {
+// On the page it is one of the items: a pinned creation that is not on Discover (open by link only, say), or whose pinned version is not the one
+// listed there, is left off.
+async function pinFor(tx: Tx, userId: string, items: { subjectId: string; version: number; title: string }[]) {
   const [pin] = (await publicPins(tx, userId)).pins;
-  return pin ? { artifactId: pin.artifactId, version: pin.version, title: pin.title, kind: pin.kind, why: pin.why ?? null } : null;
+  const item = pin && items.find(one => one.subjectId === pin.artifactId && one.version === pin.version);
+  return item ? { artifactId: pin.artifactId, version: pin.version, title: item.title, kind: pin.kind, why: pin.why ?? null } : null;
+}
+
+// The address an account is given: made only from the name it goes by, never from an email address
+const SPELLED: Record<string, string> = { ß: 'ss', æ: 'ae', œ: 'oe', ø: 'o', đ: 'd', ð: 'd', ł: 'l', þ: 'th', ı: 'i' };
+// Room for "-" and a four character ending inside the 39 a handle may have
+const BASE_LENGTH = 34;
+const NEUTRAL = 'member';
+
+/** A name as an address: its Latin letters and numbers joined by single hyphens, or null where it has no letter to give. */
+export function addressFrom(name: string | null | undefined): string | null {
+  const shown = shownName(name);
+  if (!shown || shown.includes('@')) return null;
+  const spelled = shown.normalize('NFKD').replace(/[\p{M}'’]/gu, '').toLowerCase().replace(/[ßæœøđðłþı]/g, letter => SPELLED[letter]);
+  const address = spelled.replace(/[^a-z0-9]+/g, '-').replace(/^-/, '').slice(0, BASE_LENGTH).replace(/-$/, '');
+  return /[a-z]/.test(address) ? address : null;
+}
+
+const ending = (length: number) => Array.from({ length }, () => randomInt(36).toString(36)).join('');
+
+/** The name a page copies from its account: none where the account has no name a public page may show. */
+const copied = (name: string | null) => shownName(name)?.slice(0, 100).trim() ?? '';
+
+/**
+ * Gives an account its page and web address if it has none yet. Every signed-in account has one; guests have none. Running it again, or two
+ * at once, changes nothing.
+ */
+export async function ensureMakerPage(userId: string): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    // The same lock a save takes, so a person has one page whichever comes first
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle-owner'), hashtext(${userId}))`;
+    if (await tx.discoverMaker.findUnique({ where: { userId }, select: { userId: true } })) return false;
+    // The account is held while its page is written: a deletion waits, then takes the page with it
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR KEY SHARE`;
+    const user = await tx.user.findFirst({ where: { AND: [{ id: userId, isGuest: false }, NOT_SYSTEM_USER] }, select: { name: true } });
+    if (!user) return false;
+    const base = addressFrom(user.name);
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const candidate = attempt === 0 && base ? base : `${base ?? NEUTRAL}-${ending(attempt < 8 ? 4 : 5)}`;
+      if (!handle.safeParse(candidate).success) continue;
+      // Tried, not waited for: a handle someone is claiming this moment is passed over, so this never waits in a circle with a save
+      const [{ free }] = await tx.$queryRaw<{ free: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext('discover-handle'), hashtext(${candidate})) AS free`;
+      if (!free
+        || await tx.discoverMaker.findUnique({ where: { handle: candidate }, select: { userId: true } })
+        || await tx.discoverHandleReservation.findUnique({ where: { handle: candidate }, select: { userId: true } })) continue;
+      await tx.discoverMaker.create({ data: { userId, handle: candidate, name: copied(user.name), ownName: false } });
+      return true;
+    }
+    throw new Error('No free maker address');
+  });
+}
+
+/** Gives every account that has no page one. Returns how many it made. */
+export async function runMakerPageStep(batch = 200): Promise<number> {
+  let made = 0;
+  let after = '';
+  for (;;) {
+    const rows = await prisma.$queryRaw<{ id: string }[]>`
+      SELECT u.id FROM users u WHERE NOT u.is_guest AND ${NOT_SYSTEM_USER_SQL} AND u.id > ${after}
+        AND NOT EXISTS (SELECT 1 FROM discover_makers m WHERE m.user_id = u.id)
+      ORDER BY u.id LIMIT ${batch}`;
+    for (const { id: userId } of rows) {
+      try {
+        if (await ensureMakerPage(userId)) made++;
+      } catch (error) {
+        console.error('[Discover] Could not give an account its page:', error instanceof Error ? error.message : 'unknown');
+      }
+    }
+    if (rows.length < batch) return made;
+    after = rows[rows.length - 1].id;
+  }
+}
+
+/** How often accounts that are new since the last look are given their page. Opening one's own page gives it at once. */
+export const MAKER_PAGE_SWEEP_MS = 60_000;
+const SLOT = Symbol.for('universe.discover.maker-pages');
+const slot = globalThis as unknown as Record<symbol, ReturnType<typeof setInterval> | undefined>;
+
+/** Runs the step at once and then on a timer, once per process. It never keeps the process alive and never throws. */
+export function startMakerPageSweep(): void {
+  if (slot[SLOT]) return;
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await runMakerPageStep();
+    } catch (error) {
+      console.error('[Discover] Could not give accounts their pages:', error instanceof Error ? error.message : 'unknown');
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(() => void run(), MAKER_PAGE_SWEEP_MS);
+  timer.unref?.();
+  slot[SLOT] = timer;
+  void run();
 }
 
 const safePicture = (layer: string) => {
   try { return ['http:', 'https:'].includes(new URL(layer).protocol); } catch { return false; }
 };
 
+/** Whether the person asking is the one whose page this is. */
+async function ownPage(tx: Tx, userId: string, viewer?: Viewer) {
+  const { signedIn: known, identifier } = viewer?.person ?? { signedIn: false, identifier: undefined };
+  if (!known || !identifier) return false;
+  return !!await tx.user.findFirst({ where: { id: userId, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true } });
+}
+
+/**
+ * A page as others see it: work that is on Discover, public collections, and nothing else. Until there is something of that on it, anyone but
+ * its owner is answered as for a page that does not exist, so nobody can try names to find accounts.
+ */
 async function page(where: { handle: string } | { userId: string }, preview = false, viewer?: Viewer) {
-  const profile = await prisma.discoverMaker.findUnique({ where, select: { userId: true, enabled: true } });
-  if (!profile || (!preview && !profile.enabled)) unavailable();
+  const profile = await prisma.discoverMaker.findUnique({ where, select: { userId: true } });
+  if (!profile) unavailable();
   const { userId } = profile;
-  // No open connection while the picture is read. Re-read the opt-in and the handle after it, even in the visitor preview.
+  // No open connection while the picture is read. The handle is read again after it.
   const picture = await wokaLayersFor(userId);
   return snapshot(async tx => {
-    const live = await tx.discoverMaker.findFirst({
-      where: { ...where, userId, ...(preview ? {} : { enabled: true }) }, select: { handle: true, name: true, bio: true },
-    });
+    const live = await tx.discoverMaker.findFirst({ where: { ...where, userId }, select: { handle: true, name: true, ownName: true, bio: true } });
     if (!live || !await activeAccount(tx, userId)) unavailable();
+    const { handle: address, bio } = live;
+    // The name its owner wrote for the page, else the name they go by now
+    const account = live.ownName ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
+    const name = (live.ownName ? live.name : copied(account?.name ?? null)) || address;
     // Work whose "Show my name" is off is not put under the maker's name, here either
     const items = (await listed(tx, { maker: userId }))
       .filter(item => item.named)
-      .map(item => entry({ ...item, makerName: live.name, makerHandle: live.handle }));
+      .map(item => entry({ ...item, makerName: name, makerHandle: address }));
     const collections = await publicCollections(tx, { maker: userId });
-    const pin = await pinFor(tx, userId);
-    return { ...live, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };
+    const pin = await pinFor(tx, userId, items);
+    if (!items.length && !collections.length && !preview && !await ownPage(tx, userId, viewer)) unavailable();
+    return { handle: address, name, bio, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };
   });
 }
 
@@ -81,15 +198,15 @@ export async function makers(viewer: Viewer, input: unknown) {
     if (matches.length !== 1) unavailable();
     return { maker: await page({ userId: matches[0].id }, false, viewer) };
   }
-  if (command.action === 'preview') {
-    const userId = await prisma.$transaction(tx => signedIn(tx, viewer));
-    // The preview is what a visitor sees, so it carries nobody's stars
-    return { maker: await page({ userId }, true) };
-  }
+  const self = await prisma.$transaction(tx => signedIn(tx, viewer));
+  // A person who has just signed in does not wait for the timer (a save writes the page itself)
+  if (command.action !== 'save') await ensureMakerPage(self);
+  // The preview is what a visitor sees, so it carries nobody's stars
+  if (command.action === 'preview') return { maker: await page({ userId: self }, true) };
   return prisma.$transaction(async tx => {
     const userId = await signedIn(tx, viewer);
     const where = { userId };
-    const select = { handle: true, name: true, bio: true, enabled: true };
+    const select = { handle: true, name: true, ownName: true, bio: true };
     if (command.action === 'save') {
       // One person's saves one at a time (so the handle they hold is the one that is read below), then the handles this save touches (the new
       // one, and the one it gives up) in one sorted order: serialized before checking, so neither a duplicate handle nor a losing request's
@@ -109,7 +226,9 @@ export async function makers(viewer: Viewer, input: unknown) {
       // reservation stays as it is for the account it belongs to.
       if (kept && kept.userId !== userId && current?.handle !== command.handle) throw new GalleryError('handle_taken');
       if (kept) await tx.discoverHandleReservation.deleteMany({ where: { handle: command.handle, userId } });
-      const data = { handle: command.handle, name: command.name, bio: command.bio ?? '', enabled: command.enabled };
+      // A name that is the account's own goes on following it; any other is kept as written
+      const account = await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
+      const data = { handle: command.handle, name: command.name, ownName: command.name !== copied(account?.name ?? null), ...(command.bio === undefined ? {} : { bio: command.bio }) };
       const profile = await tx.discoverMaker.upsert({ where, create: { userId, ...data }, update: data, select });
       if (current && current.handle !== command.handle) {
         // The order handles were given up in is explicit: each one is stamped later than every other this account kept (never earlier than the
@@ -123,9 +242,16 @@ export async function makers(viewer: Viewer, input: unknown) {
         await tx.$executeRaw`DELETE FROM discover_handle_reservations WHERE user_id = ${userId} AND handle NOT IN (
           SELECT handle FROM discover_handle_reservations WHERE user_id = ${userId} ORDER BY retired_at DESC, handle LIMIT ${MAX_RESERVED_HANDLES})`;
       }
-      return { profile };
+      return { profile: await shownProfile(tx, userId, profile) };
     }
-    if (command.action === 'disable') await tx.discoverMaker.updateMany({ where, data: { enabled: false } });
-    return { profile: await tx.discoverMaker.findUnique({ where, select }) };
+    const profile = await tx.discoverMaker.findUnique({ where, select });
+    return { profile: profile && await shownProfile(tx, userId, profile) };
   });
+}
+
+/** What the owner edits. `enabled` is always true: a game from before every page was on still reads it. */
+async function shownProfile(tx: Tx, userId: string, profile: { handle: string; name: string; ownName: boolean; bio: string }) {
+  const { handle: address, name, ownName, bio } = profile;
+  const account = ownName ? null : await tx.user.findUnique({ where: { id: userId }, select: { name: true } });
+  return { handle: address, name: ownName ? name : copied(account?.name ?? null), bio, enabled: true };
 }

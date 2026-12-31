@@ -40,6 +40,13 @@ export async function register() {
     } catch (error) {
       console.error("[Discover] Could not start the sweep:", error instanceof Error ? error.message : "unknown");
     }
+    // Every signed-in account has a maker page: accounts without one are given theirs at start and on a timer
+    try {
+      const { startMakerPageSweep } = await import("./lib/discover-makers");
+      startMakerPageSweep();
+    } catch (error) {
+      console.error("[Discover] Could not start maker pages:", error instanceof Error ? error.message : "unknown");
+    }
     // Deleted files whose 30 days passed leave by this timer. A failure here never takes the server down.
     try {
       const { startDriveSweep } = await import("./lib/drive-trash");

@@ -6023,14 +6023,16 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. A maker handle survives opting out. No avatar or personal
-// details are copied. The migration removes a person's rows on account deletion.
+// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). No avatar is copied; `name` is the page's own only when
+// `ownName`, else readers take the account's. `enabled` decides nothing and stays one release for the Orbit before this one.
+// The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)
   name     String  @db.VarChar(100)
   bio      String  @default("") @db.VarChar(280)
   enabled  Boolean @default(false)
+  ownName  Boolean @default(true) @map("own_name")
 
   @@map("discover_makers")
 }
