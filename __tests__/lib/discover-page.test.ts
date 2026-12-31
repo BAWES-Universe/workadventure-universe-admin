@@ -66,6 +66,22 @@ it('gives a pasted collection link its name, its maker and its covers', async ()
   expect(html).toContain('<meta property="og:site_name" content="Universe">');
   expect(html).toContain('<meta property="og:title" content="Friday &quot;Arcade&quot;">');
   expect(html).toContain('<meta property="og:description" content="Collection by Omar">');
-  expect(html).toMatch(/<meta property="og:image" content="http[^"]+\/collections\/removed\/cover\.png">/);
+  expect(html).toMatch(/<meta property="og:image" content="http[^"]+\/collections\/removed\/cover\.jpg\?v=[0-9a-f]{16}">/);
   expect(html).toContain('Sara with Scout');
+});
+
+
+it('keeps a collection image address stable until its visible picture changes', async () => {
+  async function image(card: string) {
+    (publicCollection as jest.Mock).mockResolvedValueOnce({
+      title: 'Garden', intro: '', curated: false, ownerName: 'Sara',
+      entries: [{ kind: 'artifact', artifactKind: 'page', subjectId: 'menu', version: 1, title: 'Menu', pictures: { card, clip: null } }],
+    });
+    const html = await (await open('collection', 'en')).text();
+    return html.match(/<meta property="og:image" content="([^"]+)">/)?.[1];
+  }
+  const first = await image('https://cdn.example.test/one.webp');
+  expect(first).toBeDefined();
+  expect(await image('https://cdn.example.test/one.webp')).toBe(first);
+  expect(await image('https://cdn.example.test/two.webp')).not.toBe(first);
 });

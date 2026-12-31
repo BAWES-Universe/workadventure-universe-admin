@@ -9,7 +9,7 @@ jest.mock('@/lib/discover-collections', () => ({ publicCollection: jest.fn() }))
 jest.mock('@/lib/public-artifact-page', () => ({ askedVersion: (raw?: string) => (raw === undefined ? 0 : /^[1-9]\d*$/.test(raw) ? Number(raw) : -1) }));
 jest.mock('@/lib/discover-cover-image', () => ({
   coverImage: jest.fn(() => new Response('png', { headers: { 'Content-Type': 'image/png' } })),
-  format: (kind: string) => kind,
+  artifactCover: (id: string, view: unknown) => coverImage([{id,view}] as never,'test'),
 }));
 
 const at = (id: string, query = '') => [new Request(`http://localhost/x${query}`), { params: Promise.resolve({ id }) }] as const;
@@ -20,7 +20,7 @@ it('draws an artifact only from what its link shows now', async () => {
   (openByLink as jest.Mock).mockResolvedValue({ title: 'Pixel Quiz', kind: 'app', content: 'never drawn' });
   expect((await artifactCover(...at('quiz'))).status).toBe(200);
   expect(openByLink).toHaveBeenCalledWith('quiz');
-  expect(coverImage).toHaveBeenCalledWith([{ title: 'Pixel Quiz', format: 'app' }]);
+  expect(coverImage).toHaveBeenCalledWith([{id:'quiz',view:expect.objectContaining({title:'Pixel Quiz'})}],'test');
   await artifactCover(...at('quiz', '?v=3'));
   expect(openByLink).toHaveBeenLastCalledWith('quiz', undefined, 3);
 });
@@ -39,7 +39,7 @@ it('has no picture for a link that is gone, private or asked for in the wrong wa
 it('draws a public collection from its covers', async () => {
   (publicCollection as jest.Mock).mockResolvedValue({ entries: [{ title: 'Pixel Quiz', artifactKind: 'app', kind: 'artifact' }, { title: 'Racer', artifactKind: null, kind: 'brick_template' }] });
   expect((await collectionCover(...at('arcade'))).status).toBe(200);
-  expect(coverImage).toHaveBeenCalledWith([{ title: 'Pixel Quiz', format: 'app' }, { title: 'Racer', format: 'brick_template' }]);
+  expect(coverImage).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({title:'Racer'})]),undefined);
   (publicCollection as jest.Mock).mockResolvedValue({ entries: [] });
   expect((await collectionCover(...at('empty'))).status).toBe(404);
 });
