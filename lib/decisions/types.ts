@@ -87,9 +87,6 @@ export interface NormalizedResult {
   policy: PolicyAnswer;
   /** The shelf the route chose, only when it is a known shelf and it said how sure it was; otherwise null (unknown). */
   shelf: { choice: string | null; confidence: number | null };
-  /** A second category and the tags, when the check saw some. Absent means none. */
-  second?: string;
-  tags?: string[];
   coverage: Partial<Record<Modality, Coverage>>;
   /** 0 (sure) to 1 (unsure) as the route reported it; null = unknown. A self-reported number, never a calibrated probability. */
   uncertainty: number | null;
@@ -247,8 +244,6 @@ export interface Verdict {
   severity: 'flag' | 'severe' | null;
   /** The shelf to suggest, only for an eligible verdict. */
   shelf: string | null;
-  second?: string;
-  tags?: string[];
   /** The route should be tried again later (a failure, never an unsure or a rejection). */
   retry: boolean;
 }

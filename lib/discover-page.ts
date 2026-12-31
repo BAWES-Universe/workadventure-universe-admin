@@ -9,13 +9,15 @@ import { getPlayOrigin, ownOrigin } from './origin-policy';
 // signed-in profile are part of a maker address.
 const headings = {
   en: { goneCollection: 'This collection isn’t available', goneMaker: 'This maker page isn’t available',
-    goneWhy: 'The link may be old, or its maker made it private.', explore: 'Explore Discover', now: 'On Discover now',
+    goneWhy: 'The link may be old, or its maker made it private.', goneMakerWhy: 'The link may be old, or nothing on it is public right now.',
+    explore: 'Explore Discover', now: 'On Discover now',
     collectionBy: 'Collection by {name}', collection: 'Collection', team: 'Collection by the Universe team',
     failed: 'Something went wrong on our side', retry: 'The page didn’t load this time. Try again in a moment.', again: 'Try again',
     withBrick: '{person} with {brick}', pinned: 'Pinned', work: 'Work', collections: 'Collections', brick_template: 'Brick template',
     app: 'App', page: 'Page', markdown: 'Doc', svg: 'Picture' },
   ar: { goneCollection: 'هذه المجموعة غير متاحة', goneMaker: 'صفحة الصانع هذه غير متاحة',
-    goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
+    goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', goneMakerWhy: 'قد يكون الرابط قديمًا، أو لا يوجد فيها شيء عام الآن.',
+    explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
     collectionBy: 'مجموعة من {name}', collection: 'مجموعة', team: 'مجموعة من فريق Universe',
     failed: 'حدث خطأ من جهتنا', retry: 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', again: 'حاول مجددًا',
     withBrick: '{person} مع {brick}', pinned: 'مثبّت', work: 'الأعمال', collections: 'المجموعات', brick_template: 'قالب بريك',
@@ -36,6 +38,7 @@ article,.collection{display:grid;align-content:start;gap:.35rem;min-width:0}
 .tile,.collection{padding:1rem;border-radius:1rem;border:1px solid #39364b;background:#211d39}
 .tile{padding:0;width:100%;height:auto;object-fit:cover;display:flex;align-items:center;justify-content:center;aspect-ratio:5/3;font-weight:700;color:#d1c4ff}
 .brick_template{background:#681c42;color:#ffe3ef}small,p{color:#cecbdc}
+.bio{white-space:pre-wrap}.links{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.links a{padding:.35rem .85rem;border-radius:999px;border:1px solid #39364b;background:#211d39}
 `;
 type Words = typeof headings.en;
 
@@ -46,19 +49,20 @@ function creditLine(w: Words, kind: string, makerName: string | null, brickName:
   return makerName ?? brickName;
 }
 
-function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null, src?:string|null) {
+function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null, src?:string|null, line?: string | null) {
   const tile = kind === 'brick_template' || kind === 'app' || kind === 'markdown' || kind === 'svg' ? kind : 'page';
   const content = `${cover(src ?? (tile==='brick_template' ? null : `/a/${encodeURIComponent(id)}/cover.jpg?v=${version}`))}<strong dir="auto">${escape(title)}</strong>`;
   // Public pages open at the version the card was approved at: the link opens that version, or says it is not available any more. The version
   // is in the PATH so that an Orbit from before it answers 404 (a query it does not know it would ignore, and open another version). Templates open in the game's authenticated look-before-use flow, never via a running Brick's address.
   const target = tile === 'brick_template' ? content : `<a href="/a/${encodeURIComponent(id)}/v/${encodeURIComponent(String(version))}">${content}</a>`;
-  return `<article>${target}${credit ? `<small dir="auto">${escape(credit)}</small>` : ''}</article>`;
+  return `<article>${target}${line ? `<p class="about" dir="auto">${escape(line)}</p>` : ''}${credit ? `<small dir="auto">${escape(credit)}</small>` : ''}</article>`;
 }
 
 type Items = Awaited<ReturnType<typeof publicCollection>>['entries'];
-function grid(w: Words, items: Items) {
+/** A collection shows what each one is, under its title; a maker's page keeps its cards as they are. */
+function grid(w: Words, items: (Items[number] & { line?: string | null })[], described = false) {
   return `<section>${items.map(item => card(w, item.artifactKind ?? item.kind, item.subjectId, item.version, item.title,
-    creditLine(w, item.kind, item.makerName, item.brickName), item.pictures?.card)).join('')}</section>`;
+    creditLine(w, item.kind, item.makerName, item.brickName), item.pictures?.card, described ? item.line : null)).join('')}</section>`;
 }
 
 async function content(w: Words, page: { handle: string } | { id: string }) {
@@ -67,12 +71,14 @@ async function content(w: Words, page: { handle: string } | { id: string }) {
     const owner = collection.ownerName;
     const by = collection.curated ? w.team : owner ? w.collectionBy.replace('{name}', () => owner) : w.collection;
     return { title: collection.title, preview: collection.entries.length ? { by, path: `/collections/${encodeURIComponent(page.id)}/cover.jpg?v=${createHash("sha256").update(JSON.stringify(collection.entries.slice(0,4).map(e=>[e.subjectId,e.version,e.pictures?.card]))).digest("hex").slice(0,16)}` } : undefined, html: `<h1 dir="auto">${escape(collection.title)}</h1><p dir="auto">${escape(collection.intro)}</p>
-      <h2>${w.work}</h2>${grid(w, collection.entries)}` };
+      <h2>${w.work}</h2>${grid(w, collection.entries, true)}` };
   }
   const maker = await publicMaker(page.handle);
-  const { name, bio, pin, picture, items, collections } = maker;
+  const { name, bio, links, pin, picture, items, collections } = maker;
   const layers = picture.map(url => `<img alt="" src="${escape(url)}">`).join('');
-  const top = `<header><div class="avatar">${layers}</div><div><h1 dir="auto">${escape(name)}</h1><p dir="auto">${escape(bio)}</p></div></header>`;
+  const own = links.map(link => `<a dir="auto" rel="noopener noreferrer nofollow ugc" href="${escape(link.url)}">${escape(link.label)}</a>`).join('');
+  const top = `<header><div class="avatar">${layers}</div><div><h1 dir="auto">${escape(name)}</h1><p class="bio" dir="auto">${escape(bio)}</p></div></header>${
+    own ? `<nav class="links">${own}</nav>` : ''}`;
   const pinned = pin ? `<h2>${w.pinned}</h2><section>${card(w, pin.kind, pin.artifactId, pin.version, pin.title, pin.why)}</section>` : '';
   const work = items.length ? `<h2>${w.work}</h2>${grid(w, items)}` : '';
   const rows = collections.map(c => `<a class="collection" href="/collections/${encodeURIComponent(c.id)}">
@@ -156,9 +162,10 @@ export async function galleryPage(request: Request, page: { handle: string } | {
     } else {
       // Gone, private and deleted are one page: it never says which, so a private collection stays private
       const title = 'id' in page ? words.goneCollection : words.goneMaker;
+      const why = 'id' in page ? words.goneWhy : words.goneMakerWhy;
       // Universe opens on Discover: the game reads this part of its address once it has loaded
       const universe = `${getPlayOrigin()}/#discover=1`;
-      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${words.goneWhy}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
+      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${why}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
     }
   }
   return new Response(`<!doctype html><html lang="${lang}" dir="${lang === 'ar' ? 'rtl' : 'ltr'}"><head>

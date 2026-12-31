@@ -40,8 +40,7 @@ export async function failSubject(tx: Tx, subjectRef: string, fingerprint: strin
 }
 
 function sameDecision(a: Verdict, b: Verdict) {
-  return a.kind === b.kind && a.reasonCode === b.reasonCode && a.shelf === b.shelf && a.severity === b.severity &&
-    a.second === b.second && String(a.tags ?? []) === String(b.tags ?? []);
+  return a.kind === b.kind && a.reasonCode === b.reasonCode && a.shelf === b.shelf && a.severity === b.severity;
 }
 
 function outcomeOf(verdict: Verdict, unread: Unread | undefined): CheckOutcome {
@@ -50,7 +49,7 @@ function outcomeOf(verdict: Verdict, unread: Unread | undefined): CheckOutcome {
   if (verdict.kind === 'not_listed') {
     return { kind: 'needs_changes', reason: isNeedsChangesReason(verdict.reasonCode) ? verdict.reasonCode : 'policy' };
   }
-  return { kind: 'pass', shelfId: verdict.shelf, secondId: verdict.second ?? null, tags: verdict.tags ?? [] };
+  return { kind: 'pass', shelfId: verdict.shelf };
 }
 
 /** The caller has fenced this job and Live revision inside tx. Match the stored answer as well

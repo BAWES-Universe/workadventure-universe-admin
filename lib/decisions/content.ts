@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { checkMediaFile, mediaKeyFor, type ArtifactKind, type MediaFile } from '@/lib/artifacts';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { LINK_OPENER_BYTES, withoutLinkOpener } from '@/lib/page-links';
-import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
+import { blocksSharing, findInText, lexicalAt, type Lexical } from '@/lib/brick-template-secrets';
 import { notHeldSql, staleSql, stillEligibleSql } from '@/lib/discover';
 import { collectionSubject } from './collections';
 import { MAX_REF_CHARS, MAX_TEXT_CHARS } from './engine';
@@ -135,16 +135,22 @@ const SCAN_OVERLAP = 4_000;
 
 /**
  * A key is looked for in all of the words, however far past what the model reads, a piece at a time so no pattern ever runs over more
- * than that. The next piece starts at a space or a new line when there is one, so a link is not cut into something that looks like a key.
+ * than that. A long run of blank space counts as one, so it cannot push a name and its value into different pieces. The next piece
+ * starts at a space or a new line when there is one, so a link is not cut into something that looks like a key, and a program's piece
+ * is told what it starts inside of: a comment or a string can be longer than any overlap.
  */
-function holdsSecret(text: string, options?: { code: boolean }): boolean {
+function holdsSecret(source: string, { code = false } = {}): boolean {
+  const text = source.replace(/\s{100,}/g, (run) => (run.includes('\n') ? '\n' : ' '));
+  let open: Lexical = '';
   for (let from = 0; ; ) {
     const end = Math.min(text.length, from + MAX_TEXT_CHARS);
-    if (blocksSharing(findInText(text.slice(from, end), 'published', options))) return true;
+    if (blocksSharing(findInText(text.slice(from, end), 'published', { code, open }))) return true;
     if (end === text.length) return false;
     const next = end - SCAN_OVERLAP;
     const space = Math.max(text.lastIndexOf(' ', next), text.lastIndexOf('\n', next));
-    from = space > next - SCAN_OVERLAP ? space + 1 : next;
+    const start = space > next - SCAN_OVERLAP ? space + 1 : next;
+    if (code) open = lexicalAt(text, from, start, open);
+    from = start;
   }
 }
 // With `runs`, what stands in a <script> is read for keys as a program: there a name like "token" set to something worked out is no key

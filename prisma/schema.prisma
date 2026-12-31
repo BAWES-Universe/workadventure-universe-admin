@@ -37,7 +37,6 @@ model User {
   aiKeys            BotsAiProvider[]  @relation("AiKeyOwner")
   voiceKeys         VoiceProvider[]   @relation("VoiceKeyOwner")
   outfits           UserOutfit[]
-  discoverNews      DiscoverNews[]
   favorites         Favorite[]
   followers         Follow[]          @relation("Follower")
   following         Follow[]          @relation("Following")
@@ -317,6 +316,9 @@ model PreviewJob {
 model ArtifactVersion {
   line         String?
   lineEdited   Boolean @default(false) @map("line_edited")
+  // The Brick's newer description of a creation whose owner had written or cleared theirs: offered in Share, never put in
+  lineSuggestion     String? @map("line_suggestion")
+  lineSuggestionSeen Boolean @default(false) @map("line_suggestion_seen")
   play         Json @default("[]")
   pictures     Json @default("{}")
   choice       String @default("auto")
@@ -1846,7 +1848,6 @@ model BrickTemplateStar {
   userId     String   @map("user_id")
   templateId String   @map("template_id")
   createdAt  DateTime @default(now()) @map("created_at")
-  countedAt  DateTime? @map("counted_at")
 
   user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   template BrickTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
@@ -5513,8 +5514,6 @@ model DiscoverShelf {
   autoItems  DiscoverItem[] @relation("DiscoverShelfAuto")
   makerItems DiscoverItem[] @relation("DiscoverShelfMaker")
   lockItems  DiscoverItem[] @relation("DiscoverShelfLock")
-  secondAutoItems  DiscoverItem[] @relation("DiscoverShelfSecondAuto")
-  secondMakerItems DiscoverItem[] @relation("DiscoverShelfSecondMaker")
 
   @@map("discover_shelves")
 }
@@ -5540,14 +5539,6 @@ model DiscoverItem {
   lockShelfId     String?   @map("lock_shelf_id")
   lockedById      String?   @map("locked_by_id")
   lockedAt        DateTime? @map("locked_at")
-  // The optional second category and the tags, each as the check suggested and as the maker answered
-  secondAutoId     String?  @map("second_auto_id")
-  makerSecondState String   @default("unanswered") @map("maker_second_state") @db.VarChar(12)
-  makerSecondId    String?  @map("maker_second_id")
-  autoTags         String[] @default([]) @map("auto_tags")
-  // Once the maker has answered, their list stands, an empty one included
-  tagsByMaker      Boolean  @default(false) @map("tags_by_maker")
-  makerTags        String[] @default([]) @map("maker_tags")
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
@@ -5556,8 +5547,6 @@ model DiscoverItem {
   shelfAuto     DiscoverShelf?  @relation("DiscoverShelfAuto", fields: [shelfAutoId], references: [id], onDelete: Restrict)
   makerShelf    DiscoverShelf?  @relation("DiscoverShelfMaker", fields: [makerShelfId], references: [id], onDelete: Restrict)
   lockShelf     DiscoverShelf?  @relation("DiscoverShelfLock", fields: [lockShelfId], references: [id], onDelete: Restrict)
-  secondAuto    DiscoverShelf?  @relation("DiscoverShelfSecondAuto", fields: [secondAutoId], references: [id], onDelete: Restrict)
-  makerSecond   DiscoverShelf?  @relation("DiscoverShelfSecondMaker", fields: [makerSecondId], references: [id], onDelete: Restrict)
   lockedBy      User?           @relation("DiscoverShelfLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
   listings      DiscoverListing[]
 
@@ -5793,6 +5782,8 @@ model DailyProfilePin {
   // When the owner published the version this pin was made for (artifacts.published_at). A later publication is a new
   // moment, so a pin never comes back by itself after the page was withdrawn and published again.
   publishedAt DateTime? @map("published_at")
+  // When it was pinned, or its reason last saved: the latest is shown at the top of the page. Null for a pin from before this.
+  pinnedAt DateTime? @map("pinned_at")
   publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, artifactId])
@@ -5844,8 +5835,6 @@ model ArtifactFact {
   byOwner             Boolean?  @map("by_owner")
   sourceId            String?   @map("source_id")
   sourceVersion       Int?      @map("source_version")
-  // An opening that may count its person: of a page on Discover, not from a chat (lib/discover-counts)
-  publicOpen          Boolean?  @map("public_open")
 
   @@index([artifactId, version, occurredAt])
   @@index([verifiedRenderedAt, artifactId, version])
@@ -5878,29 +5867,11 @@ model ArtifactStar {
   userId     String   @map("user_id")
   artifactId String   @map("artifact_id")
   createdAt  DateTime @default(now()) @map("created_at")
-  // When everyone's count began to include it; null is a private save
-  countedAt  DateTime? @map("counted_at")
 
   @@id([userId, artifactId])
   @@index([userId, createdAt, artifactId])
   @@index([artifactId])
   @@map("artifact_stars")
-}
-
-// Good news a Brick told (or is telling) a person about their own work: said once per subject and kind (lib/discover-news.ts).
-model DiscoverNews {
-  id        String    @id
-  userId    String    @map("user_id")
-  kind      String    @db.VarChar(20)
-  subjectId String    @map("subject_id")
-  news      String    @db.VarChar(20)
-  claimedAt DateTime  @map("claimed_at")
-  toldAt    DateTime? @map("told_at")
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@unique([kind, subjectId, news])
-  @@index([userId, claimedAt])
-  @@map("discover_news")
 }
 
 // Private Discover reports. Like DiscoverEvent, a case survives deletion of its subject.
@@ -6115,8 +6086,10 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. A maker handle survives opting out. No avatar or personal
-// details are copied. The migration removes a person's rows on account deletion.
+// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). It holds the web address; the name, bio and links on the
+// page are read from the person's profile. `name` and `bio` are what an earlier Orbit saved on the page itself: `enabled` keeps such a name as a
+// pen name until the person next saves their profile (lib/discover-credit.ts). Nothing new is written to any of the three.
+// The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)

@@ -1,11 +1,9 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { bannedSql, discoverListingSql, notHeldSql, type ListOptions } from '@/lib/discover';
-import { CHOSEN_TAGS_SQL } from '@/lib/discover-shelves';
 import { hasMakerTables, type DiscoverCard, type Target } from '@/lib/discover-browse';
 import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { notFound } from '@/lib/discover-http';
-import { withNumbers } from '@/lib/discover-counts';
 
 // A save is private and can outlive a listing. Respect the direct opener's rules
 // (artifact-service.shownTo, brick-template-use.OPEN) without inventing chat
@@ -59,18 +57,14 @@ function accessible(kind: Target['kind'], userId: string, now: Date, subjectId?:
       ${subjectId !== undefined ? Prisma.sql`AND ${key} = ${subjectId} ${lock}` : Prisma.empty}`;
 }
 
-/**
- * Save or unsave. `counted` says which kind of star it is: true puts it in everyone's count, false makes it private again, and
- * absent (an older game, which promised "Only you see your stars.") leaves it as it is, private when new.
- */
-export async function setDiscoverStar(target: Target, userId: string, starred: boolean, counted?: boolean) {
+export async function setDiscoverStar(target: Target, userId: string, starred: boolean) {
   const { kind, subjectId } = target;
   const page = kind === 'artifact';
   if (!starred) {
     // Undo is idempotent. It reveals nothing about the target, even after access was lost.
     if (page) await prisma.artifactStar.deleteMany({ where: { userId, artifactId: subjectId } });
     else await prisma.brickTemplateStar.deleteMany({ where: { userId, templateId: subjectId } });
-    return { starred: false, starCounted: false };
+    return { starred: false };
   }
   const table = page ? Prisma.sql`"artifact_stars" ("user_id", "artifact_id")` : Prisma.sql`"brick_template_stars" ("user_id", "template_id")`;
   // An insertion and its access test share a statement. Only the first insertion counts.
@@ -81,21 +75,7 @@ export async function setDiscoverStar(target: Target, userId: string, starred: b
     )
     SELECT version, EXISTS (SELECT 1 FROM saved) AS inserted FROM available`);
   if (!row) throw notFound();
-  if (counted !== undefined) {
-    const mine = page
-      ? Prisma.sql`"artifact_stars" SET "counted_at" = ${counted ? new Date() : null} WHERE "user_id" = ${userId} AND "artifact_id" = ${subjectId}`
-      : Prisma.sql`"brick_template_stars" SET "counted_at" = ${counted ? new Date() : null} WHERE "user_id" = ${userId} AND "template_id" = ${subjectId}`;
-    // A star that already counts keeps the day it started to
-    await prisma.$executeRaw(Prisma.sql`UPDATE ${mine} AND ("counted_at" IS NULL) = ${counted}`);
-  }
-  const [card] = await withNumbers([{ kind, subjectId }], userId);
-  return { starred: true, starCounted: card.starCounted, savedVersion: row.inserted ? row.version : undefined };
-}
-
-/** The public number after a change, when there is one to say. */
-export async function publicStars({ kind, subjectId }: Target): Promise<number | undefined> {
-  const [card] = await withNumbers([{ kind, subjectId }], null);
-  return card.stars;
+  return { starred: true, savedVersion: row.inserted ? row.version : undefined };
 }
 
 export async function discoverStarred(options: Pick<ListOptions, 'limit' | 'after'>, userId: string) {
@@ -112,10 +92,10 @@ export async function discoverStarred(options: Pick<ListOptions, 'limit' | 'afte
     SELECT s.kind, s."subjectId", s.version, s."listedAt", s.title, s."artifactKind",
       CASE WHEN s.kind = 'brick_template' THEN s.title ELSE s.brick END AS "brickName",
       ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
-      COALESCE(listed.id, '') AS "listingId", listed."shelfId", listed."secondShelfId", COALESCE(listed.tags, ARRAY[]::TEXT[]) AS tags, TRUE AS starred
+      COALESCE(listed.id, '') AS "listingId", listed."shelfId", TRUE AS starred
     FROM saves s
     LEFT JOIN LATERAL (
-      SELECT l."id", sh."id" AS "shelfId", sh2."id" AS "secondShelfId", ${CHOSEN_TAGS_SQL} AS tags ${discoverListingSql(now)}
+      SELECT l."id", sh."id" AS "shelfId" ${discoverListingSql(now)}
         AND l."version_number" = s.version
         AND ((s.kind = 'artifact' AND i."artifact_id" = s."subjectId")
           OR (s.kind = 'brick_template' AND i."brick_template_id" = s."subjectId"))
@@ -123,7 +103,7 @@ export async function discoverStarred(options: Pick<ListOptions, 'limit' | 'afte
     ${after}
     ORDER BY s."listedAt" DESC, s.cursor DESC
     LIMIT ${limit + 1}`);
-  const items = await withNumbers(cards.slice(0, limit), userId);
+  const items = cards.slice(0, limit);
   const last = cards[limit - 1];
   return { items, next: cards.length > limit ? { listedAt: last.listedAt, listingId: last.kind + ':' + last.subjectId } : null };
 }
