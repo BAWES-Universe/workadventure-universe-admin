@@ -28,7 +28,14 @@ export function artifactKindName(kind: ArtifactKind): string {
   }
 }
 
+/** A Brick's name as a credit says it: "Midas Brick", so people know Midas is a Brick. A name that already says so is left as it is. */
+export function brickCalled(name: string): string {
+  const said = name.trim();
+  return !said || /(bricks?|بريك)(?!\p{L})/iu.test(said) ? said : `${said} Brick`;
+}
+
 /** Who a page is by, as its link shows it: the person with their Brick, or the Brick alone when there is no name to show. */
 export function artifactCredit(view: { makerName: string; byName: string | null }): string {
-  return view.byName ? `${view.byName} with ${view.makerName}` : view.makerName;
+  const brick = brickCalled(view.makerName);
+  return view.byName ? `${view.byName} with ${brick}` : brick;
 }

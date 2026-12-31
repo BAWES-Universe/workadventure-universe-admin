@@ -1,4 +1,4 @@
-import { artifactCredit, artifactKindLabel } from '@/lib/artifact-labels';
+import { artifactCredit, artifactKindLabel, brickCalled } from '@/lib/artifact-labels';
 import { markdownDocument } from '@/lib/artifact-public';
 import { heldPageDocument, sharedPageLeftScript } from '@/lib/shared-page-policy';
 import { ArtifactPageFrame } from '@/components/artifact-frame';
@@ -84,7 +84,7 @@ export function ArtifactBox({ view, mine = false, again }: { view: PublicView; m
         </span>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-[17px] font-semibold leading-snug [font-family:var(--font-space-grotesk),system-ui,sans-serif]">{view.title}</h1>
-          <p className="break-words text-[13px] text-[#b3acc7]">By {mine ? `you with ${view.makerName}` : artifactCredit(view)}</p>
+          <p className="break-words text-[13px] text-[#b3acc7]">By {mine ? `you with ${brickCalled(view.makerName)}` : artifactCredit(view)}</p>
         </div>
       </header>
       {/* On paper the box is just the document: no border, corners, clipping or tint, so nothing of the document can be cut */}
