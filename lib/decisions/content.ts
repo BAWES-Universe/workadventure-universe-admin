@@ -19,6 +19,7 @@ type Listing = {
   version: number;
   epoch: number;
   title: string;
+  line?: string | null;
   state: string;
   due: boolean;
   held: boolean;
@@ -77,7 +78,7 @@ async function allowed(tx: Tx, ref: string, purpose: GatePurpose): Promise<Allow
   const [listing] = await tx.$queryRaw<Listing[]>(Prisma.sql`
     SELECT l.version_number AS version, l.epoch, l.shown_title AS title, l.state,
            l.check_queued_at <= ${now} AS due, NOT ${notHeldSql()} AS held,
-           i.brick_template_id AS template, a.kind, v.file_key AS file, v.size_bytes AS size, v.media
+           i.brick_template_id AS template, a.kind, v.file_key AS file, v.size_bytes AS size, v.media, v.line
     FROM discover_listings l
     JOIN discover_items i ON i.id = l.item_id AND i.on_discover
     LEFT JOIN artifacts a ON a.id = i.artifact_id
@@ -89,7 +90,7 @@ async function allowed(tx: Tx, ref: string, purpose: GatePurpose): Promise<Allow
   const { epoch, version, title, state, due } = listing;
   const fingerprint = listingFingerprint(id, epoch, version, title);
   if ((state === 'checking' && due) || (state === 'on_discover' && purpose === 'shadow') ||
-    ((state === 'on_discover' || state === 'needs_changes') && await hasVerdict(tx, ref, fingerprint))) {
+    ((state === 'on_discover' || state === 'needs_changes' || state === 'cant_verify') && await hasVerdict(tx, ref, fingerprint))) {
     return { eligible: true, held: false, fingerprint, listing };
   }
   return refused();
@@ -175,9 +176,10 @@ async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
   }
   if (!file || !kind || !size || !Array.isArray(media)) throw new Error('invalid_version');
   // UTF-8 uses at most four bytes per scalar. Inline pictures, which are taken out before reading, get room of their own.
-  if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) return { ...words(title), textTruncated: true };
+  const wordsShown = item.listing.line ? title + '\n' + item.listing.line : title;
+  if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) return { ...words(wordsShown), textTruncated: true };
   const body = await published(file, size);
-  return pageEvidence(title, kind, body, file, media);
+  return pageEvidence(wordsShown, kind, body, file, media);
 }
 
 export async function readSubject(tx: Tx, subjectRef: string, purpose: GatePurpose): Promise<GateLoad> {

@@ -1,11 +1,20 @@
-import { publicShowcase, type ShowcaseAddress } from '@/lib/discover-page';
-import { coverImage, format } from '@/lib/discover-cover-image';
+import { coverVersion, publicShowcase, type ShowcaseAddress } from '@/lib/discover-page';
+import { coverImage } from '@/lib/discover-cover-image';
 
-/** The four covers a shared Showcase or collection link previews with. Only while it is open to anyone. */
+async function shown(page: ShowcaseAddress) {
+  const { view, collection, items } = await publicShowcase(page);
+  return { title: collection?.title ?? view.universeName, items };
+}
+
+/** The four covers a shared Showcase or collection link previews with. Only while it is open to anyone, asked again after drawing. */
 export async function showcaseCover(page: ShowcaseAddress) {
   try {
-    const { items } = await publicShowcase(page);
-    if (items.length) return coverImage(items.map(item => ({ title: item.title, format: format(item.artifactKind ?? item.kind) })));
+    const { title, items } = await shown(page);
+    if (items.length) {
+      const response = await coverImage(items, title);
+      const fresh = await shown(page);
+      if (fresh.title === title && coverVersion(fresh.items) === coverVersion(items)) return response;
+    }
   } catch {
     // Closed or gone: no picture either way
   }

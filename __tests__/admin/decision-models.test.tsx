@@ -4,9 +4,9 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import DecisionJobPage from '@/app/admin/checks/[job]/page';
 import { AddSheet } from '@/app/admin/checks/add-sheet';
-import AutomaticChecksPage from '@/app/admin/checks/page';
+import { ChecksSection } from '@/app/admin/checks/section';
 
-/** The Automatic checks page, the add sheet and a check's own page: terms before Add, no amount anywhere, and every change asked for by name. */
+/** The Automatic checks section, the add sheet and a check's own page: terms before Add, no amount anywhere, and every change asked for by name. */
 
 const fetchMock = jest.fn();
 const params = { job: 'voice' };
@@ -53,12 +53,12 @@ const pick = async (label: string, option: RegExp) => {
   fireEvent.click(await screen.findByRole('option', { name: option }));
 };
 
-describe('the Automatic checks page', () => {
+describe('the Automatic checks section', () => {
   const live = { live: revision({ id: 'live' }) };
 
   it('shows the two checks, what each did today, and asks for nothing', async () => {
     answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), today: { 'voice-check': 214, 'discover-check': 38 }, unsureToday: { 'discover-check': 3 } }));
-    render(<AutomaticChecksPage />);
+    render(<ChecksSection />);
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/checks/community');
     expect(pages.textContent).toContain('Is this page fine to show everyone?');
@@ -74,7 +74,7 @@ describe('the Automatic checks page', () => {
 
   it('before a model is added, says what waits and offers the one step', async () => {
     answer(data({ connections: [] }));
-    render(<AutomaticChecksPage />);
+    render(<ChecksSection />);
     expect((await screen.findByTestId('decision-job-community')).textContent).toContain('Not started. New pages wait until it is');
     expect(screen.getByTestId('decision-job-voice').textContent).toContain('Not started. Bricks answer without checking');
     expect(screen.getByText('One step, once')).toBeTruthy();
@@ -84,7 +84,7 @@ describe('the Automatic checks page', () => {
 
   it('never says Working about a check that is stopped', async () => {
     answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), today: { 'discover-check': 312 }, unsureToday: { 'discover-check': 9 }, resting: { community: { problem: null }, voice: { problem: 'key_refused' } } }));
-    render(<AutomaticChecksPage />);
+    render(<ChecksSection />);
     const community = await screen.findByTestId('decision-job-community');
     expect(community.textContent).toContain('Resting');
     // Today's count stays on a resting row
@@ -106,7 +106,7 @@ describe('the Automatic checks page', () => {
       { job: 'community', why: 'slow', from, back: new Date().toISOString() },
       { job: 'voice', why: 'down', from, back: null },
     ] }));
-    render(<AutomaticChecksPage />);
+    render(<ChecksSection />);
     const pages = await screen.findByTestId('fixed-community');
     expect(pages.textContent).toContain('Fixed by itself today');
     expect(pages.textContent).toMatch(/The page check became slow at .+\. New pages waited until .+\. No page was let through unchecked\./);
@@ -119,7 +119,7 @@ describe('the Automatic checks page', () => {
     const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
     try {
       answer(data());
-      render(<AutomaticChecksPage />);
+      render(<ChecksSection />);
       const row = await screen.findByTestId('decision-job-voice');
       expect(row.closest('[dir="rtl"]')).toBeTruthy();
       expect(row.textContent).toContain('هل هذا الكلام موجّه إلى الـ Brick؟');

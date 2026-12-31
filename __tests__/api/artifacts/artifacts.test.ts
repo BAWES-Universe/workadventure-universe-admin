@@ -1176,7 +1176,7 @@ describe('artifacts', () => {
       const view = await page(id);
       expect(view).toMatchObject({ title: 'Quests board', kind: 'app', makerName: 'Brick', version: 2, content: null });
       expect(view.url).toContain(db.versions.find((v) => v.artifactId === id && v.number === 2)!.fileKey);
-      expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'makerName', 'title', 'url', 'version']);
+      expect(Object.keys(view).sort()).toEqual(['byName', 'content', 'kind', 'line', 'makerName', 'pictureId', 'title', 'url', 'version']);
     });
 
     const ownerOf = (id: string) => db.users.find((user) => user.id === db.artifacts.find((a) => a.id === id)!.ownerId)!;
