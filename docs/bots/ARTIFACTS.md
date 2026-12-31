@@ -22,6 +22,9 @@ game (open, versions, code, share, restore, copy, delete).
   the latest to everyone, as every link did before Publish; a `public` one that was never published is `404 not_found` to
   everyone outside, and so is one whose published version is gone (never the latest in its place). Taking it off Public but
   keeping the link keeps what was published. Only the owner publishes, from the game (there is no bot route).
+- **A shared Brick's team chat** is `dm` with the team room as `ref`. The game vouches nobody into it, so on the game
+  routes Orbit does: whoever is on that Brick's team now counts as in the chat, and someone who left or was taken off
+  stops at once.
 - **Who can ask for changes** (`changeScope`): `owner` (the default) or `openers` (everyone who can open it, in the chat
   it was made in). The owner may ask in any chat they have with a bot; nobody else asks from another chat.
 - **One bot's work is not another bot's context (game #1781, Orbit #790):** by id, a bot reaches the artifacts made in the

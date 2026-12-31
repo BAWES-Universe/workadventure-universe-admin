@@ -19,11 +19,12 @@ const findBan = prisma.ban.findFirst as jest.Mock;
 const PATH = '/@/bawes/bawes/diwaniya';
 const me = { id: 'u-me', uuid: 'me', email: null, name: 'Me', tags: [], isSuperAdmin: false };
 
-const room = ({ isPublic = true, mapUrl = null as string | null, preview = 'https://s3.example/diwaniya.webp' as string | null } = {}) => ({
+const room = ({ isPublic = true, mapUrl = null as string | null, wamUrl = null as string | null, preview = 'https://s3.example/diwaniya.webp' as string | null } = {}) => ({
   id: 'r1',
   name: 'Diwaniya',
   isPublic,
   mapUrl,
+  wamUrl,
   templateMap: { previewImageUrl: preview, mapUrl: 'https://maps.example/a.tmj' },
   world: {
     id: 'w1',
@@ -43,7 +44,17 @@ const answer = async (request: NextRequest) => {
   return { status: response.status, body: await response.json() };
 };
 
+const { PUBLIC_MAP_STORAGE_URL, PLAY_URL } = process.env;
+afterAll(() => {
+  for (const [name, value] of Object.entries({ PUBLIC_MAP_STORAGE_URL, PLAY_URL })) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+
 beforeEach(() => {
+  process.env.PUBLIC_MAP_STORAGE_URL = 'https://storage.example';
+  process.env.PLAY_URL = 'https://play.example';
   jest.clearAllMocks();
   (getSessionUser as jest.Mock).mockResolvedValue(me);
   (memberWorldIdsOf as jest.Mock).mockResolvedValue(new Set());
@@ -60,6 +71,7 @@ it('gives the card of a room the person may enter', async () => {
       world: { name: 'BAWES World' },
       universe: { name: 'BAWES Universe' },
       pictureUrl: 'https://s3.example/diwaniya.webp',
+      mapUrl: 'https://maps.example/a.tmj',
     },
   });
   expect(findRoom.mock.calls[0][0].where).toEqual({ slug: 'diwaniya', world: { slug: 'bawes', universe: { slug: 'bawes' } } });
@@ -103,6 +115,21 @@ it('gives nothing to somebody banned from the world, by account or address', asy
 it("leaves out the template's picture for a room on its own map", async () => {
   findRoom.mockResolvedValue(room({ mapUrl: 'https://maps.example/other.tmj' }));
   expect((await answer(ask(PATH, signedIn))).body.pictureUrl).toBeNull();
+});
+
+it('gives the file the room opens: its saved file first, then its own map, then its template\'s', async () => {
+  const mapUrlOf = async (made: ReturnType<typeof room>) => {
+    findRoom.mockResolvedValue(made);
+    return (await answer(ask(PATH, signedIn))).body.mapUrl;
+  };
+  const own = 'https://maps.example/other.tmj';
+  const saved = 'https://storage.example/play.example/bawes/bawes/diwaniya/map.wam';
+  expect(await mapUrlOf(room({ mapUrl: own, wamUrl: saved }))).toBe(saved);
+  // Saved while the storage was at another address: the file is read where rooms are now
+  expect(await mapUrlOf(room({ wamUrl: saved.replace('storage.example', 'before.example') }))).toBe(saved);
+  expect(await mapUrlOf(room({ mapUrl: own }))).toBe(own);
+  expect(await mapUrlOf(room())).toBe('https://maps.example/a.tmj');
+  expect(await mapUrlOf({ ...room(), templateMap: null as never })).toBeNull();
 });
 
 it('refuses a session that has run out rather than answering as a guest', async () => {
