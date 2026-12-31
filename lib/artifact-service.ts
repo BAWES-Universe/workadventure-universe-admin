@@ -2228,14 +2228,23 @@ async function pageOfAsShown<View>(where: Prisma.ArtifactWhereInput, offset: num
   return { artifacts: page.map(view), total, next: end < total && wanted.length > 0 ? end : null };
 }
 
-/** Every artifact this account owns, from every chat and bot, copies too, a page at a time (Your artifacts in Orbit). */
-export async function listOwned(userId: string, offset = 0): Promise<ArtifactPage> {
-  return pageOf({ ownerId: userId }, offset);
+/** Which of them: only what one Brick made, or only one kind. */
+export interface OwnedFilter {
+  botId?: string;
+  kind?: ArtifactKind;
+}
+
+/**
+ * Every artifact this account owns, from every chat and bot, copies too, a page at a time (Your artifacts in Orbit). One
+ * past its days is gone and is not listed or counted, so the number is the same as the one on a Brick's Files.
+ */
+export async function listOwned(userId: string, offset = 0, filter: OwnedFilter = {}): Promise<ArtifactPage> {
+  return pageOf({ ownerId: userId, ...(filter.botId ? { makerBotId: filter.botId } : {}), ...(filter.kind ? { kind: filter.kind } : {}), AND: [notExpiredAt(new Date())] }, offset);
 }
 
 /** The same list for the game's window (game #1609), named by the game's server. A guest owns none. */
-export async function listOwnedBy(person: Person, offset = 0): Promise<ArtifactPage> {
+export async function listOwnedBy(person: Person, offset = 0, filter: OwnedFilter = {}): Promise<ArtifactPage> {
   const who = await resolvePerson(person, false);
   if (!who.userId) return { artifacts: [], total: 0, next: null };
-  return listOwned(who.userId, offset);
+  return listOwned(who.userId, offset, filter);
 }

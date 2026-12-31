@@ -243,7 +243,8 @@ export const mineSchema = z.object({ person: personSchema }).strict();
 /** Where a page of a list starts: 0 for the first, then the `next` the previous page gave. */
 export const listOffset = z.number().int().min(0).max(1_000_000);
 
-export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional() }).strict();
+/** `botId` and `kind`: only what that Brick made, or only one kind (the Drive's filters). */
+export const ownedListSchema = z.object({ person: personSchema, offset: listOffset.optional(), botId: z.string().min(1).max(255).optional(), kind: z.enum(ARTIFACT_KINDS).optional() }).strict();
 
 /** `botId`: a direct chat with a bot also lists what that bot made for this person in other chats (nearby chat, say). */
 export const chatListSchema = z.object({
