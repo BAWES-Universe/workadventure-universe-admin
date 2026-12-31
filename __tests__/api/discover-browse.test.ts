@@ -28,6 +28,14 @@ describe('Discover transport', () => {
     expect(ok.headers.get('cache-control')).toBe('no-store');
   });
 
+  it('answers a built app, which passes no params for an address with no id', async () => {
+    const read = jest.fn(async () => ({ items: [] }));
+    const route = discoverRoute(schema, read) as unknown as (request: NextRequest, context: { params: undefined }) => Promise<Response>;
+    const response = await route(send(JSON.stringify(request), 'Bearer ' + process.env.ADMIN_API_TOKEN), { params: undefined });
+    expect(response.status).toBe(200);
+    expect(read).toHaveBeenCalledWith(expect.anything(), null, {}, expect.anything());
+  });
+
   it('does not echo or log search text on failure', async () => {
     const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     try {

@@ -1,5 +1,7 @@
-import { artifactKindLabel } from '@/lib/artifact-labels';
+import { artifactCredit, artifactKindLabel } from '@/lib/artifact-labels';
 import { markdownDocument } from '@/lib/artifact-public';
+import { heldPageDocument, sharedPageLeftScript } from '@/lib/shared-page-policy';
+import { ArtifactPageFrame } from '@/components/artifact-frame';
 import type { PublicView } from '@/lib/artifact-service';
 import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
@@ -57,16 +59,23 @@ function Frame({ children, footer }: { children: React.ReactNode; footer: React.
  * The artifact itself in its locked frame, view only: a document drawn from its text, anything else from its own address.
  * A link in either opens in a new tab when tapped, as the other site itself (it never takes this page away).
  */
-function ArtifactFrame({ view, className }: { view: PublicView; className: string }) {
-  return view.content !== null ? (
-    <DocumentFrame title={view.title} html={markdownDocument(view.content)} className={className} />
-  ) : (
-    <iframe title={view.title} sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" src={view.url ?? undefined} referrerPolicy="no-referrer" data-artifact-frame className={className} />
-  );
+/** The lock on the artifact's own frame: its scripts run, and it has no origin of its own. */
+const PAGE_SANDBOX = 'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox';
+/**
+ * The lock on the holder page, which alone also keeps Orbit's origin: a private page is sent so that only the game and
+ * Orbit may frame it (`pagePolicy`), and the browser asks that of every page above it. Never for the artifact's own frame.
+ */
+const HOLDER_SANDBOX = `${PAGE_SANDBOX} allow-same-origin`;
+
+/** `held`: on a page of Orbit's own, where the frame sits in a holder page (see `heldPageDocument`). */
+function ArtifactFrame({ view, className, held = false, again }: { view: PublicView; className: string; held?: boolean; again?: () => void }) {
+  if (view.content !== null) return <DocumentFrame title={view.title} html={markdownDocument(view.content)} className={className} />;
+  const holder = held && view.url ? heldPageDocument(view.url, view.title, PAGE_SANDBOX) : undefined;
+  return <ArtifactPageFrame title={view.title} url={view.url} held={holder} sandbox={holder ? HOLDER_SANDBOX : PAGE_SANDBOX} className={className} again={again} />;
 }
 
 /** The artifact's header and its locked box, the same as the game's window: view only. */
-export function ArtifactBox({ view }: { view: PublicView }) {
+export function ArtifactBox({ view, mine = false, again }: { view: PublicView; mine?: boolean; again?: () => void }) {
   const kind = artifactKindLabel(view.kind);
   return (
     <>
@@ -76,31 +85,37 @@ export function ArtifactBox({ view }: { view: PublicView }) {
         </span>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-[17px] font-semibold leading-snug [font-family:var(--font-space-grotesk),system-ui,sans-serif]">{view.title}</h1>
-          <p className="truncate text-[13px] text-[#b3acc7]">By {view.makerName}</p>
+          <p className="break-words text-[13px] text-[#b3acc7]">By {mine ? `you with ${view.makerName}` : artifactCredit(view)}</p>
         </div>
       </header>
       {/* On paper the box is just the document: no border, corners, clipping or tint, so nothing of the document can be cut */}
       <div className="min-h-[60dvh] flex-1 overflow-hidden rounded-2xl border border-[#2a2638] bg-[#15121f] print:min-h-0 print:overflow-visible print:rounded-none print:border-0 print:bg-white">
-        <ArtifactFrame view={view} className="block size-full min-h-[60dvh] border-0" />
+        <ArtifactFrame view={view} className="block size-full min-h-[60dvh] border-0" held again={again} />
       </div>
     </>
   );
 }
 
 /**
- * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only the small "Made with Universe"
- * badge floating in the bottom right corner. The name, maker and version header stays in the game's window.
+ * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only small pills floating in the
+ * bottom right corner: who it is by (the Brick alone when the owner keeps their name off), and the "Made with Universe"
+ * badge. The title and version header stays in the game's window.
  */
 export function PublicArtifact({ view, universeUrl, artifactId, opening, seenProof }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening; seenProof?: string }) {
   return (
     <main data-shared-page className="fixed inset-0 bg-[#0A0814] print:relative print:inset-auto" data-testid="publicArtifact">
+      {/* In the page before the frame is, see the script's own note */}
+      {view.content === null && view.url ? <script dangerouslySetInnerHTML={{ __html: sharedPageLeftScript(view.url) }} /> : null}
       <ArtifactFrame view={view} className="block size-full border-0" />
       {/* So this browser can be told later if the owner takes the page back */}
       {artifactId && seenProof ? <RememberSeenPage artifactId={artifactId} proof={seenProof} /> : null}
       {artifactId && opening ? <PublicArtifactRender artifactId={artifactId} opening={opening} markdown={view.content !== null} /> : null}
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
-      <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex items-center gap-2 print:hidden">
+      <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center justify-end gap-2 print:hidden">
+        <span data-testid="publicArtifactBy" className="inline-flex min-h-7 max-w-full items-center rounded-full border border-white/12 bg-[#0A0814]/72 px-[11px] py-1 [overflow-wrap:anywhere] text-[11.5px] font-semibold leading-tight text-[#b3acc7] shadow-[0_4px_14px_rgba(0,0,0,.35)] backdrop-blur-[6px] [font-family:var(--font-inter),system-ui,sans-serif]">
+          By {artifactCredit(view)}
+        </span>
         {view.content !== null ? <DownloadPill title={view.title} markdown={view.content} hasTables={hasTable(view.content)} /> : null}
         <MadeWithUniverse href={universeUrl} floating />
       </div>

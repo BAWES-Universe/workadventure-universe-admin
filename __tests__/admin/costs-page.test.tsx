@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within, cleanup } from '@testing-library/react';
 
 /** The Costs page (game #1999): what Universe AI costs us, from the meter's books, in the words the mock uses. */
 
@@ -20,7 +20,7 @@ const localNoon = (year: number, month: number, day: number) => new Date(year, m
 const report = (over: Partial<CostsReport> = {}): CostsReport => ({
   from: '2026-11-04',
   to: '2026-11-10',
-  totals: { costMicros: 39_800_000, people: 38, guests: 84, bricks: 57, computers: 6 },
+  totals: { costMicros: 39_800_000, partEstimated: false, people: 38, guests: 84, bricks: 57, computers: 6 },
   goes: [
     { key: 'models', title: 'AI models', ourMicros: 28_400_000, settledMicros: 26_000_000, uses: null, bytes: null, unpriced: 0, sure: 'Measured' },
     { key: 'voice', title: 'Voice', ourMicros: 4_600_000, settledMicros: 0, uses: null, bytes: null, unpriced: 3, sure: 'Estimated' },
@@ -51,7 +51,7 @@ const report = (over: Partial<CostsReport> = {}): CostsReport => ({
   ],
   guests: [{ universeKey: 'u1', name: 'BAWES Universe', guests: 61, replies: 148, costMicros: 1_320_000 }],
   days: [{ day: '2026-11-10', people: 31, costMicros: 8_900_000 }],
-  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString() }],
+  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString(), category: 'computer' }],
   askedMore: 0,
   given: [
     { grantKey: 'g1', personId: 'sara', name: 'Sara', woka: [], multiplier: 5, noLimit: false, startsAt: localNoon(2026, 11, 10), endsAt: localNoon(2026, 11, 30), ended: false, givenByName: 'Khalid', settlement: 'to_bill', billedAt: null, note: null, aboveUsualMicros: 4_200_000 },
@@ -89,6 +89,17 @@ describe('the Costs page', () => {
     expect(within(goes).getByTestId('costs-goes-files').textContent).toContain('Unknown');
   });
 
+  it('says the big total is part estimated only when some of it is', async () => {
+    answer(report({ totals: { costMicros: 4_180_000, partEstimated: true, people: 1, guests: 0, bricks: 1, computers: 0 } }));
+    render(<CostsPage />);
+    expect(await screen.findByText('cost to us · part estimated')).toBeTruthy();
+    cleanup();
+    answer();
+    render(<CostsPage />);
+    expect(await screen.findByText('cost to us')).toBeTruthy();
+    expect(screen.queryByText('cost to us · part estimated')).toBeNull();
+  });
+
   it('lists people with what they did, their extra usage, and one line for the rest', async () => {
     answer();
     render(<CostsPage />);
@@ -108,6 +119,15 @@ describe('the Costs page', () => {
     expect(within(bricks).getByText('111 replies on their own key')).toBeTruthy();
     expect(within(bricks).getByText('Paid by someone else')).toBeTruthy();
     expect(within(bricks).getByText(/55 more Bricks · /)).toBeTruthy();
+  });
+
+  it('never calls an ask computer time when the answer does not say what was asked for', async () => {
+    const { category: _category, ...row } = report().asked[0] as CostsReport['asked'][number] & { category?: string };
+    answer(report({ asked: [row] }));
+    render(<CostsPage />);
+    const asked = await screen.findByTestId('costs-asked');
+    expect(within(asked).getByRole('link', { name: 'Sara' })).toBeTruthy();
+    expect(asked.textContent).not.toContain('used up');
   });
 
   it('shows who asked for more and nobody waiting when none did', async () => {
@@ -213,7 +233,7 @@ describe('the Costs page', () => {
   });
 
   it('shows the dates now chosen even when a slower read of older dates comes back last', async () => {
-    const slow = report({ totals: { costMicros: 1_000_000, people: 1, guests: 1, bricks: 1, computers: 1 }, from: '2026-10-01' });
+    const slow = report({ totals: { costMicros: 1_000_000, partEstimated: false, people: 1, guests: 1, bricks: 1, computers: 1 }, from: '2026-10-01' });
     const quick = report();
     let releaseSlow: (value: unknown) => void = () => {};
     let calls = 0;

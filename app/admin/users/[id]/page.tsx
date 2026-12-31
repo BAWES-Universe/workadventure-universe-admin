@@ -40,6 +40,7 @@ import InviteSheet, { firstUniverse, personNote, type UniverseChoice, type SentI
 import { useCurrentUniverseId } from '../../hooks/use-current-universe';
 import { membershipButton } from '@/lib/membership-button';
 import { ExtraUsage } from './extra-usage';
+import { DriveSpace } from './drive-space';
 
 interface WorldMembership {
   id: string;
@@ -903,7 +904,8 @@ export default function UserDetailPage() {
               </div>
             </dl>
 
-            {isSuperAdmin && !user.isGuest && <ExtraUsage userId={id} name={name} />}
+            {isSuperAdmin && !user.isGuest && <ExtraUsage userId={id} name={name} woka={user.woka} />}
+            {isSuperAdmin && !user.isGuest && <DriveSpace userId={id} name={name} />}
 
             {!accessHistoryHidden && (
               <div className="grid min-w-0 gap-3" data-testid="access-history">

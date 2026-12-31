@@ -163,7 +163,7 @@ export async function startVisit(brickId: string, ownerId: string, roomUrl: stri
       const livesIn = await prisma.$transaction(async (tx) => {
         // The Brick's row is held while this decides, as placing it in a room does, so a home and a visit are never both
         // written for it by two requests at once; a Brick deleted a moment ago is not visited
-        const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brickId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+        const held = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "bots" WHERE "id" = ${brickId} AND "owner_id" = ${ownerId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
         if (held.length === 0) return { gone: true as const };
         const home = await tx.brickHome.findUnique({ where: { botId: brickId }, select: { room: { select: { name: true } } } });
         if (home) return { room: home.room.name };
@@ -233,17 +233,8 @@ export interface BrickHere {
   universeId: string;
 }
 
-/**
- * Where a Brick is right now, for the people who are not its owner: the room it has as a home, and the room a live visit
- * was last seen in (when that room's universe takes visits). Null: it is nowhere other people can talk to it (it is at
- * home with its owner's chats only). `roomUrl`, when the caller knows the room the asker is in, must be one of those: a
- * Brick is never reached from a room it is not in. Without it, the room it has as a home comes first, then its visit.
- *
- * A home holds only while the person who placed it can still manage bots in that room; one that no longer does is not
- * a place (and is removed by the next sweep). A Brick that is off or waits deleted is nowhere. A home does not depend on
- * the Visiting Bricks switch: that switch is about visits.
- */
-export async function whereIsBrick(botId: string, roomUrl: string | null, now: Date = new Date()): Promise<(BrickHere & { place: Omit<Place, 'roomUrl'> }) | null> {
+/** The rooms a Brick is in that hold right now: its home, then its live visit (the rules are told at `whereIsBrick`). */
+async function roomsHolding(botId: string, now: Date): Promise<{ kind: BrickHere['kind']; roomId: string; ownerId: string }[]> {
   const [home, visit] = await Promise.all([
     prisma.brickHome.findUnique({ where: { botId }, include: { bot: { select: { enabled: true, deletedAt: true, roomId: true, ownerId: true } } } }),
     prisma.brickVisit.findUnique({ where: { botId }, include: { bot: { select: { enabled: true, deletedAt: true, roomId: true } } } }),
@@ -258,11 +249,33 @@ export async function whereIsBrick(botId: string, roomUrl: string | null, now: D
     // nowhere other people can reach it
     if (place?.takesVisits && (await mayReadRoomBots(place.room, visit.userId))) candidates.push({ kind: 'visiting', roomId: visit.roomId, ownerId: visit.userId });
   }
-  if (candidates.length === 0) return null;
-  let chosen = candidates[0];
+  return candidates;
+}
+
+/** The universes a Brick walks or lives in right now: an expired visit, or a home whose placer lost access, counts for none. */
+export async function universesOfBrick(botId: string, now: Date = new Date()): Promise<string[]> {
+  const places = await Promise.all((await roomsHolding(botId, now)).map((one) => placeOfRoomId(one.roomId)));
+  return [...new Set(places.flatMap((place) => (place ? [place.universeId] : [])))];
+}
+
+/**
+ * Where a Brick is right now, for the people who are not its owner: the room it has as a home, and the room a live visit
+ * was last seen in (when that room's universe takes visits). Null: it is nowhere other people can talk to it (it is at
+ * home with its owner's chats only). `roomUrl`, when the caller knows the room the asker is in, must be one of those: a
+ * Brick is never reached from a room it is not in. Without it, the room it has as a home comes first, then its visit.
+ *
+ * A home holds only while the person who placed it can still manage bots in that room; one that no longer does is not
+ * a place (and is removed by the next sweep). A Brick that is off or waits deleted is nowhere. A home does not depend on
+ * the Visiting Bricks switch: that switch is about visits.
+ */
+export async function whereIsBrick(botId: string, roomUrl: string | null, now: Date = new Date(), only?: BrickHere['kind']): Promise<(BrickHere & { place: Omit<Place, 'roomUrl'> }) | null> {
+  const candidates = await roomsHolding(botId, now);
+  const asKind = only ? candidates.filter((one) => one.kind === only) : candidates;
+  if (asKind.length === 0) return null;
+  let chosen = asKind[0];
   if (roomUrl) {
     const asked = await placeOfRoomUrl(roomUrl);
-    const match = asked ? candidates.find((one) => one.roomId === asked.roomId) : undefined;
+    const match = asked ? asKind.find((one) => one.roomId === asked.roomId) : undefined;
     if (!match) return null;
     chosen = match;
   }
