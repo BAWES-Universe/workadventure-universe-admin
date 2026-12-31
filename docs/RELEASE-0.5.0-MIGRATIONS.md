@@ -682,7 +682,14 @@ the statements it sends keep working against the new columns, which are all null
 294. `20261229100100_brick_device_turns`
 295. `20261229100200_brick_device_pairing_speech`
 296. `20261229150000_artifact_name_on_link`
-297. `20270104100000_brick_pages_and_thanks`
+297. `20261230190000_artifact_name_off_carried_over`
+298. `20270103090000_artifact_open_totals`
+299. `20270103090100_brick_team_chat`
+300. `20270103090200_file_review_item_problems`
+301. `20270103090300_brick_connections`
+302. `20270103090400_brick_friend_asks`
+303. `20270103090500_brick_skills`
+304. `20270104100000_brick_pages_and_thanks`
 <!-- migrations:end -->
 
 **Brick reports, old and new Orbit side by side (`20261227150000_brick_report_cases`).** A case of the new kind (it has a code) is Working on only with the issue that was checked, and Fixed only with that issue and the release; it reaches Fixed only through Working on, or by going back there on its own when the report that brought it back is taken back. Only the new Orbit asks for them, so the database holds the rule: a check on `brick_report_problems` refuses those states for a coded case without them, and an older Orbit that moves a coded case by state alone gets an error, not a silent move. An older Orbit finds a report's case without its code, so the database also refuses a report with no code that would join a coded case: during the overlap that report fails and is sent again. A report delivered after its case was Fixed brings the case back whichever Orbit confirms the receipt (a trigger on `brick_report_notes`), and a case that came back starts Working on with no release, so the release of the fix that did not hold is never accepted again. A fix notice goes only for the release the bot service says it is running when it asks: a poll from an older release, or one that names none, gets none. A fix stays marked live for five minutes after the last poll from a release that has it, so bot servers of two releases running side by side do not switch it off and on, and a rollout that was reversed stops showing it. Orbit takes the release from the bot service on its word, as it does the rest of that service: the holder of the bot service token is trusted with these notices and their addresses. Matrix keeps one message for one transaction key within one chat only: the notice for one owner is sent again with the same key if its confirmation is lost, and if the Brick that sends it changes between tries (a note was taken back) it can reach the owner's other chat too. The operator page says "sent again if its confirmation is lost" for that reason.

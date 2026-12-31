@@ -132,6 +132,39 @@ export async function activeMember(botId: string, userId: string | null | undefi
 }
 
 /**
+ * Everyone `activeMember` says yes to, for one Brick, read in one go: the same rules, asked once for all of them. The team chat
+ * asks this before every answer (lib/brick-team-room.ts), so it cannot cost four reads a person.
+ */
+export async function activeMembers(botId: string, db: Db = prisma): Promise<{ userId: string; part: BrickPart }[]> {
+  const rows = await db.brickMember.findMany({
+    where: { botId, state: 'joined', user: { isGuest: false }, bot: { roomId: null, deletedAt: null } },
+    select: { userId: true, part: true, universeId: true, bot: { select: { ownerId: true } } },
+    orderBy: [{ joinedAt: 'asc' }, { userId: 'asc' }],
+  });
+  const others = rows.filter((row) => row.bot.ownerId !== row.userId);
+  if (others.length === 0) return [];
+  const userId = { in: others.map((row) => row.userId) };
+  const universeId = { in: [...new Set(others.flatMap((row) => (row.universeId ? [row.universeId] : [])))] };
+  const [bans, off, teams, universes] = await Promise.all([
+    db.ban.findMany({ where: { userId, worldId: null, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, select: { userId: true, universeId: true } }),
+    db.brickMet.findMany({ where: { botId, userId, revokedAt: { not: null } }, select: { userId: true } }),
+    db.brickTeam.findMany({ where: { botId, universeId }, select: { universeId: true } }),
+    db.universe.findMany({ where: { id: universeId }, select: { id: true, ownerId: true, members: { where: { userId }, select: { userId: true } } } }),
+  ]);
+  const shared = new Set(teams.map((team) => team.universeId));
+  const inUniverse = new Map(universes.map((universe) => [universe.id, new Set([universe.ownerId, ...universe.members.map((member) => member.userId)])]));
+  const banned = (who: string, where: string | null) => bans.some((ban) => ban.userId === who && ban.universeId === where);
+  const takenOffIt = new Set(off.map((row) => row.userId));
+  return others
+    .filter((row) => {
+      if (banned(row.userId, null) || takenOffIt.has(row.userId)) return false;
+      if (!row.universeId) return true;
+      return shared.has(row.universeId) && !banned(row.userId, row.universeId) && !!inUniverse.get(row.universeId)?.has(row.userId);
+    })
+    .map((row) => ({ userId: row.userId, part: row.part as BrickPart }));
+}
+
+/**
  * The Bricks this person holds that other people are in. Nothing in Orbit deletes an account today; whatever does must call this
  * first and refuse while it returns any: the holder hands each one on (or deletes it) first, as with an organization on GitHub.
  * Deleting the account row would otherwise take the whole team's Brick with it (`bots.owner_id` cascades).
