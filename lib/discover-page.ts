@@ -9,15 +9,13 @@ import { getPlayOrigin, ownOrigin } from './origin-policy';
 // signed-in profile are part of a maker address.
 const headings = {
   en: { goneCollection: 'This collection isn’t available', goneMaker: 'This maker page isn’t available',
-    goneWhy: 'The link may be old, or its maker made it private.', goneMakerWhy: 'The link may be old, or nothing on it is public right now.',
-    explore: 'Explore Discover', now: 'On Discover now',
+    goneWhy: 'The link may be old, or its maker made it private.', explore: 'Explore Discover', now: 'On Discover now',
     collectionBy: 'Collection by {name}', collection: 'Collection', team: 'Collection by the Universe team',
     failed: 'Something went wrong on our side', retry: 'The page didn’t load this time. Try again in a moment.', again: 'Try again',
     withBrick: '{person} with {brick}', pinned: 'Pinned', work: 'Work', collections: 'Collections', brick_template: 'Brick template',
     app: 'App', page: 'Page', markdown: 'Doc', svg: 'Picture' },
   ar: { goneCollection: 'هذه المجموعة غير متاحة', goneMaker: 'صفحة الصانع هذه غير متاحة',
-    goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', goneMakerWhy: 'قد يكون الرابط قديمًا، أو لا يوجد فيها شيء عام الآن.',
-    explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
+    goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
     collectionBy: 'مجموعة من {name}', collection: 'مجموعة', team: 'مجموعة من فريق Universe',
     failed: 'حدث خطأ من جهتنا', retry: 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', again: 'حاول مجددًا',
     withBrick: '{person} مع {brick}', pinned: 'مثبّت', work: 'الأعمال', collections: 'المجموعات', brick_template: 'قالب بريك',
@@ -38,7 +36,6 @@ article,.collection{display:grid;align-content:start;gap:.35rem;min-width:0}
 .tile,.collection{padding:1rem;border-radius:1rem;border:1px solid #39364b;background:#211d39}
 .tile{padding:0;width:100%;height:auto;object-fit:cover;display:flex;align-items:center;justify-content:center;aspect-ratio:5/3;font-weight:700;color:#d1c4ff}
 .brick_template{background:#681c42;color:#ffe3ef}small,p{color:#cecbdc}
-.bio{white-space:pre-wrap}.links{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:1rem}.links a{padding:.35rem .85rem;border-radius:999px;border:1px solid #39364b;background:#211d39}
 `;
 type Words = typeof headings.en;
 
@@ -73,11 +70,9 @@ async function content(w: Words, page: { handle: string } | { id: string }) {
       <h2>${w.work}</h2>${grid(w, collection.entries)}` };
   }
   const maker = await publicMaker(page.handle);
-  const { name, bio, links, pin, picture, items, collections } = maker;
+  const { name, bio, pin, picture, items, collections } = maker;
   const layers = picture.map(url => `<img alt="" src="${escape(url)}">`).join('');
-  const own = links.map(link => `<a dir="auto" rel="noopener noreferrer nofollow ugc" href="${escape(link.url)}">${escape(link.label)}</a>`).join('');
-  const top = `<header><div class="avatar">${layers}</div><div><h1 dir="auto">${escape(name)}</h1><p class="bio" dir="auto">${escape(bio)}</p></div></header>${
-    own ? `<nav class="links">${own}</nav>` : ''}`;
+  const top = `<header><div class="avatar">${layers}</div><div><h1 dir="auto">${escape(name)}</h1><p dir="auto">${escape(bio)}</p></div></header>`;
   const pinned = pin ? `<h2>${w.pinned}</h2><section>${card(w, pin.kind, pin.artifactId, pin.version, pin.title, pin.why)}</section>` : '';
   const work = items.length ? `<h2>${w.work}</h2>${grid(w, items)}` : '';
   const rows = collections.map(c => `<a class="collection" href="/collections/${encodeURIComponent(c.id)}">
@@ -161,10 +156,9 @@ export async function galleryPage(request: Request, page: { handle: string } | {
     } else {
       // Gone, private and deleted are one page: it never says which, so a private collection stays private
       const title = 'id' in page ? words.goneCollection : words.goneMaker;
-      const why = 'id' in page ? words.goneWhy : words.goneMakerWhy;
       // Universe opens on Discover: the game reads this part of its address once it has loaded
       const universe = `${getPlayOrigin()}/#discover=1`;
-      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${why}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
+      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${words.goneWhy}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
     }
   }
   return new Response(`<!doctype html><html lang="${lang}" dir="${lang === 'ar' ? 'rtl' : 'ltr'}"><head>

@@ -37,16 +37,13 @@ model User {
   aiKeys            BotsAiProvider[]  @relation("AiKeyOwner")
   voiceKeys         VoiceProvider[]   @relation("VoiceKeyOwner")
   outfits           UserOutfit[]
+  discoverNews      DiscoverNews[]
   favorites         Favorite[]
   followers         Follow[]          @relation("Follower")
   following         Follow[]          @relation("Following")
   friendships1      Friendship[]      @relation("User1")
   friendships2      Friendship[]      @relation("User2")
-  brickConnections1 BrickConnection[] @relation("BrickConnectionUser1")
-  brickConnections2 BrickConnection[] @relation("BrickConnectionUser2")
   requestedFriendships Friendship[]   @relation("RequestedBy")
-  callsAllowedFrom  FriendCallGrant[] @relation("CallRecipient")
-  callsAllowedBy    FriendCallGrant[] @relation("AllowedCaller")
   playerBlocks       PlayerBlock[]       @relation("PlayerBlocker")
   blockedByPlayers   PlayerBlock[]       @relation("PlayerBlocked")
   playerBlockLifts   PlayerBlockLift[]   @relation("PlayerBlockLifter")
@@ -290,7 +287,6 @@ model Artifact {
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
   discover DiscoverItem?
-  openReport ArtifactOpenReport?
 
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
@@ -430,6 +426,11 @@ model LibraryItem {
   platformRemovedAt     DateTime? @map("platform_removed_at")
   platformRemovedById   String?   @map("platform_removed_by")
   platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
+  // Since when it takes each version its maker publishes (lib/library-follow.ts). Null: it changes only when its maker updates it.
+  // It only counts while the maker has been a member without a break since that moment.
+  followsSince     DateTime? @map("follows_since")
+  // The time of its maker's own withdrawal, when they took it out: only they put it back, also once their account is gone.
+  makerRemovedAt   DateTime? @map("maker_removed_at")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -1019,20 +1020,6 @@ model Friendship {
   @@map("friendships")
 }
 
-// The recipient separately chose Allow calls. Removing a friendship leaves that choice intact.
-model FriendCallGrant {
-  recipientId String   @map("recipient_id")
-  callerId    String   @map("caller_id")
-  createdAt   DateTime @default(now()) @map("created_at")
-
-  recipient User @relation("CallRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
-  caller    User @relation("AllowedCaller", fields: [callerId], references: [id], onDelete: Cascade)
-
-  @@id([recipientId, callerId])
-  @@index([callerId])
-  @@map("friend_call_grants")
-}
-
 // A Block kept beside the pair's one row. `kind` is `requests` for the everyday one (from a person's card or a chat: their
 // friend requests stop, nothing else changes here), or `person` for a People list Block of someone who blocked first.
 model PlayerBlock {
@@ -1338,8 +1325,6 @@ model Bot {
   voiceReplyUses VoiceReplyUse[]
   voiceListenUses VoiceListenUse[]
   defaultBrickOf  DefaultBrick?
-  friendConnections1 BrickConnection[] @relation("BrickConnectionBrick1")
-  friendConnections2 BrickConnection[] @relation("BrickConnectionBrick2")
   visit           BrickVisit?
   metBy           BrickMet[]
   computer        BrickComputer?
@@ -1359,7 +1344,6 @@ model Bot {
   // A shared Brick: the people it is shared with besides its holder (`ownerId`), and the universes everyone of which may join.
   members        BrickMember[]
   teams          BrickTeam[]
-  teamChat       BrickTeamChat?
   driveTrash    DriveTrash[]
   @@unique([ownerId, createRequestKey])
   @@index([roomId])
@@ -1416,18 +1400,6 @@ model BrickTeam {
   @@id([botId, universeId])
   @@index([universeId])
   @@map("brick_teams")
-}
-
-// The one team chat of a Brick a team shares (lib/brick-team-room.ts). The game's bot server makes the room; who may be in
-// it is read from the people of the Brick every time, never kept here.
-model BrickTeamChat {
-  botId     String   @id @map("bot_id")
-  roomId    String   @unique @map("room_id") @db.VarChar(255)
-  createdAt DateTime @default(now()) @map("created_at")
-
-  bot Bot @relation(fields: [botId], references: [id], onDelete: Cascade)
-
-  @@map("brick_team_chats")
 }
 
 // The Brick every signed-in person gets (game #1995). One row per account, written the first time the Brick is made, so
@@ -1874,6 +1846,7 @@ model BrickTemplateStar {
   userId     String   @map("user_id")
   templateId String   @map("template_id")
   createdAt  DateTime @default(now()) @map("created_at")
+  countedAt  DateTime? @map("counted_at")
 
   user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   template BrickTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
@@ -5540,6 +5513,8 @@ model DiscoverShelf {
   autoItems  DiscoverItem[] @relation("DiscoverShelfAuto")
   makerItems DiscoverItem[] @relation("DiscoverShelfMaker")
   lockItems  DiscoverItem[] @relation("DiscoverShelfLock")
+  secondAutoItems  DiscoverItem[] @relation("DiscoverShelfSecondAuto")
+  secondMakerItems DiscoverItem[] @relation("DiscoverShelfSecondMaker")
 
   @@map("discover_shelves")
 }
@@ -5565,6 +5540,14 @@ model DiscoverItem {
   lockShelfId     String?   @map("lock_shelf_id")
   lockedById      String?   @map("locked_by_id")
   lockedAt        DateTime? @map("locked_at")
+  // The optional second category and the tags, each as the check suggested and as the maker answered
+  secondAutoId     String?  @map("second_auto_id")
+  makerSecondState String   @default("unanswered") @map("maker_second_state") @db.VarChar(12)
+  makerSecondId    String?  @map("maker_second_id")
+  autoTags         String[] @default([]) @map("auto_tags")
+  // Once the maker has answered, their list stands, an empty one included
+  tagsByMaker      Boolean  @default(false) @map("tags_by_maker")
+  makerTags        String[] @default([]) @map("maker_tags")
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
@@ -5573,6 +5556,8 @@ model DiscoverItem {
   shelfAuto     DiscoverShelf?  @relation("DiscoverShelfAuto", fields: [shelfAutoId], references: [id], onDelete: Restrict)
   makerShelf    DiscoverShelf?  @relation("DiscoverShelfMaker", fields: [makerShelfId], references: [id], onDelete: Restrict)
   lockShelf     DiscoverShelf?  @relation("DiscoverShelfLock", fields: [lockShelfId], references: [id], onDelete: Restrict)
+  secondAuto    DiscoverShelf?  @relation("DiscoverShelfSecondAuto", fields: [secondAutoId], references: [id], onDelete: Restrict)
+  makerSecond   DiscoverShelf?  @relation("DiscoverShelfSecondMaker", fields: [makerSecondId], references: [id], onDelete: Restrict)
   lockedBy      User?           @relation("DiscoverShelfLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
   listings      DiscoverListing[]
 
@@ -5720,8 +5705,6 @@ model FileReviewItem {
   // What the Brick found in it, in a few lines (capped in code), and how many problems
   note       String?  @db.VarChar(600)
   findings   Int      @default(0)
-  // Each problem found in this file, with where it is: [{ text, page?, tab?, onComputer? }] (bounds in `lib/file-reviews.ts`). The finished card links each one to its page
-  problems   Json     @default("[]")
   reviewedAt DateTime? @map("reviewed_at")
 
   review FileReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
@@ -5861,6 +5844,8 @@ model ArtifactFact {
   byOwner             Boolean?  @map("by_owner")
   sourceId            String?   @map("source_id")
   sourceVersion       Int?      @map("source_version")
+  // An opening that may count its person: of a page on Discover, not from a chat (lib/discover-counts)
+  publicOpen          Boolean?  @map("public_open")
 
   @@index([artifactId, version, occurredAt])
   @@index([verifiedRenderedAt, artifactId, version])
@@ -5893,11 +5878,29 @@ model ArtifactStar {
   userId     String   @map("user_id")
   artifactId String   @map("artifact_id")
   createdAt  DateTime @default(now()) @map("created_at")
+  // When everyone's count began to include it; null is a private save
+  countedAt  DateTime? @map("counted_at")
 
   @@id([userId, artifactId])
   @@index([userId, createdAt, artifactId])
   @@index([artifactId])
   @@map("artifact_stars")
+}
+
+// Good news a Brick told (or is telling) a person about their own work: said once per subject and kind (lib/discover-news.ts).
+model DiscoverNews {
+  id        String    @id
+  userId    String    @map("user_id")
+  kind      String    @db.VarChar(20)
+  subjectId String    @map("subject_id")
+  news      String    @db.VarChar(20)
+  claimedAt DateTime  @map("claimed_at")
+  toldAt    DateTime? @map("told_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([kind, subjectId, news])
+  @@index([userId, claimedAt])
+  @@map("discover_news")
 }
 
 // Private Discover reports. Like DiscoverEvent, a case survives deletion of its subject.
@@ -5927,40 +5930,6 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
-}
-
-// One row per invitation, kept after End so the pair still has its record. Only a live
-// invitation or connection holds the pair's unique key. The recipient's suggested
-// Brick is provisional until acceptance. A refusal is private until the usual deadline.
-model BrickConnection {
-  id            String    @id @default(uuid())
-  user1Id       String    @map("user1_id")
-  user2Id       String    @map("user2_id")
-  requestedById String    @map("requested_by_id")
-  brick1Id      String?   @map("brick1_id")
-  brick2Id      String?   @map("brick2_id")
-  share1        String    @default("ask")
-  share2        String    @default("ask")
-  firstQuestion String    @map("first_question") @db.VarChar(300)
-  requestKey    String    @map("request_key")
-  liveKey       String?   @unique @map("live_key")
-  createdAt     DateTime  @default(now()) @map("created_at")
-  expiresAt     DateTime  @map("expires_at")
-  acceptedAt    DateTime? @map("accepted_at")
-  refusedAt     DateTime? @map("refused_at")
-  endedAt       DateTime? @map("ended_at")
-
-  user1  User @relation("BrickConnectionUser1", fields: [user1Id], references: [id], onDelete: Cascade)
-  user2  User @relation("BrickConnectionUser2", fields: [user2Id], references: [id], onDelete: Cascade)
-  brick1 Bot? @relation("BrickConnectionBrick1", fields: [brick1Id], references: [id], onDelete: Cascade)
-  brick2 Bot? @relation("BrickConnectionBrick2", fields: [brick2Id], references: [id], onDelete: Cascade)
-
-  @@unique([requestedById, requestKey])
-  @@index([user1Id])
-  @@index([user2Id])
-  @@index([brick1Id])
-  @@index([brick2Id])
-  @@map("brick_connections")
 }
 
 // A small handheld device a person linked to their own account (device link contract: Orbit's records, never the
@@ -6146,10 +6115,8 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). It holds the web address; the name, bio and links on the
-// page are read from the person's profile. `name` and `bio` are what an earlier Orbit saved on the page itself: `enabled` keeps such a name as a
-// pen name until the person next saves their profile (lib/discover-credit.ts). Nothing new is written to any of the three.
-// The migration removes a person's rows on account deletion.
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)
@@ -6285,28 +6252,4 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
-}
-
-// Only daily counts and a disclosure-checked answer. No account or opening identifiers.
-model ArtifactOpenReport {
-  artifactId String   @id @map("artifact_id")
-  zone       String
-  untilDay   DateTime @map("until_day") @db.Date
-  report     Json
-  artifact   Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
-  days       ArtifactOpenDay[]
-
-  @@map("artifact_open_reports")
-}
-
-model ArtifactOpenDay {
-  artifactId String   @map("artifact_id")
-  day        DateTime @db.Date
-  game       Int
-  public     Int
-  capped     Boolean
-  rollup     ArtifactOpenReport @relation(fields: [artifactId], references: [artifactId], onDelete: Cascade)
-
-  @@id([artifactId, day])
-  @@map("artifact_open_days")
 }
