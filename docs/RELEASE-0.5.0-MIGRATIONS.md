@@ -9,6 +9,18 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.12: in this order
+
+No server has to stop first. The 8 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261226170000_universe_emojis`, `20261230190000_artifact_name_off_carried_over`, `20261230210000_version_previews`, `20261230211000_file_previews`, `20261230212000_bot_files_owner_index`, `20261230213000_file_origin_copies`, `20261231100000_brick_device_longer_keys` and `20261231101000_file_origin_deleted_files`. Read each one's note under "The list" for what it locks and what to do after a lock timeout.
+
+1. Take a database backup.
+2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again. Do not save roles until the old container has stopped (see `universe_emojis`).
+3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
+4. Only then deploy the game. To take the release back, take the game back first.
+5. On the preview host, install the name lookup file for the moving-preview service if that service is installed there: see "Owner installation" in `docs/artifact-clips.md`. Without the service there is nothing to do.
+
+No new server setting is required. Leave `BRICK_DEVICE_GATEWAY_TOKEN`, `BRICK_DEVICE_TEST_ACCOUNTS`, `BRICK_DEVICE_HOST` and `BRICK_DEVICE_SEALED_KEYS` unset in production.
+
 ## Cutover for 0.5.11: in this order
 
 No server has to stop first. The 25 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have, from `20261217120000_discover_collections` to `20261230130000_task_call_counted_once`; they are not one unbroken run of numbers in "The list". They add tables, columns, indexes and triggers. Two also change what was there: `20261223110000_brick_member_key` remakes `bots_ai_usage.provider_id` so that removing an AI key keeps its usage rows, and `20261227150000_brick_report_cases` replaces a unique index on report problems. Read each one's note under "The list" for what it locks.
