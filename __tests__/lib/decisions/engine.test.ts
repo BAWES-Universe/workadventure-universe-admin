@@ -147,8 +147,8 @@ describe('what may reach the engine', () => {
     await world.engine.enqueue('picture-check', 'v1', 'fp-v1-1');
     expect(await world.engine.runNext('picture-check')).toMatchObject({ kind: 'stale', reasonCode: 'not_applicable' });
     expect(world.routes.seen).toHaveLength(0);
-    expect(requiredFor('picture-check', ['text', 'image'])).toEqual(['image']);
-    expect(requiredFor('discover-check', ['text', 'image', 'audio'])).toEqual(['text', 'audio']);
+    expect(requiredFor('picture-check')).toEqual(['image']);
+    expect(requiredFor('discover-check')).toEqual(['text']);
   });
 });
 
@@ -233,14 +233,14 @@ describe('the second model', () => {
     expect(world.store.logs[0]).toMatchObject({ usedFallback: true, model: 'model-b', usage: { costMicros: 20 } });
   });
 
-  it('an unsure answer the second model cannot settle either is not listed, and a finding by the first is never put to it', async () => {
+  it('an unsure answer the second model cannot settle either is listed, and a finding by the first is never put to it', async () => {
     const world = await started();
     await world.goLive('discover-check', 'prov-a', 'model-a', { fallback: { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b' } });
     world.gate.put(subjectOf('v1', '[[stand-in:unsure]] something neither route can decide'));
     world.gate.put(subjectOf('v2', '[[stand-in:flag]] something the first route refuses'));
     await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1');
     await world.engine.enqueue('discover-check', 'v2', 'fp-v2-1');
-    expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'eligible', reasonCode: 'route_unsure' } });
     expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'not_listed', severity: 'flag' } });
     expect(world.routes.callsTo('fake-b', 'model-b')).toBe(1);
   });

@@ -24,9 +24,9 @@ const selfTested = async (world: World, passed: boolean) =>
   world.store.addEvent({ slot: SLOT, revisionId: await liveId(world), action: 'selftest', actorId: null, evidence: { passed } });
 
 describe('a community page', () => {
-  it('is not listed when the model is unsure of it', async () => {
+  it('is listed when the model is unsure of it', async () => {
     const world = await started('[[stand-in:unsure]] a game');
-    expect(await world.engine.runNext(SLOT)).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await world.engine.runNext(SLOT)).toMatchObject({ verdict: { kind: 'eligible', reasonCode: 'route_unsure' } });
   });
 
   it('waits, without asking the model, while the model is left alone for failing its test', async () => {

@@ -19,8 +19,10 @@ replaced). There is nothing that turns the engine off or on.
 
 Nothing on the page needs doing once a model is in use.
 
-- **Unsure.** A community page the model is unsure of is not listed, unless a second model was chosen for it and passes it. No other AI is
-  asked.
+- **Unsure.** A community page the model is unsure of is listed (decided 31 Dec 2026: the check is not strict, people's reports find the
+  rest). So is a finding the model is less than 80% sure of (`REFUSE_AT` in `lib/decisions/ask.ts`, not yet tried on a real model), and a page
+  that could not all be read. The exception is a page that may hold a password or a key: it stays off. Sound and video are not checked. A
+  second model, where one was chosen, is still asked and can refuse.
 - **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
 - **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
   would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: community pages wait, and a Brick asks

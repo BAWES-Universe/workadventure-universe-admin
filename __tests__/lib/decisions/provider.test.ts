@@ -87,9 +87,11 @@ it('passes a page only when the model is as sure as the setting asks', async () 
   expect(await run()).toMatchObject({ status: 'answered' });
   send.mockImplementation(async () => reply({ answers: { ...answers(), verdict: { type: 'choice', choice: 'pass' } } }));
   expect(await run()).toMatchObject({ status: 'unsure' });
-  // A finding is a finding however sure
-  send.mockImplementation(async () => reply({ answers: answers('flag', 0.55) }));
+  // A finding keeps a Discover page off only when the model is sure of it
+  send.mockImplementation(async () => reply({ answers: answers('flag', 0.9) }));
   expect(await run()).toMatchObject({ status: 'rejected', reasonCode: 'policy_flag' });
+  send.mockImplementation(async () => reply({ answers: answers('flag', 0.55) }));
+  expect(await run()).toMatchObject({ status: 'unsure', reasonCode: 'route_unsure' });
 });
 
 it('sends pictures as data only, and refuses a model that cannot read them', async () => {

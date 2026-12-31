@@ -4,9 +4,13 @@ import type { DecisionSlotId, Modality, NormalizedResult, Verdict } from '@/lib/
  * From what the routes answered to what happens to a version. Four outcomes, never mixed:
  *  - eligible: a clean pass over everything required. The version may be listed in New (never a Pick).
  *  - wait: the check could not be made (a failure, no route, a missing Picture check). It stays "Checking" and tries again.
- *  - not_listed: a finding, a doubt, or a hold. It is never listed; a person's route (a later piece) handles a severe finding.
+ *  - not_listed: a finding, a hold, or a doubt that still counts (below). It is never listed; a person's route (a later piece) handles a severe finding.
  *  - stale: the answer is about something that has changed, so it is thrown away.
  * Failure, unsure and rejected are three different states and can never stand in for each other.
+ *
+ * The Discover check is not strict (decided 31 Dec 2026): a doubt passes, and people's reports are what finds a bad page. That covers
+ * a model that could not say or was not sure enough, and a page it could not read all of. A page that may hold a password or a key is the
+ * one doubt that still keeps it off: listing it would show the maker's key to more people.
  */
 
 const clean = (shelf: string | null, reasonCode: string): Verdict => ({ kind: 'eligible', reasonCode, severity: null, shelf, retry: false });
@@ -16,8 +20,9 @@ const refused = (reasonCode: string, severity: Verdict['severity']): Verdict => 
 /** What a version under a hold gets, whatever any route said before. */
 export const heldVerdict = (severity: Verdict['severity'] = null): Verdict => refused('held', severity);
 
-export function decideVerdict(input: { held: boolean; primary: NormalizedResult; fallback: NormalizedResult | null }): Verdict {
-  const { primary, fallback } = input;
+export function decideVerdict(input: { held: boolean; primary: NormalizedResult; fallback: NormalizedResult | null; doubtPasses?: boolean }): Verdict {
+  const { primary, fallback, doubtPasses = false } = input;
+  const doubt = (result: NormalizedResult): Verdict => (doubtPasses ? clean(result.shelf.choice, result.reasonCode) : refused('doubt', null));
   const severity = (result: NormalizedResult): Verdict['severity'] => (result.policy === 'severe' ? 'severe' : 'flag');
   // A hold is only ever released by a person, so no answer, from any route, makes a held version eligible. A finding that was made is kept with
   // the hold: the first model's if it rejected, otherwise the second model's (the one that would have counted without the hold)
@@ -30,11 +35,11 @@ export function decideVerdict(input: { held: boolean; primary: NormalizedResult;
   if (primary.status === 'rejected') return refused(primary.reasonCode, severity(primary));
   if (primary.status === 'answered') return clean(primary.shelf.choice, primary.reasonCode);
   // Unsure: only the optional second model may settle it, and only toward more caution or a clean pass of its own
-  if (!fallback) return refused('doubt', null);
+  if (!fallback) return doubt(primary);
   if (fallback.status === 'failed') return waiting('fallback_failed', fallback.error?.retryable ?? true);
   if (fallback.status === 'rejected') return refused(fallback.reasonCode, severity(fallback));
   if (fallback.status === 'answered') return clean(fallback.shelf.choice, 'fallback_clean');
-  return refused('doubt', null);
+  return doubt(fallback);
 }
 
 /**
