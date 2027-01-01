@@ -5,6 +5,10 @@
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest --runInBand __tests__/api/version-previews-db.test.ts
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import sharp from 'sharp';
 import { previewKey } from '@/lib/artifact-picture';
 import { deleteSentFile } from '@/lib/brick-files';
 import { restoreFile } from '@/lib/drive-trash';
@@ -20,10 +24,18 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 jest.mock('@/lib/bot-access', () => ({ checkBotAccess: jest.fn(async () => ({ allowed: true, code: 'allowed', reason: null })) }));
 jest.mock('@/lib/bot-privacy', () => ({ ...jest.requireActual('@/lib/bot-privacy'), loadBotPrivacy: jest.fn(async () => ({ universeHides: false, choice: 'follow', hidden: false })) }));
 
+// The workers use the app's own bucket: here the same one in memory
+jest.mock('@/lib/artifact-storage', () => ({
+  ...jest.requireActual('@/lib/artifact-storage'),
+  artifactFiles: new Proxy({}, { get: (_, name) => files[name as keyof ArtifactFiles] }),
+}));
+
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
 
 const bucket = new Map<string, string>();
+/** The pictures put in the bucket, as they came. */
+const drawn = new Map<string, Uint8Array>();
 /** What the bucket answers for a key it is asked to copy, in place of copying it. */
 const refuses = new Map<string, Error>();
 let whileStoring: (() => Promise<unknown>) | null = null;
@@ -31,6 +43,7 @@ const named = (name: string) => Object.assign(new Error('the bucket says no'), {
 const files: ArtifactFiles = {
   async put(key, body) {
     bucket.set(key, typeof body === 'string' ? body : Buffer.from(body).toString());
+    if (typeof body !== 'string') drawn.set(key, body);
     const then = whileStoring;
     whileStoring = null;
     if (then) await then();
@@ -43,7 +56,7 @@ const files: ArtifactFiles = {
     return key;
   },
   async read(key) {
-    return new TextEncoder().encode(bucket.get(key) ?? '');
+    return drawn.get(key) ?? new TextEncoder().encode(bucket.get(key) ?? '');
   },
   async copy(from, to) {
     const no = [...refuses].find(([key]) => key === from)?.[1];
@@ -75,9 +88,6 @@ run('pictures and origins, in a real database', () => {
     whileStoring = null;
   });
   afterAll(async () => {
-    const timers = globalThis as { universePreviews?: ReturnType<typeof setInterval> };
-    clearInterval(timers.universePreviews);
-    delete timers.universePreviews;
     await prisma.artifact.deleteMany({ where: { id: { in: artifacts } } });
     await prisma.previewJob.deleteMany({ where: { owner: owner.id } });
     await prisma.universe.deleteMany({ where: { ownerId: owner.id } });
@@ -105,6 +115,48 @@ run('pictures and origins, in a real database', () => {
   }
   const version = (artifactId: string, number = 1) => prisma.artifactVersion.findUniqueOrThrow({ where: { artifactId_number: { artifactId, number } } });
   const still = async (target: string) => prisma.previewJob.findUnique({ where: { target_kind_method: { target, kind: 'still', method: METHOD } } });
+  const workers = globalThis as { universePreviews?: ReturnType<typeof setInterval>; previewWorkers?: number };
+  const until = async (done: () => Promise<boolean> | boolean, ms = 8000) => {
+    for (const end = Date.now() + ms; !(await done()) && Date.now() < end; ) await new Promise((next) => setTimeout(next, 100));
+  };
+  /** The workers at this one target, with a picture service that is down until `up`. Whatever happens inside, nothing of it is left running. */
+  async function working(target: string, inside: (service: { up: boolean; draws: boolean; empty?: string; asked: string[]; http: Server }) => Promise<void>, port = 0) {
+    await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
+    const scene = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420"><rect width="400" height="420" fill="red"/></svg>';
+    const picture = await sharp(Buffer.from(scene)).png().toBuffer();
+    const nothing = await sharp({ create: { width: 800, height: 420, channels: 3, background: 'white' } }).png().toBuffer();
+    const http = createServer((ask, answer) => {
+      const draw = ask.method === 'POST';
+      let sent = '';
+      ask.on('data', (part) => (sent += part));
+      ask.on('end', () => {
+        if (draw) service.asked.push(sent);
+        answer.writeHead(!service.up ? 503 : draw && !service.draws ? 500 : 200).end(!draw ? undefined : service.empty && sent.includes(service.empty) ? nothing : picture);
+      });
+    });
+    const service = { up: false, draws: true, empty: undefined as string | undefined, asked: [] as string[], http };
+    try {
+      await once(http.listen(port, '127.0.0.1'), 'listening');
+      process.env.ARTIFACT_PICTURES_URL = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+      startPreviews();
+      await inside(service);
+    } finally {
+      clearInterval(workers.universePreviews);
+      delete workers.universePreviews;
+      try {
+        // A worker still busy holds this owner's turn, and the next test could not have it
+        await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
+        await until(() => !workers.previewWorkers);
+      } finally {
+        http.closeAllConnections();
+        await new Promise((done) => http.close(done));
+        if (before.pictures === undefined) delete process.env.ARTIFACT_PICTURES_URL;
+        else process.env.ARTIFACT_PICTURES_URL = before.pictures;
+      }
+    }
+    expect(workers.previewWorkers).toBe(0);
+  }
+  const now = (target: string) => prisma.previewJob.updateMany({ where: { target }, data: { state: 'waiting', tries: 0, notBefore: new Date() } });
   const change = (artifactId: string, more: object = {}) =>
     changeArtifact({ artifactId, botId: bots[0], person: viewer().person, chat: { kind: 'dm', ref: 'dm-1' }, content: '<p>two</p>', ...more } as Parameters<typeof changeArtifact>[0], ctx());
 
@@ -209,25 +261,110 @@ run('pictures and origins, in a real database', () => {
       include: { versions: true },
     });
     const target = item.versions[0].id;
-    await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
     expect(await still(target)).toMatchObject({ state: 'waiting' });
-    process.env.ARTIFACT_PICTURES_URL = 'http://pictures.test';
-    startPreviews();
-    const until = Date.now() + 8000;
-    while ((await still(target)) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
-    const timers = globalThis as { universePreviews?: ReturnType<typeof setInterval>; previewWorkers?: number };
-    clearInterval(timers.universePreviews);
-    delete timers.universePreviews;
-    // A worker still busy holds this owner's turn, and the next test could not have it
-    await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
-    while (timers.previewWorkers && Date.now() < until + 8000) await new Promise((done) => setTimeout(done, 100));
-    expect(timers.previewWorkers).toBe(0);
+    // Nothing to draw, so its job goes also while the picture service is down
+    await working(target, () => until(async () => !(await still(target))));
     expect(await still(target)).toBeNull();
     await backfillPreviews();
     expect(await still(target)).toBeNull();
     await prisma.libraryItem.update({ where: { id: item.id }, data: { withdrawnAt: null } });
     await backfillPreviews();
     expect(await still(target)).toMatchObject({ state: 'waiting' });
+  }, 20000);
+
+  it('a page waits while the picture service is down, with no try spent, and gets its pictures once it is back', async () => {
+    const { id, pictures: own } = await page(['owncard', 'ownlink'], { choice: 'own' });
+    const target = (await version(id)).id;
+    // Other tests' pages are caught up with too, so this one is told apart by its words
+    const words = `Only ${id}`;
+    bucket.set((await version(id)).fileKey, `<p>${words}</p>`);
+    await now(target);
+    await working(target, async (service) => {
+      const postponed = async () => (await still(target))!.notBefore.getTime() > Date.now() + 5000;
+      await until(postponed);
+      expect(await postponed()).toBe(true);
+      expect(await still(target)).toMatchObject({ state: 'waiting', tries: 0, lease: null, leaseUntil: null });
+      expect((await version(id)).pictures).toEqual(own);
+      expect(service.asked).toEqual([]);
+      service.up = true;
+      await now(target);
+      await until(async () => (await still(target))!.state === 'done');
+      expect(service.asked.filter((sent) => sent.includes(words))).toHaveLength(2);
+    });
+    expect(await still(target)).toMatchObject({ state: 'done', tries: 1 });
+    // The cover the owner chose stays, beside the two that were drawn, each stored once
+    const { pictures, blank, choice } = await version(id);
+    expect({ blank, choice }).toEqual({ blank: false, choice: 'own' });
+    expect(pictures).toEqual({ ...own, card: expect.any(String), link: expect.any(String) });
+    const { card, link } = pictures as Record<string, string>;
+    expect([...drawn.keys()].filter((key) => key.includes(id)).sort()).toEqual([card, link].sort());
+    for (const key of [card, link]) expect((await sharp(drawn.get(key)!).metadata()).width).toBeGreaterThan(0);
+  }, 30000);
+
+  it('a page that cannot be drawn rests after two tries while the service is up', async () => {
+    const { id } = await page([]);
+    const target = (await version(id)).id;
+    await now(target);
+    await working(target, async (service) => {
+      service.up = true;
+      service.draws = false;
+      await now(target);
+      await until(async () => (await still(target))!.state === 'rest', 12000);
+    });
+    expect(await still(target)).toMatchObject({ state: 'rest', tries: 2 });
+    expect((await version(id)).pictures).toEqual({});
+  }, 30000);
+
+  it('a page that is pictured again but not in time keeps its picture, and one that has only its title gets a new title', async () => {
+    for (const [blank, slots] of [[false, ['card', 'link']], [false, ['card']], [true, ['card', 'link']]] as [boolean, string[]][]) {
+      const { id, pictures } = await page(slots, { blank });
+      if (!pictures.link) drawn.set(pictures.card, await sharp({ create: { width: 740, height: 444, channels: 3, background: 'red' } }).webp().toBuffer());
+      const target = (await version(id)).id;
+      // One colour all over is no picture either, so the last try ends in the title
+      bucket.set((await version(id)).fileKey, `<p>Empty ${id}</p>`);
+      await now(target);
+      await working(target, async (service) => {
+        service.up = true;
+        service.empty = `Empty ${id}`;
+        await now(target);
+        await until(async () => (await still(target))!.state === 'done', 12000);
+      });
+      expect(await still(target)).toMatchObject({ state: 'done', tries: 2 });
+      const after = await version(id);
+      expect(after.blank).toBe(blank);
+      if (blank) expect((after.pictures as Record<string, string>).card).not.toBe(pictures.card);
+      else expect(after.pictures).toEqual({ ...pictures, link: expect.any(String) });
+      if (pictures.link && !blank) expect(after.pictures).toEqual(pictures);
+      if (!pictures.link) expect((await sharp(drawn.get((after.pictures as Record<string, string>).link)!).stats()).dominant.r).toBeGreaterThan(200);
+    }
+  }, 40000);
+
+  it('leaves no worker, timer or listener behind when a check inside fails, or the service never starts', async () => {
+    const target = (await version((await page([])).id)).id;
+    const clean = () => {
+      expect(workers.universePreviews).toBeUndefined();
+      expect(workers.previewWorkers ?? 0).toBe(0);
+      expect(process.env.ARTIFACT_PICTURES_URL).toBe(before.pictures);
+    };
+    let http: Server | undefined;
+    const failing = working(target, async (service) => {
+      http = service.http;
+      expect(http.listening && Boolean(workers.universePreviews)).toBe(true);
+      throw new Error('a check failed');
+    });
+    await expect(failing).rejects.toThrow('a check failed');
+    expect(http!.listening).toBe(false);
+    clean();
+    const other = createServer();
+    await once(other.listen(0, '127.0.0.1'), 'listening');
+    const inside = jest.fn();
+    try {
+      await expect(working(target, inside, (other.address() as AddressInfo).port)).rejects.toThrow('EADDRINUSE');
+    } finally {
+      await new Promise((done) => other.close(done));
+    }
+    expect(inside).not.toHaveBeenCalled();
+    clean();
   }, 20000);
 
   it('a try that was overtaken by a new ask cannot finish it', async () => {
