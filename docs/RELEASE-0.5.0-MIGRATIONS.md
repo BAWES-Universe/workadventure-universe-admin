@@ -188,6 +188,7 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261216130000_cold_first_return_guard` | One `BEFORE UPDATE OF machine` trigger on `brick_computers`; no column or row changes (see the paragraph below the table) |
 | `20261216140000_discover_retirement_events` | Two statement-level `AFTER DELETE` triggers (on `discover_listings` and `discover_items`) that write the retirement lines of the Discover log; no column or row changes (see the paragraph below the table) |
 | `20261216150000_computer_files_save_began_at` | Adds one nullable column `brick_computers.files_save_began_at` (no default, no rewrite, no row changes); a save written by an older Orbit leaves it empty (see the paragraph below the table) |
+| `20261226170000_universe_emojis` | Adds the table `universe_emojis` and its trigger, and **sets bit 19 (Add emojis) on every built-in Member and Admin role**. 5 s lock limit; on a timeout `prisma migrate resolve --rolled-back 20261226170000_universe_emojis` and deploy again (see the paragraph below the table about roles saved during a rollout) |
 | `20261227200000_brick_work_cards` | Adds the tables `brick_work_cards` (work cards for one Brick asking another Brick of the same owner) and `brick_work_card_leftovers` (a small queue) and one `AFTER DELETE` trigger on `bots`; no existing column or row changes and nothing is backfilled (see the paragraph below the table) |
 | `20261229170000_real_template_maps` | Adds one nullable column `room_template_maps.tagline`. In the room template list: new pictures, short lines and names for maps still as seeded, the real maps added, the placeholder entries they replace switched off (the four on the outside test map also get one name, line and picture), and the categories renamed and reordered where still as seeded. What an admin changed stays; no room row is touched |
 | `20261229180000_your_place` | Adds `rooms.is_place` and `users.place_due`, both `boolean NOT NULL DEFAULT false`; existing rooms and accounts keep `false` and no other row changes |
@@ -231,6 +232,8 @@ ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value", "updated_at" = now
 `20261216150000_computer_files_save_began_at` adds one nullable column (`brick_computers.files_save_began_at`, metadata-only on PostgreSQL 11 and later, no rewrite) that holds the moment a files save BEGAN. The cold sweep drops the cold copies a later plain save made redundant by comparing each copy's creation time with that moment, not with the time the save was published (`files_saved_at`): a copy made while the save was still going is not older than the save and is kept. A save written by an older Orbit leaves the column empty, and the sweep drops nothing for a Brick whose column is empty (the safe side: a copy is kept, never lost).
 
 `20261217010000_artifact_facts` creates two new tables (`artifact_facts`, `artifact_renders`) and five indexes on the new, empty `artifact_facts`. No existing table or row is touched, it takes no lock on `artifacts` or `users` (no foreign keys), and it ran in about 1.3 s while both were held `ACCESS EXCLUSIVE`. An Orbit from before it ignores the tables; this Orbit on a database without them drops the facts it cannot write and answers every request as before. **Dropping these tables is not a rollback step:** an older Orbit never reads them, so keep them and the migration history as they are. The table keeps who opened, rendered, shared, published or copied an App by Orbit account: an account's rows are deleted by `eraseFactsOfPerson` (lib/artifact-analytics/facts.ts), which account deletion must call, and openings that never rendered are deleted after 30 days.
+
+**Saving a role while an older Orbit still runs can take Add emojis off it (`20261226170000_universe_emojis`).** A save keeps only the permissions that the code, and the screen it came from, know about, so an older container, or a role screen opened before the upgrade, writes a role without bit 19 (Admin is refused instead, so this reaches Member and custom roles). Finish the rollout before anyone saves roles, and reload role screens that were open. Afterwards this counts the built-in Member roles without the bit: `SELECT count(*) FROM "roles" WHERE "built_in" AND "key" = 'member' AND "permissions" & 524288 = 0;` Right after the upgrade it is 0; later, a universe may have turned it off on purpose.
 
 **The 5 s lock timeout of migrations 233 to 243, 245 to 251 and 253.** Every migration from `20261211100000_discover_listing_core` (233) to `20261217010000_artifact_facts` (243), 234-237 included (`artifacts_copy_needs_source`, `discover_holds_released_at`, `discover_check_requested_at`, `discover_release_clock`), `20261217070000_team_library` (245) and `20261217080000_check_item_actions` (246, which adds the owner's choice columns to `brick_check_records`, `brick_items` and `brick_item_runs` and the `brick_check_actions` table) `20261217090000_daily_publishing` (247, four new tables; its foreign key to `users` takes a SHARE ROW EXCLUSIVE lock on `users` while it is added, so a transaction that holds a user row for 5 s or more fails the deploy) and `20261217100000_brick_usage_requests` (248, two nullable columns: `bots.side_by_side_told_at` and `meter_requests.asked_by_brick_id`, each an `ADD COLUMN` that takes an ACCESS EXCLUSIVE lock on its table for the moment it runs), `20261217110000_discover_browse` (249: new tables `artifact_stars` and `discover_cases` with their indexes and no foreign key, plus two `AFTER DELETE` triggers, one on `users` and one on `artifacts`; creating a trigger takes a SHARE ROW EXCLUSIVE lock on that table for the moment it runs, which blocks writes to it), `20261217111000_discover_facts_actions` (250: one `CHECK` on `artifact_facts` swapped as `NOT VALID`, a catalog change under a short ACCESS EXCLUSIVE lock with no scan) and `20261217112000_discover_facts_actions_validate` (251: `VALIDATE CONSTRAINT`, which scans under SHARE UPDATE EXCLUSIVE so reads and writes go on), and `20261217120000_discover_collections` (253: three new tables `discover_makers`, `discover_collections` and `discover_collection_entries` with no foreign key to an existing table, plus one `AFTER DELETE` trigger on `users` that removes a deleted person's maker page and their own collections; the trigger only touches collections an account owns (see 254); creating a trigger takes a SHARE ROW EXCLUSIVE lock on `users` for the moment it runs, which blocks writes to it), sets `lock_timeout = '5s'` around the statements that take a lock. When one of them cannot get its lock in 5 s (a long transaction on `artifacts`, `brick_computers`, `users`, `universes` or the table it changes; `team_library` locks `users` and `universes` for its foreign keys (and alters no existing table: the shared list of old files, `artifact_retired_files`, gets no column, so an Orbit from before it reads that list as it always did; a team copy's files whose write may not have landed are in the new `library_pending_files`), so without the limit every sign-in and profile write would queue behind the wait), the deploy fails before it changes anything it cannot undo: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. `20261217060000_decisions_check_engine` (244) is not in that list on purpose: it only creates five new tables and the indexes on them, with no foreign key to an existing table, so it takes no lock on anything that is in use and needs no timeout. `20261217121000_discover_collections_keep_curated` (254) is not in that list either: it replaces one function (the trigger function on `users`), which changes no table and takes no lock on one. `20261217122000_discover_handle_reservations` (255) is not in it either: it creates one new table (no foreign key, no change to an existing table) and replaces the same function again, so it takes no lock on anything in use.
 
@@ -689,33 +692,37 @@ the statements it sends keep working against the new columns, which are all null
 280. `20261226100000_drive`
 281. `20261226160000_held_friend_request_reason`
 282. `20261226160100_held_friend_request_ignored`
-283. `20261226200000_player_block_order`
-284. `20261227140000_bot_file_removal_turns`
-285. `20261227140100_bot_files_file_id_index`
-286. `20261227140200_bot_files_url_file_index`
-287. `20261227140300_nearby_shared_link_file_index`
-288. `20261227140400_nearby_shared_listed_file_index`
-289. `20261227145000_brick_run_told_event`
-290. `20261227150000_bot_file_removal_lists_end`
-291. `20261227150000_brick_report_cases`
-292. `20261227200000_brick_work_cards`
-293. `20261229100000_brick_devices`
-294. `20261229100100_brick_device_turns`
-295. `20261229100200_brick_device_pairing_speech`
-296. `20261229150000_artifact_name_on_link`
-297. `20261229170000_real_template_maps`
-298. `20261229180000_your_place`
-299. `20261230120000_drive_trash_guard`
-300. `20261230130000_task_call_counted_once`
-301. `20261230160000_brick_report_close`
-302. `20261230190000_artifact_name_off_carried_over`
-303. `20261230210000_version_previews`
-304. `20261230211000_file_previews`
-305. `20261230212000_bot_files_owner_index`
-306. `20261230213000_file_origin_copies`
-307. `20261231060000_brick_report_undo_grouping`
-308. `20261231100000_brick_device_longer_keys`
+283. `20261226170000_universe_emojis`
+284. `20261226200000_player_block_order`
+285. `20261227140000_bot_file_removal_turns`
+286. `20261227140100_bot_files_file_id_index`
+287. `20261227140200_bot_files_url_file_index`
+288. `20261227140300_nearby_shared_link_file_index`
+289. `20261227140400_nearby_shared_listed_file_index`
+290. `20261227145000_brick_run_told_event`
+291. `20261227150000_bot_file_removal_lists_end`
+292. `20261227150000_brick_report_cases`
+293. `20261227200000_brick_work_cards`
+294. `20261229100000_brick_devices`
+295. `20261229100100_brick_device_turns`
+296. `20261229100200_brick_device_pairing_speech`
+297. `20261229150000_artifact_name_on_link`
+298. `20261229170000_real_template_maps`
+299. `20261229180000_your_place`
+300. `20261230120000_drive_trash_guard`
+301. `20261230130000_task_call_counted_once`
+302. `20261230160000_brick_report_close`
+303. `20261230190000_artifact_name_off_carried_over`
+304. `20261230210000_version_previews`
+305. `20261230211000_file_previews`
+306. `20261230212000_bot_files_owner_index`
+307. `20261230213000_file_origin_copies`
+308. `20261231060000_brick_report_undo_grouping`
+309. `20261231100000_brick_device_longer_keys`
+310. `20261231101000_file_origin_deleted_files`
 <!-- migrations:end -->
+
+**A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
 
 **Pictures of versions and previews of files (`20261230210000_version_previews` to `20261230213000_file_origin_copies`).** The first adds the picture columns to `artifact_versions` and `library_item_versions` and creates `preview_jobs`; its triggers queue a picture for every new version, whichever Orbit saves it, and list a version's pictures for removal with its file. The second adds `from_encrypted_chat` to `bot_files`, false for every row there. `20261230212000_bot_files_owner_index` builds its index concurrently, in a migration of its own. If that build is interrupted it leaves an invalid index behind: run `DROP INDEX CONCURRENTLY IF EXISTS "bot_files_owner_id_idx";`, then `npx prisma migrate resolve --rolled-back 20261230212000_bot_files_owner_index`, and deploy again. The last one passes the mark on to every copy of a file its owner has; it replaces the trigger of the second and changes no row that has no marked copy. The three that alter tables wait at most five seconds for their lock and fail rather than hold up writes; the deploy can then be run again after the same `migrate resolve`, with that migration's name. An older Orbit still serving during the deploy, or after a rollback, keeps working: the new columns have defaults, the triggers do the rest, and nothing needs to be undone.
 
