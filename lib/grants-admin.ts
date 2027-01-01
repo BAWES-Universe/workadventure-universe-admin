@@ -540,11 +540,11 @@ export async function createGiftFor(
   // once the credit is in their name, not at the save
   only: { claimEndsAt?: Date; answerLater?: boolean } = {},
 ): Promise<ProgramView> {
-  // A gift of Instant Apps credit to people picked answers what they asked for, as extra usage answers an ask for computer time: in the
-  // gift's own save, so both are kept or neither. The credit itself is written when first needed, so "End it now" can still take it back
+  // Only an individual amount answers a picked person's request on save or replay. A shared gift may be gone before
+  // that person can draw on it. ensureIssued checks the pool for each person and answers from usable credit there.
   // (Read after the gift's own checks, so a request with nobody picked is refused in words)
   const input = { ...(await giftInput(request, now)), ...(only.claimEndsAt ? { claimEndsAt: only.claimEndsAt } : {}) };
-  const asked = !only.answerLater && input.recipients.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? input.recipients.userIds : [];
+  const asked = !only.answerLater && input.share === 'each' && input.recipients.kind === 'people' && scopeCovers(request.scope).includes('instant_apps') ? input.recipients.userIds : [];
   const grantKey = `gift:${request.grantKey ?? 'unkeyed'}`;
   const gift = await createGift(input, issuer, now, async (tx) => {
     // The caller's own check comes first: what it refuses is not saved and answers nothing

@@ -815,6 +815,11 @@ run('goals and tasks, in a real database', () => {
     expect(second.tell).toBe(true);
     // This time it told and says so; the third failure in the row does not tell again
     expect(await markTold(second.runId)).toEqual({ ok: true, told: true });
+    // A run that has not failed has nothing to tell: a confirmation naming it keeps no message
+    await prisma.brickItemRun.update({ where: { id: second.runId }, data: { state: 'done' } });
+    expect(await markTold(second.runId, '$nothing')).toEqual({ ok: true, told: false });
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: second.runId } })).toldEventId).toBeNull();
+    await prisma.brickItemRun.update({ where: { id: second.runId }, data: { state: 'failed' } });
     expect(await markTold(second.runId)).toEqual({ ok: true, told: false });
     expect((await fail(3)).tell).toBe(false);
     expect(await markTold('nope')).toMatchObject({ ok: false, status: 404 });
@@ -844,8 +849,10 @@ run('goals and tasks, in a real database', () => {
     const b = await finishRun(other.runId, { attempt: other.attempt, state: 'failed', error: 'No answer' }, at(2 * HOUR + 2 * MIN));
     expect(a).toMatchObject({ ok: true, tellPerson: true });
     expect(b).toMatchObject({ ok: true, tellPerson: true });
-    // Both were asked before either confirmed. The first one's confirmation arrives: it is not the run on record, so it marks nothing
-    expect(await markTold(first.runId)).toEqual({ ok: true, told: false });
+    // Both were asked before either confirmed. The first one's confirmation arrives: it is not the run on record, so it marks
+    // nothing on the item. Its message did go out, so the run keeps it
+    expect(await markTold(first.runId, '$earlier')).toEqual({ ok: true, told: false });
+    expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: first.runId } })).toldEventId).toBe('$earlier');
     expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ failureTold: false, tellRunId: other.runId });
     // The one on record confirms: the row is told, and nothing asks again
     expect(await markTold(other.runId)).toEqual({ ok: true, told: true });

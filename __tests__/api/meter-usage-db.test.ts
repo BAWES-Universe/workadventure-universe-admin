@@ -11,6 +11,10 @@ import { join } from 'node:path';
 import type { Prisma } from '@prisma/client';
 import { NextRequest } from 'next/server';
 
+jest.mock('@/lib/brick-items', () => {
+  const actual = jest.requireActual<typeof import('@/lib/brick-items')>('@/lib/brick-items');
+  return { ...actual, wakeWaitingItems: jest.fn(actual.wakeWaitingItems) };
+});
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: jest.fn((email: string | null) => email === 'admin@example.test') }));
@@ -18,6 +22,7 @@ jest.mock('@/lib/credit-replies', () => ({ repliesPerWindowFor: jest.fn(jest.req
 
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
+import { wakeWaitingItems } from '@/lib/brick-items';
 import { createBrick } from '@/lib/brick-create';
 import { recordMeterEvent, saveMeterSettings, scheduleMemberAllowance } from '@/lib/meter';
 import { GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant, runningExtra } from '@/lib/meter-grants';
@@ -560,6 +565,28 @@ run('usage for people, and cost for us, in a real database', () => {
       const usage = await memberUsage(sara.id, new Date());
       expect(usage.computer).toMatchObject({ words: 'plenty', canAskForMore: false });
       expect(usage.computer?.left).toBeCloseTo(0.8, 5);
+    });
+
+    it.each(['give', 'change', 'retry'] as const)('reports saved extra usage when waking waiting items rejects on %s', async (action) => {
+      await setUp();
+      const sara = await person('sara');
+      asAdmin();
+      const key = randomUUID();
+      const ctx = { params: Promise.resolve({ id: sara.id }) };
+      const give = () => personPost(body('POST', '/x', { grantKey: key, amount: 'double', endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'gift' }), ctx);
+      if (action !== 'give') expect((await give()).status).toBe(201);
+      const wake = jest.mocked(wakeWaitingItems).mockClear().mockRejectedValueOnce(new Error('wake failed'));
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const response = action === 'change' ? await personPatch(body('PATCH', '/x', { action: 'change', grantKey: `${sara.id}:${key}`, amount: 'five' }), ctx) : await give();
+        expect(wake).toHaveBeenCalledWith(sara.id);
+        expect(await prisma.meterGrant.findUnique({ where: { grantKey: `${sara.id}:${key}` } })).toMatchObject({ multiplier: action === 'change' ? 5 : 2 });
+        expect(response.status).toBe(action === 'give' ? 201 : 200);
+        expect((await response.json()).usage).toBeTruthy();
+      } finally {
+        wake.mockClear();
+        log.mockRestore();
+      }
     });
 
     it('keeps an ask for replies waiting when the person has none to multiply', async () => {

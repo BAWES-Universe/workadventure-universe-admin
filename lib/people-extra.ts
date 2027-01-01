@@ -76,6 +76,8 @@ function notGiven(reason: SkipReason | undefined): string {
 }
 
 export async function givePersonExtra(input: GiveInput, admin: { id: string }, now: Date = new Date()): Promise<void> {
+  // The real moment `now` stands for, so the time taken before the save counts too
+  const startedAt = Date.now();
   const amount = storedAmount(input.what, input.amount);
   if (amount === null) throw new GiveRefused('Type an amount above 0');
   const endsAt = new Date(input.endsAt);
@@ -86,7 +88,7 @@ export async function givePersonExtra(input: GiveInput, admin: { id: string }, n
   if (EXTRA_KINDS.includes(input.what as ExtraKind)) {
     // Read before the save, which holds a database connection while it runs
     const limits = input.what === 'replies' ? await getUniverseAiReplyLimits() : null;
-    await giveExtra({ grantKey: key, personId: input.personId, what: input.what as ExtraKind, amount, endsAt, givenById: admin.id }, now, { again: input.again, ...(limits && { canReply: (tx) => replyRoomNow(tx, input.personId, limits, now) }) });
+    await giveExtra({ grantKey: key, personId: input.personId, what: input.what as ExtraKind, amount, endsAt, givenById: admin.id }, now, { again: input.again, startedAt, ...(limits && { canReply: (tx) => replyRoomNow(tx, input.personId, limits, now) }) });
     return;
   }
   await giveMoney(input, { key, amount, endsAt }, admin, now);

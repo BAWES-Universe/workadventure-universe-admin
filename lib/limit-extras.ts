@@ -62,8 +62,7 @@ export class ExtraAlreadyRunning extends Error {
  * figures under another key while that extra still runs is refused too: the answer to the first try was lost and the form opened
  * again, or a second admin gave the same thing. `again` is the admin saying they mean a second one.
  */
-export async function giveExtra(input: { grantKey: string; personId: string; what: ExtraKind; amount: number; endsAt: Date; givenById: string }, now: Date = new Date(), { again = false, canReply }: { again?: boolean; canReply?: (tx: Prisma.TransactionClient) => Promise<boolean> } = {}): Promise<boolean> {
-  const startedAt = Date.now();
+export async function giveExtra(input: { grantKey: string; personId: string; what: ExtraKind; amount: number; endsAt: Date; givenById: string }, now: Date = new Date(), { again = false, canReply, startedAt = Date.now() }: { again?: boolean; canReply?: (tx: Prisma.TransactionClient) => Promise<boolean>; startedAt?: number } = {}): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`limit_extra:${input.personId}`}))`;
     const saved = await tx.limitExtra.findUnique({ where: { grantKey: input.grantKey } });
