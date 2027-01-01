@@ -313,13 +313,15 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
   const ownTop = input.route?.provider === 'universe' ? input.route.own?.topPriceMicros ?? null : null;
   const cost = provider === 'universe' ? (ownTop === null ? null : steps * ownTop) : settings.appUseMicros === null ? priced.listMicros : steps * settings.appUseMicros;
   const eventId = `app:${input.botId}:${input.callId}`;
+  // One moment for the decision and for its words: the month named is the month that stopped it
+  const at = new Date();
   // An App on the person's own key is never stopped by the month's spending stop (decision D4); it is still metered, at the own-sign-in rate
   const recorded = await recordAppUseWithinCap({
     // Per Brick: a call id is only known to be unique for the one that made it, so two Bricks never count as one call
     eventId,
     kind: 'app_use',
     pool: 'chat',
-    occurredAt: new Date(),
+    occurredAt: at,
     personKey: personKeyOf({ personId: input.ownerId }),
     personId: input.ownerId,
     botId: input.botId,
@@ -351,8 +353,8 @@ async function meterUse(input: { botId: string; ownerId: string; toolkit: string
       directCalls: priced.directCalls,
       ...(Object.keys(priced.inner).length > 0 ? { inner: priced.inner } : {}),
     },
-  }, new Date(), { exempt });
-  return { ...recorded, eventId, provider: provider as 'composio' | 'universe', steps };
+  }, at, { exempt });
+  return { ...recorded, eventId, provider: provider as 'composio' | 'universe', steps, at };
 }
 
 /**
@@ -394,7 +396,7 @@ export function appStoppedWords(why: AppStop | 'paused', now: Date = new Date())
 export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
 
 /** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
-const heldWords = (stopped: AppStop | 'busy' | 'paused'): string => (stopped === 'busy' ? APP_BUSY_WORDS : appStoppedWords(stopped));
+const heldWords = (stopped: AppStop | 'busy' | 'paused', at: Date): string => (stopped === 'busy' ? APP_BUSY_WORDS : appStoppedWords(stopped, at));
 
 export type ReadyMadeLinkOutcome =
   | { status: 'done'; answer: LinkAnswer }
@@ -485,7 +487,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
-    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.paused ? 'paused' : written.stopped) };
+    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.paused ? 'paused' : written.stopped, written.at) };
     if (!written.recorded) return { status: 'already_asked' };
   }
   try {
@@ -508,8 +510,8 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
 }
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
-function stoppedAnswer(id: unknown, why: AppStop | 'busy' | 'paused'): LinkAnswer {
-  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
+function stoppedAnswer(id: unknown, why: AppStop | 'busy' | 'paused', at: Date): LinkAnswer {
+  const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why, at) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
 
@@ -654,7 +656,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: appStoppedWords(written.paused ? 'paused' : written.stopped), stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: appStoppedWords(written.paused ? 'paused' : written.stopped, written.at), stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {

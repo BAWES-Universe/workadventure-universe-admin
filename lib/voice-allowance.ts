@@ -9,7 +9,7 @@ import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { checkSpeechCap, type SpeechStop } from '@/lib/speech-cap';
 import { recordLimitStop } from '@/lib/limit-stops';
 import { deviceTurnSettled, lockSpeech, SPEECH_LOCK, speechReserved } from '@/lib/speech-reserved';
-import { extraFor as givenExtraFor } from '@/lib/limit-extras';
+import { extraFor as givenExtraFor, readExtraFor } from '@/lib/limit-extras';
 
 /**
  * Voice replies inside the Universe AI allowance (game #1669), decided by Khalid 29 Oct 2026: a spoken reply comes out of the
@@ -197,7 +197,9 @@ export async function voiceRepliesLeft(botId: string, input: { userId?: unknown;
   const person = await resolveUsagePerson(userId, input.isGuest);
   const guest = !person.personId;
   const personKey = person.personId ? `person:${person.personId}` : `guest:${userId}`;
-  const [usual, extra, more] = await Promise.all([servedVoiceLimits(), extraFor(person, now), moreFor(person, now)]);
+  const [usual, extra] = await Promise.all([servedVoiceLimits(), extraFor(person, now)]);
+  // Read strictly here: this only reports, so a failed read is an error to the caller, never "none left"
+  const more = !person.personId || extra?.noLimit ? 0 : await readExtraFor(person.personId, 'replies', now);
   const served = await servedFor(usual, person, now);
   const { window } = served;
 

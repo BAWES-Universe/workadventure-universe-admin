@@ -327,6 +327,73 @@ run('the People page', () => {
     }
   });
 
+  it('replies too few to get them past what they used leave their ask waiting, and enough answer it', async () => {
+    const own = jest.mocked(repliesPerWindowFor);
+    const usual = own.getMockImplementation()!;
+    own.mockResolvedValue(2);
+    const brick = await prisma.bot.create({ data: { ownerId: lina, name: 'Short brick', createdById: lina, behaviorConfig: {} } });
+    const providerId = `p-${brick.id}`.slice(0, 50);
+    try {
+      await prisma.botsAiProvider.create({ data: { providerId, name: `Server ${brick.id}`, type: 'openai', enabled: true } });
+      await prisma.replyWindow.create({ data: { key: `ua:person:${lina}`, startedAt: new Date(Date.now() - 3_600_000) } });
+      await prisma.botsAiUsage.createMany({ data: Array.from({ length: 4 }, () => ({ botId: brick.id, providerId, talkedUserId: lina, talkedPersonId: lina, talkedGuest: false, keyOwnerId: null })) });
+      await prisma.meterRequest.create({ data: { personId: lina, what: 'replies', createdAt: new Date(now.getTime() - 60_000) } });
+      const open = () => prisma.meterRequest.count({ where: { personId: lina, answeredAt: null } });
+      // Two of their own and one given is three, and four are used
+      await givePersonExtra({ grantKey: randomUUID(), personId: lina, what: 'replies', amount: '1', endsAt: soon }, admin, new Date());
+      expect(await open()).toBe(1);
+      await givePersonExtra({ grantKey: randomUUID(), personId: lina, what: 'replies', amount: '5', endsAt: soon }, admin, new Date());
+      expect(await open()).toBe(0);
+    } finally {
+      own.mockImplementation(usual);
+      await prisma.replyWindow.deleteMany({ where: { key: `ua:person:${lina}` } });
+      await prisma.botsAiUsage.deleteMany({ where: { botId: brick.id } });
+      await prisma.botsAiProvider.deleteMany({ where: { providerId } });
+      await prisma.bot.delete({ where: { id: brick.id } });
+    }
+  });
+
+  it('a person with no limit has a full bar whatever else can’t be read', async () => {
+    await prisma.meterGrant.create({ data: { grantKey: randomUUID(), personId: lina, noLimit: true, startsAt: new Date(Date.now() - 1_000), endsAt: new Date(Date.now() + 86_400_000), givenById: admin.id, settlement: 'gift' } });
+    const broken = jest.spyOn(prisma.limitExtra, 'aggregate').mockRejectedValue(new Error('down'));
+    try {
+      expect((await memberUsage(lina)).chat).toMatchObject({ words: 'plenty' });
+      expect((await memberUsage(lina)).chat.unavailable).toBeUndefined();
+    } finally {
+      broken.mockRestore();
+      await prisma.meterGrant.deleteMany({ where: { personId: lina } });
+    }
+  });
+
+  it.each([
+    ['a picked pair', false],
+    ['a universe’s members', true],
+  ])('shared gift money for %s is said on each of their pages, before and after it starts', async (_who, ofUniverse) => {
+    const [one, two] = ['one', 'two'].map((name) => `people-shared-${name}-${randomUUID()}`);
+    made.push(one, two);
+    for (const id of [one, two]) await prisma.user.create({ data: { id, uuid: id, name: 'Shared', email: `${id}@example.test`, isGuest: false } });
+    const universe = await prisma.universe.create({ data: { slug: `people-${randomUUID()}`, name: 'Shared universe', ownerId: admin.id } });
+    await prisma.universeMember.createMany({ data: [one, two].map((userId) => ({ universeId: universe.id, userId })) });
+    try {
+      const audience = ofUniverse ? { kind: 'universe' as const, universeId: universe.id, mode: 'snapshot' as const } : { kind: 'people' as const, userIds: [one, two] };
+      await createGiftFor({ what: 'gift', audience, scope: 'computers', amountMicros: 3_000_000, shared: true, endsAt: soon, settlement: 'gift', note: null, grantKey: randomUUID() }, issuerFor(admin, true), new Date());
+      const words = async (id: string) => (await personDetail(id, admin.id, new Date()))!.given.map((row) => [row.words, row.endKey]);
+      const extra = async () => (await listPeople('extra', 'Shared', new Date())).people.map((person) => person.id).sort();
+      expect(await words(two)).toEqual([['$3 for computers, shared with others', undefined]]);
+      expect(await extra()).toEqual([one, two].sort());
+      // One of them starts it: there is now a pool in nobody's name
+      await ensureIssued(one, new Date());
+      expect(await prisma.creditLot.count({ where: { subjectKey: { startsWith: 'pool:' }, personId: null } })).toBeGreaterThan(0);
+      for (const id of [one, two]) expect(await words(id)).toEqual([['$3 for computers, shared with others', undefined]]);
+      expect(await extra()).toEqual([one, two].sort());
+    } finally {
+      const programs = (await prisma.grantProgram.findMany({ where: { createdById: admin.id, rules: { some: { share: 'shared' } } }, select: { id: true } })).map((program) => program.id);
+      await prisma.creditLot.deleteMany({ where: { programId: { in: programs } } });
+      await prisma.grantProgram.deleteMany({ where: { id: { in: programs } } });
+      await prisma.universe.delete({ where: { id: universe.id } });
+    }
+  });
+
   it('money that cannot be put in their name is not given, keeps their ask open, and never arrives later', async () => {
     const meter = (rolloutBudgetMicros?: number) => ({ appUseCeilingMicros: 1_000_000, ...(rolloutBudgetMicros !== undefined && { rolloutBudgetMicros }) });
     await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: meter() } });

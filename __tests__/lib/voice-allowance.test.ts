@@ -107,6 +107,11 @@ describe('extra replies given on the People page', () => {
     expect(await checkVoiceAllowance('bot-1', SARA, NOW)).toMatchObject({ allowed: true, left: 19 });
     expect(await voiceRepliesLeft('bot-1', SARA, NOW)).toMatchObject({ left: 20 });
   });
+
+  it('fails the menu’s count when the given replies cannot be read, rather than saying none are left', async () => {
+    db.limitExtra.aggregate.mockRejectedValue(new Error('down'));
+    await expect(voiceRepliesLeft('bot-1', SARA, NOW)).rejects.toThrow('down');
+  });
 });
 
 describe('the numbers', () => {

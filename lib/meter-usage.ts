@@ -90,11 +90,12 @@ export async function chatBar(personId: string, now: Date, extra: RunningExtra |
   const key = `ua:person:${personId}`;
   const row = await prisma.replyWindow.findUnique({ where: { key } });
   const endsAt = row ? new Date(row.startedAt.getTime() + limits.windowHours * 3_600_000) : null;
+  const extraWords = extra ? { multiplier: extra.noLimit ? null : extra.multiplier, noLimit: extra.noLimit, until: extra.endsAt.toISOString() } : undefined;
+  // With no limit the bar is full whatever else was given, so nothing more is read that could fail it
+  if (extra?.noLimit) return { left: 1, words: 'plenty', fullAgainAt: null, extra: extraWords };
   // What the replies check enforces: Limits' number, or a super admin's exception for this person, times any extra running
   const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
   const total = perWindow * (extra?.multiplier ?? 1) + (await readExtraFor(personId, 'replies', now));
-  const extraWords = extra ? { multiplier: extra.noLimit ? null : extra.multiplier, noLimit: extra.noLimit, until: extra.endsAt.toISOString() } : undefined;
-  if (extra?.noLimit) return { left: 1, words: 'plenty', fullAgainAt: null, extra: extraWords };
   // Extra replies count here too: someone whose own number is 0 and was given some has them, and has nothing to ask for
   if (!row || !endsAt || endsAt <= now) return { left: total > 0 ? 1 : 0, words: total > 0 ? 'plenty' : 'out', fullAgainAt: null, replies: { available: total, total, running: false, windowHours: limits.windowHours }, ...(extraWords ? { extra: extraWords } : {}) };
   // Replies Universe AI paid for, from every Brick and bot: a reply a person's own key paid for is nobody's here

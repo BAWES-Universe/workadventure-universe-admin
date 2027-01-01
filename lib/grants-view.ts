@@ -8,6 +8,7 @@
 export type MoneyCategory = 'instant_apps' | 'computers';
 export const MONEY_CATEGORIES: readonly MoneyCategory[] = ['instant_apps', 'computers'];
 export const CATEGORY_NAME: Record<MoneyCategory | 'universe_ai', string> = { universe_ai: 'Universe AI', instant_apps: 'Instant Apps', computers: 'Computers' };
+export const CATEGORY_NAME_AR: typeof CATEGORY_NAME = { universe_ai: 'ذكاء Universe', instant_apps: 'التطبيقات الفورية', computers: 'أجهزة الكمبيوتر' };
 
 /** How often a default or an exception gives: once (when the account starts, or once for existing people), every month (the 1st, UTC) or never. */
 export type Interval = 'once' | 'monthly' | 'none';
@@ -231,14 +232,15 @@ export const giftPill = (gift: Pick<GiftView, 'settlement' | 'billedAt'>): strin
  * "Most credit issued" and "What it can cost us" are three different numbers and stay three rows. A dollar of credit is not a dollar
  * of provider cost, and a group with nothing capping it says plainly that there is no lifetime maximum.
  */
-export function previewRows(request: PreviewRequest, numbers: PreviewNumbers | null): PreviewRow[] {
+export function previewRows(request: PreviewRequest, numbers: PreviewNumbers | null, ar = false): PreviewRow[] {
+  if (ar && request.what === 'default') return defaultRowsAr(request, numbers);
   if (request.what === 'default' && request.interval === 'none') {
     return [['Who gets what', ['Nobody gets ' + CATEGORY_NAME[request.category] + ' credit from the default. Exceptions and gifts still apply. Credit already given stays until it’s used or ends.']]];
   }
   if (!numbers) return [['Who gets what', ['Type an amount to see who gets it and what it can cost.']]];
   const n = numbers;
   const amount = usd(n.amountMicros);
-  const cost: PreviewRow = ['What it can cost us', ['At provider prices, up to what’s used. A dollar of credit is not a dollar of provider cost. Live on Costs.']];
+  const cost: PreviewRow = ['What it can cost us', ['At provider prices, up to what’s used. A dollar of credit is not a dollar of provider cost. Live on Budget.']];
   const rows: PreviewRow[] = [];
   if (request.what === 'default') {
     const own = n.ownRules > 0 ? ` (${plural(n.ownRules, 'person has', 'people have')} their own rules)` : '';
@@ -292,16 +294,50 @@ export function previewRows(request: PreviewRequest, numbers: PreviewNumbers | n
   return rows;
 }
 
+/** A default's three parts in Arabic, as the Limits page shows them. Counts are said after their name, so no noun has to agree with one. */
+function defaultRowsAr(request: Extract<PreviewRequest, { what: 'default' }>, numbers: PreviewNumbers | null): PreviewRow[] {
+  const name = CATEGORY_NAME_AR[request.category];
+  if (request.interval === 'none') return [['من يحصل على ماذا', [`لا أحد يحصل على رصيد ${name} من الافتراضي. تبقى الاستثناءات والهدايا سارية. يبقى الرصيد الممنوح سابقًا حتى يُستخدم أو ينتهي.`]]];
+  if (!numbers) return [['من يحصل على ماذا', ['اكتب مبلغًا لترى من يحصل عليه وكم قد يكلّف.']]];
+  const n = numbers;
+  const amount = usd(n.amountMicros);
+  const own = n.ownRules > 0 ? ` (أشخاص لهم قواعدهم الخاصة: ${n.ownRules.toLocaleString('en')})` : '';
+  const people = { b: `الأشخاص المشمولون: ${n.people.toLocaleString('en')}` };
+  const rows: PreviewRow[] = [];
+  if (request.interval === 'once') {
+    rows.push(['من يحصل على ماذا', [people, `. يحصل كل منهم على ${amount} مرة واحدة، الآن${own}.`, ...(n.laterToo ? [` وكل من يتأهل لاحقًا يحصل على ${amount} مرة واحدة.`] : [])]]);
+    rows.push([
+      'أقصى رصيد يُمنح',
+      n.noLifetimeMax
+        ? [{ b: usd(n.mostNowMicros ?? 0) }, ` الآن، إضافة إلى ${amount} لكل حساب جديد. لا تاريخ انتهاء، فلا حدّ أقصى على المدى. حدّ التسجيل في الحدود يحدّ سرعة نموّه.`]
+        : [{ b: usd(n.mostNowMicros ?? 0) }, ' إجمالًا.'],
+    ]);
+  } else {
+    rows.push(['من يحصل على ماذا', [people, `. يحصل كل منهم على ${amount} ${n.startsOn === 'now' ? 'الآن لبقية هذا الشهر، ثم كل شهر' : 'شهريًا من أول الشهر'}${own}. لا يُرحّل المتبقي.`]]);
+    rows.push(['أقصى رصيد يُمنح', ['حتى ', { b: `${usd(n.mostNowMicros ?? 0)} شهريًا` }, ` لهؤلاء الأشخاص${n.laterToo ? `، إضافة إلى ${amount} شهريًا لكل عضو جديد` : ''}.`]]);
+  }
+  rows.push(['كم قد يكلّفنا', ['بأسعار المزوّد، بقدر ما يُستخدم. دولار الرصيد ليس دولار تكلفة لدى المزوّد. يظهر مباشرة في الميزانية.']]);
+  const funding = fundingRow(n, true);
+  if (funding) rows.push(funding);
+  return rows;
+}
+
 /** The funding line: nothing is given out until the rollout budget is set, and a rule bigger than what is left this month is refused on save. */
-function fundingRow(n: PreviewNumbers): PreviewRow | null {
-  if (n.budget.budgetMicros === null) return ['Funding', ['Nothing is given out until you set the rollout budget in Limits.']];
+function fundingRow(n: PreviewNumbers, ar = false): PreviewRow | null {
+  if (n.budget.budgetMicros === null) return ar ? ['التمويل', ['لا يُمنح شيء حتى تحدد ميزانية «الهدايا والإضافات» في الحدود.']] : ['Funding', ['Nothing is given out until you set the rollout budget in Limits.']];
   // A monthly default that starts on the 1st issues nothing now: its first month comes out of the budget of the month it starts in
   if (n.interval === 'monthly' && n.startsOn !== 'now' && n.firstMonthMicros !== undefined && n.firstMonthMicros !== null) {
     const month = usd(n.firstMonthMicros);
+    if (ar) {
+      return ['التمويل', [n.firstMonthMicros > n.budget.budgetMicros
+        ? `لا يُمنح شيء الآن. في أول الشهر يُمنح ${month} للشهر الأول، وهذا أكثر من ميزانية ${usd(n.budget.budgetMicros)}. ارفع الميزانية في الحدود قبل ذلك.`
+        : `لا يُمنح شيء الآن. يبدأ في أول الشهر: ${month} للشهر الأول، من ميزانية ذلك الشهر (${usd(n.budget.budgetMicros)}).`]];
+    }
     if (n.firstMonthMicros > n.budget.budgetMicros) return ['Funding', [`Nothing is issued now. On the 1st it issues ${month} for the first month, which is more than the ${usd(n.budget.budgetMicros)} rollout budget. Raise the budget in Limits before then.`]];
     return ['Funding', [`Nothing is issued now. Starts on the 1st: ${month} for the first month, from that month’s rollout budget (${usd(n.budget.budgetMicros)}).`]];
   }
   const first = n.interval === 'none' ? 0 : n.issuedNowMicros ?? n.mostNowMicros ?? 0;
+  if (first > n.budget.roomMicros && ar) return ['التمويل', [`هذا أكثر من ${usd(n.budget.roomMicros)} المتبقية في ميزانية هذا الشهر. ارفع الميزانية في الحدود أولًا.`]];
   if (first > n.budget.roomMicros) return ['Funding', [`This is more than the ${usd(n.budget.roomMicros)} left in this month’s rollout budget. Raise the budget in Limits first.`]];
   return null;
 }
@@ -314,10 +350,17 @@ export function clashLine(clash: ClashView): Seg[] {
 }
 
 /** The Universe AI sheet's preview. Replies, not dollars: what each costs us depends on the model and how long the answers are. */
-export function aiPreviewRows(signedIn: number, guest: number, windowHours: number): PreviewRow[] {
+export function aiPreviewRows(signedIn: number, guest: number, windowHours: number, ar = false): PreviewRow[] {
+  if (ar) {
+    return [
+      ['من يحصل على ماذا', ['جميع الأعضاء المسجلين: ', { b: `${signedIn.toLocaleString('en')}` }, ` من الردود، وتتجدد كل ${windowHours.toLocaleString('en')} ساعات. الضيوف: ${guest.toLocaleString('en')}. تبقى الاستثناءات وإضافات 2x أو 5x سارية.`]],
+      ['متى يتغيّر', ['من الفترة التالية لكل شخص. لا تُعاد فترة أحد الحالية، وتبقى الردود المستخدمة محسوبة.']],
+      ['كم قد يكلّفنا', ['بالردود لا بالدولار: تعتمد التكلفة على نموذج الذكاء الاصطناعي وطول الإجابات. يظهر مباشرة في الميزانية.']],
+    ];
+  }
   return [
     ['Who gets what', ['All signed-in members: ', { b: plural(signedIn, 'reply', 'replies') }, ` every ${plural(windowHours, 'hour', 'hours')}. Guests: ${guest.toLocaleString('en')}. Exceptions and 2x or 5x extras still apply.`]],
     ['When it changes', ['From each person’s next window. Nobody’s current window resets, and replies already used stay used.']],
-    ['What it can cost us', ['Replies, not dollars: the cost depends on the AI model and how long the answers are. Live on Costs.']],
+    ['What it can cost us', ['Replies, not dollars: the cost depends on the AI model and how long the answers are. Live on Budget.']],
   ];
 }
