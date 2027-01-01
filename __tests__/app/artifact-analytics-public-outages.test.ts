@@ -13,7 +13,7 @@ jest.mock('@/lib/artifact-analytics/facts', () => ({ recordFact: jest.fn().mockR
 
 const id = '74df9535-52ff-42ca-9031-e0887f84d409';
 const params = Promise.resolve({ id });
-const view = { title: 'hidden title', kind: 'app' as const, version: 3, content: null, makerName: 'nobody@example.test', url: 'https://hidden.example.test/page.html' };
+const view = { title: 'hidden title', kind: 'app' as const, version: 3, content: null, makerName: 'nobody@example.test', byName: null, url: 'https://hidden.example.test/page.html' };
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe.each(['opened', 'preview', 'open_refused'])('public page, artifact_%s', (event) => {

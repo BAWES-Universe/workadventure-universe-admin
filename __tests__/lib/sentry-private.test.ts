@@ -32,6 +32,19 @@ describe('traces', () => {
   });
 });
 
+describe('a decision model’s key', () => {
+  it('is in no trace of the requests it is typed into, and in no event about them', () => {
+    const sampler = tracesSamplerAt(1);
+    const inheritOrSampleWith = (fallback: number) => fallback;
+    for (const path of ['/api/admin/decisions', '/api/admin/decisions/connections', '/api/admin/decisions/voice-check']) {
+      expect(sampler({ name: 'POST ' + path, inheritOrSampleWith })).toBe(0);
+      expect(sampler({ normalizedRequest: { url: 'https://orbit.example' + path }, inheritOrSampleWith })).toBe(0);
+      const event = scrubKeyRequest({ request: { url: 'https://orbit.example' + path, data: '{"key":"SECRET"}', headers: { a: 'b' } } });
+      expect(JSON.stringify(event)).not.toContain('SECRET');
+    }
+  });
+});
+
 describe('errors', () => {
   it('takes the pass out of a text, every time it appears, and keeps the rest', () => {
     expect(withoutPass(ADDRESS)).toBe('https://orbit.example.test/af/[pass]/2/index.html');
@@ -91,6 +104,13 @@ describe('errors', () => {
     const event: { request?: { url?: string }; message: string } = { message: 'boom' };
     expect(scrubPrivateAddress(event)).toBe(event);
     expect(scrubPrivateAddress({ request: {}, transaction: '' })).toEqual({ request: {}, transaction: '' });
+  });
+});
+
+describe('signing in again before linking a device', () => {
+  it('sends an error without the sign-in service’s answer in the address', () => {
+    const event = { request: { url: 'https://orbit.example.test/api/me/devices/confirm/callback?code=abc&state=def', query_string: 'code=abc&state=def' } };
+    expect(JSON.stringify(scrubKeyRequest(event))).not.toContain('abc');
   });
 });
 
