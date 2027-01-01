@@ -168,6 +168,81 @@ describe('Universe AI limits', () => {
     await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guestReplies: 20 } }));
   });
 
+  it('shows how long a Brick waits for someone it is guiding and saves it', async () => {
+    answer();
+    render(<UniverseAiLimits />);
+    expect(await screen.findByText('Seconds a Brick waits for someone it is guiding')).toBeTruthy();
+    expect(screen.getByTestId('limit-guideWaitSeconds').textContent).toContain('30 seconds');
+    fireEvent.click(screen.getByTestId('limit-guideWaitSeconds'));
+    fireEvent.click(await screen.findByRole('radio', { name: /1 minute/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guideWaitSeconds: 60 } }));
+  });
+
+  it('updates the open guide sheet on a language change and keeps the unsaved entry', async () => {
+    const language = jest.spyOn(navigator, 'language', 'get').mockReturnValue('en-US');
+    try {
+      answer();
+      render(<UniverseAiLimits />);
+      fireEvent.click(await screen.findByTestId('limit-guideWaitSeconds'));
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.click(screen.getByRole('radio', { name: 'Other' }));
+      const field = screen.getByRole('textbox') as HTMLInputElement;
+      fireEvent.change(field, { target: { value: '48' } });
+
+      language.mockReturnValue('ar-SA');
+      fireEvent(window, new Event('languagechange'));
+      expect(screen.getByRole('dialog', { name: /عدد الثواني التي ينتظر فيها/ })).toBe(dialog);
+      expect(dialog.textContent).toContain('ينتظر Brick هذه المدة');
+      expect([dialog.lang, dialog.dir]).toEqual(['ar-SA', 'rtl']);
+      expect(screen.getByRole('textbox').getAttribute('aria-label')).toContain('بالثواني');
+      expect(field.value).toBe('48');
+      fireEvent.change(field, { target: { value: '٤٥' } });
+
+      language.mockReturnValue('en-US');
+      fireEvent(window, new Event('languagechange'));
+      expect(screen.getByRole('dialog', { name: /Seconds a Brick waits/ })).toBe(dialog);
+      expect(dialog.textContent).toContain('How long a Brick waits');
+      expect([dialog.lang, dialog.dir]).toEqual(['en-US', 'ltr']);
+      expect(screen.getByRole('textbox')).toBe(field);
+      expect(field.value).toBe('٤٥');
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guideWaitSeconds: 45 } }));
+    } finally {
+      language.mockRestore();
+    }
+  });
+
+  it('shows the guide wait in Arabic, checks its bounds and saves only that limit', async () => {
+    const previous = document.documentElement.lang;
+    document.documentElement.lang = 'ar-SA';
+    try {
+      answer();
+      render(<UniverseAiLimits />);
+      const row = await screen.findByTestId('limit-guideWaitSeconds');
+      expect(row.dir).toBe('rtl');
+      expect(row.textContent).toContain('30 ثانية');
+      fireEvent.click(row);
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog.dir).toBe('rtl');
+      expect(dialog.textContent).toContain('موصى به');
+      expect(dialog.textContent).toContain('دقيقة واحدة');
+      fireEvent.click(screen.getByRole('radio', { name: 'قيمة أخرى' }));
+      const field = screen.getByRole('textbox');
+      const save = screen.getByRole('button', { name: 'حفظ' }) as HTMLButtonElement;
+      fireEvent.change(field, { target: { value: '٦٠١' } });
+      expect(save.disabled).toBe(true);
+      expect(screen.getByRole('alert').textContent).toContain('من 5 إلى 600 ثانية');
+      fireEvent.change(field, { target: { value: '٤٥' } });
+      fireEvent.click(save);
+      await waitFor(() => expect(JSON.parse(String(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')?.[1]?.body))).toEqual({ bricks: { guideWaitSeconds: 45 } }));
+      await waitFor(() => expect(mockAddToast).toHaveBeenCalledWith(expect.objectContaining({ description: 'تم الحفظ' })));
+    } finally {
+      document.documentElement.lang = previous;
+    }
+  });
+
   it('turns media in artifacts off with None (#1510)', async () => {
     answer();
     render(<UniverseAiLimits />);
