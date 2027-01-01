@@ -475,6 +475,20 @@ async function main() {
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
       await prisma.meterRequest.deleteMany({ where: { personId: ownerId } });
 
+      // A job let in a moment before the window was begun counts in that window
+      await prisma.brickWorkCard.updateMany({ data: { heldUntil: null } });
+      const windowKey = 'ua:person:' + ownerId;
+      const begun = new Date(Date.now() + 60_000);
+      const usual = await prisma.replyWindow.findUniqueOrThrow({ where: { key: windowKey } });
+      await prisma.replyWindow.upsert({ where: { key: windowKey }, create: { key: windowKey, startedAt: begun }, update: { startedAt: begun } });
+      const early = await start();
+      await mustPass(model(early));
+      const { admitted } = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: early.id } });
+      assert((admitted as Record<string, string>)['at:1'] >= begun.toISOString(), 'the try counts from the window it was let in under');
+      await mustPass(end(early));
+      await receipt(null);
+      await prisma.replyWindow.update({ where: { key: windowKey }, data: { startedAt: usual.startedAt } });
+
       if (db.kind === 'postgres') {
         const { Client } = await import('pg');
         const holder = new Client({ connectionString: db.url });
@@ -560,6 +574,22 @@ async function main() {
       await receipt('stopped');
       const next = await start();
       await mustFail(model(next));
+      // Only the stopped job's call, still on its way, fills the share: this one waits its turn, with no try used up
+      const waitingCard = await prisma.brickWorkCard.findUniqueOrThrow({ where: { id: next.id } });
+      assert.deepEqual([waitingCard.status, waitingCard.claim, waitingCard.attempts - waitingCard.resumedAfter, waitingCard.heldUntil], ['queued', null, 0, null]);
+      // The worker's own closing word for a run that was turned down changes nothing
+      await mustFail({ op: 'end', id: next.id, claim: next.claim, toId, reason: 'dead_run' });
+      // A job that stopped for usage earlier offers no ask while there may be room in a minute
+      assert.equal((await readWorkRecord(ownerId, held.id))!.usedUp, undefined);
+      assert.equal(await askMoreForWork(ownerId, held.id), false);
+      // Nothing was said of the wait, and the job is handed out again
+      const back = await poll();
+      assert.equal(back.notice, null);
+      assert(back.run);
+      assert.deepEqual([back.run.id, back.run.tries], [next.id, 1]);
+      // Now the share is really spent
+      const oneMore = await prisma.botsAiUsage.create({ data: { botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task' } });
+      await mustFail(model({ id: back.run.id, claim: back.run.claim, toId }));
       await receipt('usage');
       // Only the share for goals and tasks is used up: the ask is for that, so a chat reply does not close it
       assert.equal((await readWorkRecord(ownerId, next.id))!.usedUp?.limit, 'tasks');
@@ -567,6 +597,7 @@ async function main() {
       const { closeRepliesAsk } = await import('@/lib/reply-limits');
       await closeRepliesAsk(ownerId, new Date());
       assert.deepEqual(await askOpen('tasks'), [{ askedByBrickId: fromId }]);
+      await prisma.botsAiUsage.delete({ where: { id: oneMore.id } });
       await prisma.brickWorkCard.update({ where: { id: halted.id }, data: { heldUntil: new Date(0) } });
       const after = await start();
       await mustPass(model(after));

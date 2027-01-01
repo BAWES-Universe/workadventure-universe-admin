@@ -205,10 +205,9 @@ export async function POST(request: NextRequest) {
         const note = place ? null : await db.voiceNoteTurn.findFirst({ where: { scope: 'bot', botId, clientTurnId: replyId }, select: { createdAt: true } });
         const askedAt = place?.askedAt ?? note?.createdAt ?? null;
         if (error === true) {
-          const row = await insert(db, { ...data, countedAt: askedAt });
-          // A reply that failed counts nothing: its place is given back, and kept so a report that follows still finds when it was asked
-          if (place && !place.endedAt) await db.replyPlace.update({ where: placeName, data: { endedAt: new Date() } });
-          return row;
+          // A try that failed counts nothing and leaves the place alone, as the reply may be written again. Its bot server gives the
+          // place back when the turn ends with nothing made
+          return insert(db, { ...data, countedAt: askedAt });
         }
         const first = await db.botsAiUsage.findFirst({ where: { botId, replyId, error: false, again: false }, select: { reportKey: true, countedAt: true } });
         // A further call of a reply already counted is written for what it cost, and is not counted again

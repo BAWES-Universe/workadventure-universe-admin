@@ -148,11 +148,50 @@ run('a reply holds its place while it is being made', () => {
     expect(await livePlacesOf(who)).toBe(1);
   });
 
+  /** Someone with no window running yet, so the first ask begins it. */
+  async function newcomer(name: string) {
+    const who = await person(name);
+    await prisma.replyWindow.delete({ where: { key: `ua:person:${who.id}` } });
+    return who;
+  }
+  const windowOf = async (who: Person) => (await prisma.replyWindow.findUniqueOrThrow({ where: { key: `ua:person:${who.id}` } })).startedAt;
+
+  it('counts a reply asked a moment before another one began the window', async () => {
+    const who = await newcomer('rpmoment');
+    expect(await allowed(who, '$later', at(2 * MIN + 5))).toBe(true);
+    expect(await allowed(who, '$earlier', at(2 * MIN))).toBe(true);
+    await report(who, { replyId: '$later' });
+    await report(who, { replyId: '$earlier' });
+    expect(await counted(who, await windowOf(who))).toBe(2);
+  });
+
+  it('lets no more than the limit in of forty messages that begin a window together', async () => {
+    const who = await newcomer('rpforty');
+    const answers = await Promise.all(Array.from({ length: 40 }, (_, index) => ask(who, `$f${index}`, at(2 * MIN + 40 - index))));
+    const letIn = answers.flatMap((one, index) => (one.allowed ? [`$f${index}`] : []));
+    expect(letIn).toHaveLength(30);
+    for (const replyId of letIn) await report(who, { replyId });
+    expect(await counted(who, await windowOf(who))).toBe(30);
+  });
+
+  it('keeps the place of a reply whose first try failed, for the next try', async () => {
+    const who = await person('rpsecondtry');
+    await used(who, 29);
+    expect(await allowed(who, '$retried')).toBe(true);
+    await report(who, { replyId: '$retried', error: true });
+    expect(await allowed(who, '$other')).toBe(false);
+    await report(who, { replyId: '$retried' });
+    expect(await allowed(who, '$other')).toBe(false);
+    expect(await counted(who)).toBe(30);
+  });
+
   it('gives a place back once when a reply fails, is given up, or its server is gone', async () => {
     const who = await person('rpback');
     await used(who, 29);
     expect(await allowed(who, '$fails')).toBe(true);
+    // The turn ends with nothing made: the failed report, then its bot server gives the place back
     await report(who, { replyId: '$fails', error: true });
+    await givePlacesBack([{ botId: who.brickId, replyId: '$fails' }]);
     expect(await allowed(who, '$stops')).toBe(true);
     const ended = await placesRoute(new NextRequest('http://orbit/api/bots/reply-places', { method: 'POST', body: JSON.stringify({ ended: [{ botId: who.brickId, replyId: '$stops' }] }) }));
     expect(ended.status).toBe(200);
@@ -305,6 +344,20 @@ run('a reply holds its place while it is being made', () => {
       await prisma.botsAiUsage.deleteMany({ where: { id: (await prisma.botsAiUsage.findFirstOrThrow({ where: { talkedPersonId: who.id, channel: 'dm' } })).id } });
       const second = await claim(at(HOUR + 4 * MIN), ...items);
       expect(second.runs.map((one) => one.itemId)).toEqual(items.filter((id) => id !== first.runs[0].itemId));
+    });
+
+    it('counts a look let in a moment before the window was begun in that window', async () => {
+      const who = await person('rpearlylook');
+      const item = await watch(who, 'Flight');
+      const key = `ua:person:${who.id}`;
+      const countedAt = async (runId: string) => (await prisma.brickItemRun.findUniqueOrThrow({ where: { id: runId } })).countedAt!.getTime();
+      // A message that came a few milliseconds later has already begun the window
+      await prisma.replyWindow.update({ where: { key }, data: { startedAt: at(HOUR + MIN + 5) } });
+      const [look] = (await claim(at(HOUR + MIN), item)).runs;
+      expect(await countedAt(look.runId)).toBeGreaterThanOrEqual(at(HOUR + MIN + 5).getTime());
+      await prisma.replyWindow.update({ where: { key }, data: { startedAt: at(HOUR + 2 * MIN + 5) } });
+      expect(await checkRun(look.runId, look.attempt, at(HOUR + 2 * MIN), 'universe')).toEqual({ ok: true });
+      expect(await countedAt(look.runId)).toBeGreaterThanOrEqual(at(HOUR + 2 * MIN + 5).getTime());
     });
 
     it('counts every step of a look in the window the look was let in, and holds nothing in the new one', async () => {

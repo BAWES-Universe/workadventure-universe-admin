@@ -1251,6 +1251,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         // Who pays may have changed since it was first handed out (the own key went Down). One not yet said asks the model again, so
         // it is checked like a new one; one already said is only reported, and is handed out as it is.
         let { universeAi, universeAttempt } = run;
+        let countedAt = now;
         if (!run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
           const onUniverse = await paidByUniverse(tx, bot);
@@ -1272,13 +1273,14 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
               }
               return null;
             }
-            await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+            const since = await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+            if (since > countedAt) countedAt = since;
             universeAttempt = run.attempts + 1;
           }
           // Once a run has used Universe AI it stays counted, whoever pays for a later try
           universeAi = universeAi || onUniverse;
         }
-        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease, universeAi, universeAttempt, countedAt: now }, include: RUN_INCLUDE });
+        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease, universeAi, universeAttempt, countedAt }, include: RUN_INCLUDE });
       });
       if (again && 'notice' in again) failed.push(again.notice);
       else if (again) out.push(claimedOf(again));
@@ -1332,7 +1334,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         }
         // It is the person's run now. The item's own time, held wait and state are not touched: it was extra.
         const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse, universeAttempt: onUniverse ? 1 : null, countedAt: now }, include: RUN_INCLUDE });
-        if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+        if (onUniverse) await countInWindow(tx, item.ownerId, id, roomSettings.windowHours, now);
         return handed;
       });
       if (claimed) {
@@ -1558,7 +1560,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           if (!made.length) return null;
           // A run on Universe AI is the person's first use of the window when none is running, exactly as their first chat reply is: it
           // starts the window, so what goals and tasks use is counted in it and held against their share, never left outside any window
-          if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+          if (onUniverse) await countInWindow(tx, item.ownerId, made[0].id, roomSettings.windowHours, now);
           return tx.brickItemRun.findUniqueOrThrow({ where: { id: made[0].id }, include: RUN_INCLUDE });
         });
       } catch (error) {
@@ -1765,6 +1767,12 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
   return { ok: true };
 }
 
+/** A run counts from when it was let in, and never from before the window it was let in under, which a message a moment later may have begun. */
+async function countInWindow(tx: Tx, ownerId: string, runId: string, windowHours: number, now: Date): Promise<void> {
+  const since = await windowStart(`ua:person:${ownerId}`, windowHours, now, tx);
+  if (since > now) await tx.brickItemRun.update({ where: { id: runId }, data: { countedAt: since } });
+}
+
 /** How soon an item whose run could not be admitted late is looked at again. */
 const LATE_ADMISSION_RETRY = 5 * MINUTE;
 
@@ -1797,7 +1805,7 @@ async function admitOnUniverse(runId: string, attempt: number, item: { id: strin
     const today = run.universeAi ? 0 : await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
     if (room.ok && today < limits.runsPerDay) {
       await tx.brickItemRun.update({ where: { id: runId }, data: { universeAi: true, universeAttempt: attempt, checkedAttempt: attempt, countedAt: now } });
-      await windowStart(`ua:person:${item.ownerId}`, settings.windowHours, now, tx);
+      await countInWindow(tx, item.ownerId, runId, settings.windowHours, now);
       return { ok: true as const };
     }
     // A first try that never paid for a step is not one of the runs a day

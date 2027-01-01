@@ -302,10 +302,13 @@ async function holdPlace(
     if (await tx.botsAiUsage.findFirst({ where: { botId, replyId, error: false, greeting: false, imageRead: false }, select: { id: true } })) return null;
     // A note's reply was asked for when the note was reserved
     const note = await tx.voiceNoteTurn.findFirst({ where: { scope: 'bot', botId, clientTurnId: replyId, personKey, released: false }, select: { createdAt: true } });
-    const askedAt = note && note.createdAt.getTime() > now.getTime() - ON_THE_WAY_MS ? note.createdAt : now;
+    const noteAskedAt = note && note.createdAt.getTime() > now.getTime() - ON_THE_WAY_MS ? note.createdAt : null;
+    // A typed reply is never dated before a window it was just checked in: a message asked a moment later may have begun it first
+    let typedAskedAt = now;
     let onlyOnTheWay: { check: Check; resetsAt: Date; waiting: true } | null = null;
     for (const check of checks) {
       const since = await windowStart(check.key, check.hours, now, tx);
+      if (since > typedAskedAt) typedAskedAt = since;
       const usage = check.where(since);
       // What is on its way is read first, then what is used: one finished in between is counted twice at worst, never missed
       const onTheWay = (await notesOnTheWay(tx, { pending: check.pending, usage }, now, since, name)) + (await placesOnTheWay(tx, check.pending, since, now, name));
@@ -315,7 +318,7 @@ async function holdPlace(
       if (used + onTheWay >= check.limit) onlyOnTheWay ??= { check, resetsAt, waiting: true };
     }
     if (onlyOnTheWay) return onlyOnTheWay;
-    const held = { personKey, guest, source, askedAt, renewedAt: now, endedAt: null };
+    const held = { personKey, guest, source, askedAt: noteAskedAt ?? typedAskedAt, renewedAt: now, endedAt: null };
     await tx.replyPlace.upsert({ where: { botId_replyId: name }, create: { ...name, ...held }, update: held });
     return null;
   }, SPEECH_LOCK);
