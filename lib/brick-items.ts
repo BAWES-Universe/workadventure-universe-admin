@@ -129,6 +129,8 @@ export const itemActionSchema = z
   })
   .strict();
 
+export type WaitsForWord = { account: string; key: string; once?: true };
+
 export interface ItemView {
   id: string;
   brickId: string;
@@ -161,9 +163,10 @@ export interface ItemView {
   noUsage?: true;
   /**
    * It waits for their word: the Brick is on an AI account of their own that they have not said go on for. `account` is its name on the
-   * card, and `key` goes back with "Go on" so the word is for that account.
+   * card, and `key` goes back with their word so it is for that account. `once` marks a task that runs only one time: any other keeps
+   * running on that account after their word, and its button says so.
    */
-  goOn?: { account: string; key: string };
+  goOn?: WaitsForWord;
   /** The one question this goal has open for its person (close it, keep going, change it), or null. */
   asking: GoalAsk | null;
   createdAt: string;
@@ -261,13 +264,17 @@ export async function ownAccountOf(bot: { aiProviderRef: string | null; ownerId:
   return { account: kind?.group === 'hosted' ? kind.label : own.name, key };
 }
 
+/** The word a waiting item asks for. A goal is never a one-off: it lasts until its owner says it is done. */
+export const wordFor = (own: WaitsForWord, item: { kind: string; cadence: unknown }): WaitsForWord =>
+  item.kind !== 'goal' && readCadence(item.cadence)?.type === 'once' ? { ...own, once: true } : own;
+
 /** The items as their owner sees them: one that waits for their word on an AI account of their own says which. */
 async function viewsForOwner(botId: string, rows: ItemRow[]): Promise<ItemView[]> {
   const waits = (row: ItemRow) => row.state === 'on' && row.heldSince !== null;
   const bot = rows.some(waits) ? await prisma.bot.findUnique({ where: { id: botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } }) : null;
   const own = bot ? await ownAccountOf(bot) : null;
   if (!own) return rows.map(viewOf);
-  return rows.map((row) => ({ ...viewOf(row), ...(waits(row) && row.heldGoOnRef !== own.key ? { goOn: own } : {}) }));
+  return rows.map((row) => ({ ...viewOf(row), ...(waits(row) && row.heldGoOnRef !== own.key ? { goOn: wordFor(own, row) } : {}) }));
 }
 
 /** The owner's items for one of their Bricks, the ones still wanted (not deleted), the soonest due first. */
@@ -1036,10 +1043,10 @@ export interface HeldNotice {
   /** A goal's own line on how far it got, as its Brick wrote it: the card says it before when it goes on. */
   status?: string;
   /**
-   * The time the last notice named has passed and it still waits. `message`: said once more. `card`: no new message, only the card
-   * already in the chat (`eventId`) takes the new time.
+   * The time the last notice named has passed and it still waits: no new message, only the card already in the chat (`eventId`)
+   * takes the new time.
    */
-  again?: 'message' | 'card';
+  again?: 'card';
   eventId?: string;
   /**
    * The one message this notice goes out in: the notices handed out together share it, and a notice handed out again keeps it. So when
@@ -1061,9 +1068,9 @@ export interface HeldFacts {
   eligibleAt: string;
 }
 
-/** What a wait already told `times` times is now: said once more, then only its card changes. */
+/** What a wait already told is now: only its card changes. With no card to change, nothing is said. */
 const againOf = (times: number, eventId: string | null): Pick<HeldNotice, 'again' | 'eventId'> =>
-  times === 0 ? {} : times === 1 || !eventId ? { again: 'message' } : { again: 'card', eventId };
+  times === 0 || !eventId ? {} : { again: 'card', eventId };
 
 /** The runs a day that count for a person, the same rows a claim counts. */
 export const countedDayRuns = (ownerId: string, now: Date) => ({ ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId, kind: { not: 'reminder' } } });
@@ -1358,15 +1365,15 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     const turned = item.heldSince !== null && item.heldNoUsage !== noUsage;
     const since = turned ? now : (item.heldSince ?? now);
     const times = turned ? 0 : item.heldTimes;
-    // The time that was said has passed and it still waits: said once more, and after that only the card in the chat is changed
-    const again = !noUsage && !turned && item.heldToldAt !== null && times > 0 && (times === 1 || !!item.heldEventId) && !!item.heldToldUntil && item.heldToldUntil <= now;
+    // The time that was said has passed and it still waits: only the card in the chat is changed
+    const again = !noUsage && !turned && item.heldToldAt !== null && times > 0 && !!item.heldEventId && !!item.heldToldUntil && item.heldToldUntil <= now;
     const fresh = turned || again;
     const toldAt = fresh ? null : item.heldToldAt;
     const noticeAt = fresh ? null : item.heldNoticeAt;
     // Words for "none" need a bot server that has them: until one asks, the notice stays owed
     const owed = (!noUsage || accepts.noUsageNotice) && toldAt === null && (noticeAt === null || noticeAt.getTime() <= now.getTime() - noticeRetry);
     const told = againOf(times, item.heldEventId);
-    // Kept from the first time it was handed out; a new telling (a new wait, or said once more) is a new message
+    // Kept from the first time it was handed out; a new telling (a new wait, or a card to change) is its own delivery
     const delivery = (!fresh && item.heldDelivery) || deliveryFor(JSON.stringify([item.botId, item.ownerId, noUsage ? item.id : '', told.again ?? '', told.eventId ?? '']));
     // Stopped while the Brick is already set to its owner's own key (it is Down and Universe AI stands in): it goes on once the key works
     const bot = await tx.bot.findUnique({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true } });
