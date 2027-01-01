@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import { brickCalled } from '@/lib/artifact-labels';
 import type { Words } from './words';
 
 export type Item = {
@@ -18,11 +19,12 @@ export const key = (item: Pick<Item, 'kind' | 'subjectId'>) => item.kind + ':' +
 /** The person with the Brick that made it, or whichever of the two may be named. A template is credited to its maker alone. */
 export function creditLine(w: Words, item: Item) {
   if (item.kind === 'brick_template') return item.makerName;
-  if (item.makerName && item.brickName) {
-    const { makerName, brickName } = item;
-    return w.withBrick.replace('{person}', () => makerName).replace('{brick}', () => brickName);
+  const brick = item.brickName ? brickCalled(item.brickName) : null;
+  if (item.makerName && brick) {
+    const { makerName } = item;
+    return w.withBrick.replace('{person}', () => makerName).replace('{brick}', () => brick);
   }
-  return item.makerName ?? item.brickName ?? null;
+  return item.makerName ?? brick;
 }
 
 export function Cover({ item, className = '' }: { item: Pick<Item, 'title' | 'kind' | 'artifactKind' | 'pictures'>; className?: string; titled?: boolean }) {

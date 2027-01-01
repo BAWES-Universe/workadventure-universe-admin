@@ -44,6 +44,8 @@ function sameDecision(a: Verdict, b: Verdict) {
 }
 
 function outcomeOf(verdict: Verdict): CheckOutcome {
+  // A doubt is no finding (the page was only partly read, or the model could not say): the maker is never told it broke a rule
+  if (verdict.kind === 'not_listed' && verdict.reasonCode === 'doubt') return { kind: 'cant_verify', reason: 'coverage_missing' };
   if (verdict.kind === 'not_listed') {
     return { kind: 'needs_changes', reason: isNeedsChangesReason(verdict.reasonCode) ? verdict.reasonCode : 'policy' };
   }
