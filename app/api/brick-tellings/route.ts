@@ -51,7 +51,7 @@ export async function POST(request: NextRequest) {
   try {
     const parsed = toldSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return NextResponse.json({ error: 'Invalid input data' }, { status: 400 });
-    const kept = await keepTelling(parsed.data.id, parsed.data.outcome === 'said' ? { said: true } : { said: false, why: parsed.data.why ?? 'refused' });
+    const kept = await keepTelling(parsed.data.id, parsed.data.outcome === 'said' ? { said: true } : { said: false, why: parsed.data.why || 'refused' });
     return kept ? NextResponse.json({ ok: true }) : NextResponse.json({ error: 'Not found' }, { status: 404 });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'brick-tellings' } });

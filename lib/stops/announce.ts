@@ -136,7 +136,11 @@ async function announce(now: Date, tx: Prisma.TransactionClient): Promise<void> 
     });
     for (const { userId, ar } of admins) {
       const { text, buttons } = stopWords(localizeStop(stop, ar), ar);
-      await tellPerson({ userId, key: tellingKey(stop.key, said), text, card: { buttons } }, tx);
+      const key = tellingKey(stop.key, said);
+      // A stop can go back to what it was (one more action rests, then proves itself). What was taken back before it was said is to be
+      // said after all, as the same notice; what was said already is not said twice
+      await tx.brickTelling.updateMany({ where: { userId, key, saidAt: null, failedWhy: 'stale' }, data: { failedWhy: null, text, card: { buttons: buttons.slice(0, 2) } as unknown as Prisma.InputJsonValue } });
+      await tellPerson({ userId, key, text, card: { buttons } }, tx);
     }
     // A price stop comes back only after the prices were read and none is higher, so it needs no proof after that
     next[stop.key] = { ...said, byHand: stop.action === 'start-again' || stop.why === 'price_drift' || stop.why === 'price_over_top' };

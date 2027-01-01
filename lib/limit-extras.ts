@@ -62,7 +62,7 @@ export class ExtraAlreadyRunning extends Error {
  * figures under another key while that extra still runs is refused too: the answer to the first try was lost and the form opened
  * again, or a second admin gave the same thing. `again` is the admin saying they mean a second one.
  */
-export async function giveExtra(input: { grantKey: string; personId: string; what: ExtraKind; amount: number; endsAt: Date; givenById: string }, now: Date = new Date(), { again = false }: { again?: boolean } = {}): Promise<boolean> {
+export async function giveExtra(input: { grantKey: string; personId: string; what: ExtraKind; amount: number; endsAt: Date; givenById: string }, now: Date = new Date(), { again = false, canReply }: { again?: boolean; canReply?: (tx: Prisma.TransactionClient) => Promise<boolean> } = {}): Promise<boolean> {
   const startedAt = Date.now();
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`limit_extra:${input.personId}`}))`;
@@ -74,8 +74,9 @@ export async function giveExtra(input: { grantKey: string; personId: string; wha
     const same = !again && (await tx.limitExtra.findFirst({ where: { personId: input.personId, what: input.what, amount: BigInt(input.amount), endsAt: input.endsAt, endedAt: null }, select: { grantKey: true } }));
     if (same) throw new ExtraAlreadyRunning();
     await tx.limitExtra.create({ data: { ...input, amount: BigInt(input.amount), startsAt: now } });
-    // More replies is what an ask for replies asked for: answered in the same save
-    if (input.what === 'replies') {
+    // More replies is what an ask for replies asked for: answered in the same save, when they can now reply. Too little to get
+    // them past what this window already used leaves the ask waiting
+    if (input.what === 'replies' && (!canReply || (await canReply(tx)))) {
       // The time now that asks are held still: one saved while this was on its way is answered too
       await lockRequests(tx, input.personId, 'replies');
       const answering = new Date(now.getTime() + (Date.now() - startedAt));

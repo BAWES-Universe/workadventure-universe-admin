@@ -29,6 +29,13 @@ import { saveComposioBilling } from '@/lib/composio-billing';
 import { createBrick } from '@/lib/brick-create';
 import { forgetGitHubApp, saveGitHubApp } from '@/lib/github/app';
 import { encryptApiKey } from '@/lib/encryption';
+import { recordLimitStop } from '@/lib/limit-stops';
+
+// The real one, watched, so one test can let the month turn while a stop is being kept
+jest.mock('@/lib/limit-stops', () => {
+  const actual = jest.requireActual('@/lib/limit-stops');
+  return { ...actual, recordLimitStop: jest.fn(actual.recordLimitStop) };
+});
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 const tag = randomUUID().slice(0, 8);
@@ -913,6 +920,27 @@ run('ready-made apps through the adapter, in a real database', () => {
         expect(await held.json()).toEqual({ ok: false, data: { error: expect.stringMatching(/^Your App allowance for \w+ is used up\. It comes back on 1 \w+\. Nothing was done\./), stopped: true } });
         expect(adapter.use).toHaveBeenCalledTimes(2);
         expect(await paidUses()).toBe(2);
+      });
+    });
+
+    it('names the month that stopped it, even when the month turns before the words are written', async () => {
+      const { adapter, serverId } = await connectedAndGranted();
+      await withLimits({ appUseCeilingMicros: 1_000_000, appUseMemberCeilingMicros: 300 }, async () => {
+        jest.useFakeTimers({ now: new Date('2027-01-31T23:59:59.000Z'), doNotFake: ['hrtime', 'nextTick', 'performance', 'queueMicrotask', 'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+        const recorded = jest.mocked(recordLimitStop);
+        const write = recorded.getMockImplementation()!;
+        recorded.mockClear();
+        recorded.mockImplementationOnce(async (...args) => {
+          await write(...args);
+          jest.setSystemTime(new Date('2027-02-01T00:00:01.000Z'));
+        });
+        try {
+          expect(await (await useIt({ serverId })).json()).toMatchObject({ data: { stopped: true, error: expect.stringContaining('Your App allowance for January is used up. It comes back on 1 February.') } });
+          expect(recorded).toHaveBeenCalled();
+          expect(adapter.use).not.toHaveBeenCalled();
+        } finally {
+          jest.useRealTimers();
+        }
       });
     });
 

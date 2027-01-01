@@ -7,7 +7,7 @@ import { getComputerProvider } from '@/lib/computer-provider';
 import { giveBackOverview } from '@/lib/computer-fault-ops';
 import { heldInstantTools, heldWaitMinutes } from '@/lib/instant/held';
 import { instantPauseNow, instantRetryAt } from '@/lib/instant/recover';
-import { getInstantLimits, getInstantPause, type InstantPause } from '@/lib/instant/state';
+import { getInstantLimits, getInstantPause } from '@/lib/instant/state';
 import { instantActionName, instantAppOf } from '@/lib/instant/values';
 import { peopleStopped, type StopKey } from '@/lib/stops/noticed';
 import { codeJobPauseNow, codeJobRetryAt, getCodeJobPause } from '@/lib/workbench/state';
@@ -235,21 +235,6 @@ export function localizeStop(stop: Reading, ar: boolean): Stop {
   };
 }
 
-async function failureCounts(pause: InstantPause): Promise<Reading['failures']> {
-  const at = pause.at ? new Date(pause.at) : new Date();
-  const { pauseWindowMinutes } = await getInstantLimits();
-  const finishedAt = { gte: new Date(at.getTime() - pauseWindowMinutes * 60_000), lte: at };
-  const valid = { finishedAt, OR: [{ reason: null }, { reason: { not: 'invalid_request' } }] };
-  const [done, failed] = await Promise.all([
-    prisma.instantRun.count({ where: { state: { in: ['succeeded', 'failed'] }, ...valid } }),
-    prisma.instantRun.groupBy({ by: ['toolkit'], where: { state: 'failed', ...valid }, _count: { _all: true } }),
-  ]);
-  const count = failed.reduce((sum, row) => sum + row._count._all, 0);
-  if (!count) return undefined;
-  const most = failed.sort((a, b) => b._count._all - a._count._all)[0];
-  return { count, total: Math.max(done, count), app: instantAppOf(most.toolkit)?.name ?? most.toolkit };
-}
-
 async function instantStop(now: Date): Promise<Reading | null> {
   const pause = await instantPauseNow(now);
   if (!pause.paused) {
@@ -266,7 +251,7 @@ async function instantStop(now: Date): Promise<Reading | null> {
   const self = pause.reason !== 'manual' && pause.reason !== 'unreadable';
   return {
     key: 'instant', why: pause.reason ?? 'unknown', since, people: await peopleStopped('instant', since),
-    ...(pause.reason === 'failure_rate' ? { failures: await failureCounts(pause) } : {}),
+    ...(pause.failures ? { failures: { count: pause.failures.count, total: pause.failures.total, app: instantAppOf(pause.failures.toolkit)?.name ?? pause.failures.toolkit } } : {}),
     ...(pause.reason === 'provider_empty' ? { everyMinutes: limits.emptyRetryMinutes } : {}),
     ...(pause.reason === 'price_over_top' && Object.keys(await heldInstantTools(now)).length > 1 ? { second: true } : {}),
     retryAt: self ? instantRetryAt(pause, limits) : null, action: pause.reason === 'unreadable' ? null : pause.reason === 'manual' ? 'start-again' : 'try-again',
@@ -368,7 +353,11 @@ export async function readOverview(now: Date = new Date(), today: Date | null = 
   };
   results.forEach((result, i) => {
     if (result.status === 'rejected') failed(nameOf(SOURCES[i].key, ar), result.reason);
-    else if (result.value) stops.push(localizeStop(result.value, ar));
+    else if (result.value) {
+      stops.push(localizeStop(result.value, ar));
+      // A stop that could not be read still shows (nothing runs), but that check did not answer
+      if (result.value.why === 'unreadable') missing.add(nameOf(SOURCES[i].key, ar));
+    }
   });
 
   const set = [getComputerProvider() ? nameOf('computers', ar) : null, getAdapter()?.instant ? nameOf('instant', ar) : null].filter((name): name is string => name !== null);

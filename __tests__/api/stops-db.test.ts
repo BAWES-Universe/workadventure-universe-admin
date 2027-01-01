@@ -26,7 +26,8 @@ import { tellPerson, tellingState, tellingsToSay } from '@/lib/brick-tell';
 import { clearInstantHold, heldInstantTools, holdInstantTool } from '@/lib/instant/held';
 import { INSTANT_PRICE_VERSION, instantCallFeeMicros, instantListedPrices } from '@/lib/instant/values';
 import { createBrick } from '@/lib/brick-create';
-import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
+import { claimInstantRetry, getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
+import { evaluatePause } from '@/lib/instant/executor';
 import { readOverview, readStops, readWorking } from '@/lib/stops';
 import { announceStops } from '@/lib/stops/announce';
 import { noteStopped } from '@/lib/stops/noticed';
@@ -511,6 +512,99 @@ run('what stopped, and what an admin’s Brick tells them', () => {
     await prisma.$transaction((tx) => clearInstantHold(tx, { toolSlug: 'TAVILY_SEARCH', sentAt: later(1) }));
     await announceStops();
     expect((await tellings()).map((row) => row.text).pop()).toBe('The App action that was resting is offered again.');
+  });
+
+  it('a rest begins when it is saved, so a run that went out before that never ends it', async () => {
+    // The sweep's own time is from when it began: minutes before the rest is written
+    await overran('TAVILY_SEARCH', later(-10), later(-5));
+    await prisma.$transaction((tx) => clearInstantHold(tx, { toolSlug: 'TAVILY_SEARCH', sentAt: later(-1) }));
+    expect(await resting()).toEqual(['TAVILY_SEARCH']);
+  });
+
+  it('an old look never ends a newer, longer rest', async () => {
+    await overran('TAVILY_SEARCH');
+    const real = prisma.appSetting.findUnique.bind(prisma.appSetting);
+    let renewed = false;
+    // Between this look reading the rest and claiming it (it reads the limits there), another run costs too much: a week's wait begins
+    const slow = jest.spyOn(prisma.appSetting, 'findUnique').mockImplementation(((args: Parameters<typeof real>[0]) => {
+      if (args.where.key !== 'instant-limits' || renewed) return real(args);
+      renewed = true;
+      return overran('TAVILY_SEARCH', later(DAY + 2)).then(() => real(args));
+    }) as unknown as typeof prisma.appSetting.findUnique);
+    try {
+      await resting(later(DAY + 1));
+    } finally {
+      slow.mockRestore();
+    }
+    expect(renewed).toBe(true);
+    expect(await resting(later(DAY + 3))).toEqual(['TAVILY_SEARCH']);
+  });
+
+  it.each([['manual'], ['failure_rate']])('only a stop that comes back by itself has a next try (%s)', async (reason) => {
+    await pauseInstant(reason);
+    const { GET } = await import('@/app/api/admin/instant/route');
+    const answer = await (await GET(request('/api/admin/instant'))).json();
+    expect(answer.pause.retryAt === null).toBe(reason === 'manual');
+  });
+
+  it('an empty reason for not saying a notice is kept as refused', async () => {
+    await tellPerson({ userId: boss, key: 'empty-why', text: 'Hello.' });
+    const [row] = await tellings();
+    await tellingsPost(request('/api/brick-tellings', { method: 'POST', token: TOKEN, body: { id: row.id, outcome: 'undeliverable', why: '' } }));
+    expect(await tellingState(boss, 'empty-why')).toBe('could-not');
+    expect((await tellings())[0].failedWhy).toBe('refused');
+  });
+
+  it.each([['not yet said', false], ['already said', true]])('the same rest again is told once: %s', async (_name, said) => {
+    const waiting = async () => (await tellings()).filter((row) => !row.saidAt && !row.failedWhy).map((row) => row.text);
+    await overran('TAVILY_SEARCH');
+    await announceStops();
+    if (said) await prisma.brickTelling.updateMany({ where: { userId: boss }, data: { saidAt: new Date() } });
+    // A second action rests, then proves itself: the stop is the first one again
+    await overran('EXA_SEARCH');
+    await announceStops();
+    await prisma.$transaction((tx) => clearInstantHold(tx, { toolSlug: 'EXA_SEARCH', sentAt: later(1) }));
+    await announceStops();
+    expect(await waiting()).toEqual(said ? [] : [expect.stringContaining('Tavily search is resting.')]);
+  });
+
+  it('a failure stop’s card counts the runs that caused it', async () => {
+    await saveInstantLimits({ pauseFailureRateBps: 5_000, pauseMinRuns: 2 }, 'admin');
+    const ran = (state: 'succeeded' | 'failed', finishedAt: Date, detail?: { old: true }) => prisma.instantRun.create({ data: {
+      runKey: randomUUID(), botId: brick, personId: boss, toolSlug: 'EXA_SEARCH', toolkit: 'exa', argsHash: 'x', priceVersion: INSTANT_PRICE_VERSION,
+      topMicros: 7_600, holdMicros: 7_600, providerUserId: boss, state, sentAt: finishedAt, finishedAt, detail,
+    } });
+    // Failed before the last restart: looked at already
+    await ran('failed', later(-5));
+    await pauseInstant('provider_empty');
+    await resumeInstant(boss);
+    await ran('succeeded', new Date());
+    await ran('failed', new Date());
+    await ran('failed', new Date());
+    // Closed for its age: not one of today's runs
+    await ran('failed', new Date(), { old: true });
+    expect(await evaluatePause(later(1))).toBe(true);
+    const cause = '2 of 3 runs failed, most of them Exa. Universe stopped sending work.';
+    expect((await readStops())[0].cause).toBe(cause);
+    // A try that does not lift it keeps the counts
+    await claimInstantRetry(await getInstantPause(), new Date(), 30);
+    expect((await readStops())[0].cause).toBe(cause);
+  });
+
+  it('a stop that cannot be read is named as missing, and its card stays', async () => {
+    const before = later(-10);
+    await readOverview(before);
+    const real = prisma.appSetting.findUnique.bind(prisma.appSetting);
+    const broken = jest.spyOn(prisma.appSetting, 'findUnique').mockImplementation(((args: Parameters<typeof real>[0]) =>
+      args.where.key === 'instant-state' ? Promise.reject(new Error('down')) : real(args)) as unknown as typeof prisma.appSetting.findUnique);
+    let overview;
+    try {
+      overview = await readOverview();
+    } finally {
+      broken.mockRestore();
+    }
+    expect(overview).toMatchObject({ missing: ['Instant Apps'], lastFullAt: before.toISOString() });
+    expect(overview.stops).toMatchObject([{ key: 'instant', why: 'unreadable' }]);
   });
 
   it('withdraws what was not said when only the check had failed, and claims no recovery', async () => {

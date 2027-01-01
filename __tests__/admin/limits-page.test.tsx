@@ -108,6 +108,36 @@ describe('Limits page', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ body: JSON.stringify({ speechCeilingSeconds: 5400 }) })));
   });
 
+  it('refuses a small negative figure instead of rounding it to nothing', async () => {
+    render(<LimitsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change Voice: Set to 0' }));
+    const sheet = await screen.findByRole('dialog');
+    fireEvent.change(within(sheet).getByRole('textbox', { name: 'Voice, everyone together' }), { target: { value: '-0.001' } });
+    expect((within(sheet).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('opens the replies and computer editors in Arabic on an Arabic page', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+    try {
+      render(<LimitsPage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'تعديل ردود الذكاء الاصطناعي: 30 كل 5 ساعات' }));
+      let sheet = await screen.findByRole('dialog');
+      expect(within(sheet).getByRole('textbox', { name: 'ردود الأعضاء المسجلين' })).toBeTruthy();
+      expect(sheet.textContent).toContain('من يحصل على ماذا');
+      expect(sheet.textContent).not.toMatch(/Signed-in|Guests|Who gets what|Window, in hours/);
+      fireEvent.click(within(sheet).getByRole('button', { name: 'إلغاء' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      fireEvent.click(screen.getByRole('button', { name: /^تعديل وقت الكمبيوتر/ }));
+      sheet = await screen.findByRole('dialog');
+      expect(within(sheet).getByRole('textbox', { name: 'المبلغ' })).toBeTruthy();
+      expect(sheet.textContent).toContain('أجهزة الكمبيوتر للجميع');
+      expect(sheet.textContent).not.toMatch(/How much|How often|Every month|Starts|Who gets what/);
+    } finally {
+      language.mockRestore();
+    }
+  });
+
   it('a voice limit of a few seconds does not read as 0, and the computers budget cannot be set to 0', async () => {
     fetchMock.mockImplementation((url: string) => ok(url === '/api/admin/limits' ? { ...overview, together: overview.together.map((row) => (row.key === 'voice' ? { ...row, limit: 15 } : row.key === 'computers' ? { ...row, limit: 5_000_000 } : row)) } : {}));
     render(<LimitsPage />);

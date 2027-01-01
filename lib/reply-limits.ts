@@ -7,7 +7,7 @@ import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { recordLimitStop } from '@/lib/limit-stops';
-import { extraFor } from '@/lib/limit-extras';
+import { readExtraFor, extraFor } from '@/lib/limit-extras';
 import { activeMember } from '@/lib/brick-members';
 import { takesMyKey, answersNow } from '@/lib/brick-own-key';
 
@@ -116,6 +116,20 @@ export interface ReplySlot {
   personId: string | null;
   /** What to write down when the slot is found full, as when the first check finds a limit reached. */
   hit: { botId: string; kind: LimitKind; talkedUserId: string; windowEndsAt: Date };
+}
+
+/**
+ * Whether a signed-in person's window has room for a reply now, read inside the caller's own save, so it counts what that save
+ * is giving them. The same sum the check below makes; no window is started.
+ */
+export async function replyRoomNow(db: Prisma.TransactionClient, personId: string, limits: { signedIn: number; windowHours: number }, now: Date): Promise<boolean> {
+  const extra = await runningExtra(personId, now, db);
+  if (extra?.noLimit) return true;
+  const total = (await repliesPerWindowFor(personId, limits.signedIn, now, db)) * (extra?.multiplier ?? 1) + (await readExtraFor(personId, 'replies', now, db));
+  const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${personId}` }, select: { startedAt: true } });
+  if (!window || window.startedAt.getTime() + limits.windowHours * HOUR <= now.getTime()) return total > 0;
+  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.startedAt } } });
+  return used < total;
 }
 
 /** An ask for more replies is over once they are answered again, whether their window reset or their number was raised. */

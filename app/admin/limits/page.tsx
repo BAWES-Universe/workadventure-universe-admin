@@ -38,8 +38,10 @@ interface Typed {
 
 /** The figure as it is saved, or null when it is not one: a number too large once scaled would be sent as nothing, and clear the limit. */
 const wholeOf = (scale: number) => (text: string) => {
-  const value = Math.round(Number(text.trim()) * scale);
-  return text.trim() !== '' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const typed = Number(text.trim());
+  const value = Math.round(typed * scale);
+  // Judged before rounding: a small negative number would round to 0, which stops the thing it limits
+  return text.trim() !== '' && typed >= 0 && Number.isSafeInteger(value) ? value : null;
 };
 
 /** Two decimals, and more for a limit so small it would read as 0. */
@@ -288,8 +290,9 @@ export default function LimitsPage() {
             <ChevronRight className="h-5 w-5 shrink-0 rtl:rotate-180" aria-hidden />
           </Link>
 
-          <AiSheet open={open === 'aiReplies'} onClose={() => setOpen(null)} onSaved={saved} ai={(edited ?? data).each.aiReplies} note={<RanOutBox stat={data.stats.aiReplies} />} />
+          <AiSheet ar={ar} open={open === 'aiReplies'} onClose={() => setOpen(null)} onSaved={saved} ai={(edited ?? data).each.aiReplies} note={<RanOutBox stat={data.stats.aiReplies} />} />
           <DefaultSheet
+            ar={ar}
             category={open === 'computers' ? 'computers' : open === 'instant' ? 'instant_apps' : null}
             view={open === 'computers' ? (edited ?? data).each.computers : open === 'instant' ? (edited ?? data).each.instant : null}
             onClose={() => setOpen(null)}

@@ -7,6 +7,8 @@ import { endLotIn } from '@/lib/credit-spend';
 import { lockOfPerson } from '@/lib/credit-store';
 import { EXTRA_KINDS, ExtraAlreadyRunning, endExtra, giveExtra, type ExtraKind } from '@/lib/limit-extras';
 import { LIMIT_RANGES } from '@/lib/bot-limit-values';
+import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
+import { replyRoomNow } from '@/lib/reply-limits';
 import { METER_RANGES } from '@/lib/meter-values';
 import { answerRequests } from '@/lib/meter-requests';
 import { microsOfDollars } from '@/lib/grants-view';
@@ -84,7 +86,9 @@ export async function givePersonExtra(input: GiveInput, admin: { id: string }, n
   if (!person) throw new GiveRefused('Person not found');
   const key = `${input.personId}:${input.grantKey}`;
   if (EXTRA_KINDS.includes(input.what as ExtraKind)) {
-    await giveExtra({ grantKey: key, personId: input.personId, what: input.what as ExtraKind, amount, endsAt, givenById: admin.id }, now, { again: input.again });
+    // Read before the save, which holds a database connection while it runs
+    const limits = input.what === 'replies' ? await getUniverseAiReplyLimits() : null;
+    await giveExtra({ grantKey: key, personId: input.personId, what: input.what as ExtraKind, amount, endsAt, givenById: admin.id }, now, { again: input.again, ...(limits && { canReply: (tx) => replyRoomNow(tx, input.personId, limits, now) }) });
     return;
   }
   await giveMoney(input, { key, amount, endsAt }, admin, now);

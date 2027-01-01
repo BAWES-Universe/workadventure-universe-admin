@@ -516,7 +516,8 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
     // Zero rather than a release: a settlement the books already took answers with what was really charged, and an open hold goes back whole.
     // The age is looked at again here: a sweep's `now` is from when it began. The books are told when the day is over too, and judge it under
     // their own lock, so an ask that gets to them late takes nothing
-    const letGo = isLetGoForAge(run.detail) || isOld(run, new Date(Math.max(ctx.now?.getTime() ?? 0, Date.now())));
+    const pastItsDay = (): boolean => isLetGoForAge(run.detail) || isOld(run, new Date(Math.max(ctx.now?.getTime() ?? 0, Date.now())));
+    const letGo = pastItsDay();
     const charge = letGo || providerMicros === null ? 0 : customerChargeFor(providerMicros, asNumber(run.holdMicros), run.markupBps ?? limits.markupBps);
     let confirmed: number | null = null;
     try {
@@ -532,8 +533,9 @@ async function finishCustomer(runId: string, ctx: Pick<Ctx, 'funds'> & { now?: D
     // A cost over the top price means the table is too low, whenever the person is charged for the run
     const overTop = providerMicros !== null && providerMicros > asNumber(run.topMicros);
     if (confirmed === null) {
-      // The books did not answer: a run still within its day rests its action now rather than after they do
-      if (overTop && !letGo) await prisma.$transaction((tx) => restForRun(runId, providerMicros, tx, ctx.now ?? new Date()));
+      // The books did not answer: a run still within its day rests its action now rather than after they do. Asked again, as they may have
+      // taken until the day was over
+      if (overTop && !pastItsDay()) await prisma.$transaction((tx) => restForRun(runId, providerMicros, tx, ctx.now ?? new Date()));
       return run;
     }
     // The run is marked charged and the meter event says so in one step: when the event cannot be updated, the run stays held, and the next
@@ -1042,7 +1044,7 @@ export async function evaluatePause(now: Date = new Date()): Promise<boolean> {
   const old = { detail: { path: ['old'], equals: true } };
   // All the counts are read from one snapshot: a run that finishes, or a give-back the books confirm, while they are being read is in all of them or in none,
   // so a rate is never made of a count from before it and another from after
-  const { done, failed, givenBack } = await prisma.$transaction(
+  const { done, failed, givenBack, toolkit } = await prisma.$transaction(
     async (tx) => {
       const count = async (where: Prisma.InstantRunWhereInput) =>
         (await tx.instantRun.count({ where: { ...where, ...notInvalid } })) - (await tx.instantRun.count({ where: { AND: [where, old, notInvalid] } }));
@@ -1052,7 +1054,16 @@ export async function evaluatePause(now: Date = new Date()): Promise<boolean> {
       // window: a give-back for an older run, or one the books never made, is not a failure of the runs being counted
       const refunded = await tx.instantRefund.findMany({ where: { kind: 'goodwill', amountMicros: { gt: 0 }, confirmedAt: { not: null, gte: since } }, select: { runId: true } });
       const givenBack = refunded.length === 0 ? 0 : await count({ id: { in: refunded.map((one) => one.runId) }, state: 'succeeded', finishedAt: { gte: since } });
-      return { done, failed, givenBack };
+      // The App with most of them, for the Status card: the same runs as the two counts
+      const byApp = new Map<string, number>();
+      const theirs: Prisma.InstantRunWhereInput = { OR: [{ state: 'failed', finishedAt: { gte: since } }, { id: { in: refunded.map((one) => one.runId) }, state: 'succeeded', finishedAt: { gte: since } }] };
+      const tally = async (where: Prisma.InstantRunWhereInput, sign: 1 | -1): Promise<void> => {
+        const rows = await tx.instantRun.groupBy({ by: ['toolkit'], where, orderBy: { toolkit: 'asc' }, _count: { id: true } });
+        for (const row of rows) byApp.set(row.toolkit, (byApp.get(row.toolkit) ?? 0) + sign * row._count.id);
+      };
+      await tally({ AND: [theirs, notInvalid] }, 1);
+      await tally({ AND: [theirs, old, notInvalid] }, -1);
+      return { done, failed, givenBack, toolkit: Array.from(byApp).sort((a, b) => b[1] - a[1])[0]?.[0] };
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
   );
@@ -1061,7 +1072,9 @@ export async function evaluatePause(now: Date = new Date()): Promise<boolean> {
   if (rate < limits.pauseFailureRateBps) return false;
   // A super admin who turned Instant back on while the counts were being read has looked at these runs: the pause is dropped
   // unless the resume time is still the one they were counted after (compared under the state lock)
-  return (await pauseInstant('failure_rate', null, undefined, resumedAt)).paused;
+  // The card says what the stop was made on, so the counts are kept with it
+  const failures = toolkit ? { count: failed + givenBack, total: Math.max(done, failed + givenBack), toolkit } : undefined;
+  return (await pauseInstant('failure_rate', null, undefined, resumedAt, undefined, failures)).paused;
 }
 
 // ---------- Giving back after a charge ----------

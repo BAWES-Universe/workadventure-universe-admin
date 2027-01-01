@@ -44,8 +44,11 @@ function covered(tool: string, held: HeldTool): boolean {
   return !price || price.unit * held.units + price.fee >= held.chargedMicros;
 }
 
-export const heldWaitMinutes = (times: number, limits: Pick<InstantLimits, 'heldFirstMinutes' | 'heldSecondMinutes' | 'heldLaterMinutes'>): number =>
-  times <= 1 ? limits.heldFirstMinutes : times === 2 ? limits.heldSecondMinutes : limits.heldLaterMinutes;
+type HeldWaits = Pick<InstantLimits, 'heldFirstMinutes' | 'heldSecondMinutes' | 'heldLaterMinutes'>;
+
+export const heldWaitMinutes = (times: number, limits: HeldWaits): number => (times <= 1 ? limits.heldFirstMinutes : times === 2 ? limits.heldSecondMinutes : limits.heldLaterMinutes);
+
+const isDue = (held: HeldTool, now: Date, limits: HeldWaits): boolean => now.getTime() >= Date.parse(held.at) + heldWaitMinutes(held.times, limits) * 60_000;
 
 function parse(value: unknown): Saved {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -76,9 +79,11 @@ export async function holdInstantTool(tx: Prisma.TransactionClient, run: Run & {
   if (units === null) return false;
   await lock(tx);
   const saved = await read(tx);
+  // The wait begins when it is saved: `at` may be from when a long sweep began, and a run already on its way must never end it
+  const from = new Date(Math.max(at.getTime(), Date.now()));
   // A hold our price has since caught up with is over: what comes now is the first again
   const before = saved[run.toolSlug] && !covered(run.toolSlug, saved[run.toolSlug]) ? saved[run.toolSlug] : null;
-  const next: HeldTool = { chargedMicros, units, at: at.toISOString(), times: before ? before.times + 1 : 1 };
+  const next: HeldTool = { chargedMicros, units, at: from.toISOString(), times: before ? before.times + 1 : 1 };
   if (covered(run.toolSlug, next)) return false;
   if (before && sentTime(run) <= Date.parse(before.at)) {
     // It went out before the wait began: the same fault, counted once. The dearer charge per unit is the one our price has to cover
@@ -105,14 +110,15 @@ export async function clearInstantHold(tx: Prisma.TransactionClient, run: Run): 
  * Its wait is over: read its price before offering it again. One caller reads at a time, and a read that does not pass is made again
  * a failure window later. A rise in the list rests every action (the price check does that itself).
  */
-async function checkAgain(tool: string, now: Date, retryMinutes: number, adapter: ReadyMadeAdapter | null): Promise<boolean> {
+async function checkAgain(tool: string, now: Date, limits: InstantLimits, adapter: ReadyMadeAdapter | null): Promise<boolean> {
   if (!adapter?.instant) return false;
   const claimed = await prisma.$transaction(async (tx) => {
     await lock(tx);
     const saved = await read(tx);
     const held = saved[tool];
-    if (!held || held.checkedAt || (held.checkAfter && now.getTime() < Date.parse(held.checkAfter))) return null;
-    saved[tool] = { ...held, checkAfter: new Date(now.getTime() + retryMinutes * 60_000).toISOString() };
+    // The rest found here may be a newer one than the caller saw: it has to be over itself
+    if (!held || held.checkedAt || !isDue(held, now, limits) || (held.checkAfter && now.getTime() < Date.parse(held.checkAfter))) return null;
+    saved[tool] = { ...held, checkAfter: new Date(now.getTime() + limits.pauseWindowMinutes * 60_000).toISOString() };
     await write(tx, saved);
     return held.at;
   });
@@ -143,10 +149,9 @@ export async function heldInstantTools(now: Date = new Date(), adapter: ReadyMad
   const limits = await getInstantLimits();
   const still: Saved = {};
   for (const [tool, held] of resting) {
-    const due = now.getTime() >= Date.parse(held.at) + heldWaitMinutes(held.times, limits) * 60_000;
     let offered = false;
     try {
-      offered = due && (await checkAgain(tool, now, limits.pauseWindowMinutes, adapter));
+      offered = isDue(held, now, limits) && (await checkAgain(tool, now, limits, adapter));
     } catch (error) {
       console.error('[Instant] Could not check a resting App:', error instanceof Error ? error.message : 'unknown');
     }
