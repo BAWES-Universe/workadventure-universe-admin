@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createThrowaway, deploy, dropThrowaway, manifest, root, stage, type Throwaway } from '../helpers/migration-upgrade';
 
 const run = process.env.ROLES_DB_TEST === 'yes' && process.env.DATABASE_URL ? describe : describe.skip;
-const migration = '20261218130000_map_app_connections';
+const migration = '20270106090400_map_app_connections';
 
 jest.setTimeout(600_000);
 

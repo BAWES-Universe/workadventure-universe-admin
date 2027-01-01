@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { lenderAsk } from '@/lib/lend-ask';
 import { checkShare } from '@/lib/map-share-check';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { getBrickLimits } from '@/lib/bot-limits';
@@ -276,24 +277,30 @@ async function isOthersShare(db: Db, botId: string, connectionRef: string, reque
  */
 async function askStands(botId: string, connectionRef: string, askedByKey: string, ownerKey: string) {
   const row = await prisma.botMcpServer.findFirst({
-    where: { id: connectionRef, botId, audience: { not: null }, enabled: true },
+    where: { id: connectionRef, botId, enabled: true },
     select: { botId: true, audience: true, audienceRoles: true, policyRevision: true, connection: { select: { ownerId: true } } },
   });
-  if (!row?.connection?.ownerId) return null;
+  if (!row?.connection) return null;
+  // A lent App: its lender is asked for what pays or deletes (lib/lend-ask.ts)
+  if (row.audience === null) {
+    const lent = await lenderAsk(botId, connectionRef, askedByKey);
+    return lent?.ask?.ownerUuid === ownerKey ? { ...lent.ask, revision: lent.policyRevision, lent: true } : null;
+  }
+  if (!row.connection.ownerId) return null;
   const verdict = await checkShare(row, row.connection.ownerId, { requesterKey: askedByKey });
-  return verdict.allowed && verdict.askOwner?.ownerUuid === ownerKey ? { ...verdict.askOwner, revision: row.policyRevision } : null;
+  return verdict.allowed && verdict.askOwner?.ownerUuid === ownerKey ? { ...verdict.askOwner, revision: row.policyRevision, lent: false } : null;
 }
 
 /** Who asked, for a card that goes to the owner of a shared App. Refused unless that person may ask for it right now. */
 const notAsked = () => new BotActionError(403, 'not_shared_owner', 'This App’s owner is not asked for that');
 
-async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ asked: { askedByKey: string; askedIn: string; askedByLabel: string; askedPlace: string }; revision: number }> {
+async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ asked: { askedByKey: string; askedIn: string; askedByLabel: string; askedPlace: string }; revision: number; lent: boolean }> {
   const refused = notAsked;
   if (!input.askedByKey || !input.askedIn || !input.conversationKey.startsWith(OWNER_KEY) || !input.connectionRef) throw refused();
   if (input.rememberScope) throw new BotActionError(400, 'remember_not_allowed', 'Remembering is not offered when the owner is asked');
   const asker = await askStands(botId, input.connectionRef, input.askedByKey, input.requesterKey);
   if (!asker) throw refused();
-  return { asked: { askedByKey: input.askedByKey, askedIn: input.askedIn, askedByLabel: asker.askerLabel, askedPlace: asker.place }, revision: asker.revision };
+  return { asked: { askedByKey: input.askedByKey, askedIn: input.askedIn, askedByLabel: asker.askerLabel, askedPlace: asker.place }, revision: asker.revision, lent: asker.lent };
 }
 
 /**
@@ -303,17 +310,30 @@ async function ownerAsk(botId: string, input: CreateRequestInput): Promise<{ ask
 const TASK_KEY = /^task:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 export const taskConversationKey = (itemId: string) => `task:${itemId}`;
 
+/** The same "Open it again" card asked for twice while it waits is one card, also when two bot servers ask at once. */
+async function addReopenCard(data: Prisma.BotActionRequestUncheckedCreateInput, now: Date): Promise<{ action: ActionView; created: boolean }> {
+  return prisma.$transaction(async (tx) => {
+    await lockBotForApps(tx, data.botId);
+    const waiting = await tx.botActionRequest.findFirst({
+      where: { botId: data.botId, conversationKey: data.conversationKey, requesterKey: data.requesterKey, argumentsDigest: data.argumentsDigest, status: 'waiting', reviewExpiresAt: { gt: now } },
+      include: { attempts: true },
+    });
+    if (waiting) return { action: toView(waiting), created: false };
+    return { action: toView(await tx.botActionRequest.create({ data, include: { attempts: true } })), created: true };
+  });
+}
+
 /**
  * A card for an App's owner, in one step: the same thing asked again joins the card that waits, and only so many wait at once.
  * Someone with no account can come back as someone new, so all of them share one person's allowance.
  */
-async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, revision: number, now: Date): Promise<{ action: ActionView; created: boolean }> {
+async function addOwnerCard(data: Prisma.BotActionRequestUncheckedCreateInput, { revision, lent }: { revision: number; lent: boolean }, now: Date): Promise<{ action: ActionView; created: boolean }> {
   // Looked up before the Brick is held: a second connection taken inside the transaction can leave the pool with none
   const asker = await findUserByIdentifier(data.askedByKey ?? '');
   return prisma.$transaction(async (tx) => {
     await lockBotForApps(tx, data.botId);
     // Who may ask was judged before the Brick was held: a share narrowed, taken off or switched off since gets no card
-    const stands = await tx.botMcpServer.findFirst({ where: { id: data.connectionRef ?? '', botId: data.botId, audience: { not: null }, enabled: true, policyRevision: revision }, select: { id: true } });
+    const stands = await tx.botMcpServer.findFirst({ where: { id: data.connectionRef ?? '', botId: data.botId, audience: lent ? null : { not: null }, enabled: true, policyRevision: revision }, select: { id: true } });
     if (!stands) throw notAsked();
     const open = { botId: data.botId, status: 'waiting', reviewExpiresAt: { gt: now } } as const;
     const waiting = await tx.botActionRequest.findFirst({
@@ -442,6 +462,9 @@ export async function createRequest(
   }
   if (asked) {
     waitMinutes = (await getBrickLimits()).scheduledCardWait;
+  } else if (input.conversationKey.startsWith('reopen:')) {
+    // The card asking a manager to open an App's changed actions again (lib/tool-reopen.ts): they may be away, as for a goal's card
+    waitMinutes = (await getBrickLimits()).scheduledCardWait;
   } else if (input.conversationKey.startsWith('task:')) {
     const itemId = TASK_KEY.exec(input.conversationKey)?.[1];
     if (!itemId) throw new BotActionError(400, 'task_key_invalid', 'A task card names its goal or task');
@@ -494,7 +517,8 @@ export async function createRequest(
     reviewExpiresAt: new Date(now.getTime() + minutes(waitMinutes)),
   } satisfies Prisma.BotActionRequestUncheckedCreateInput;
   try {
-    if (judged) return await addOwnerCard(data, judged.revision, now);
+    if (judged) return await addOwnerCard(data, judged, now);
+    if (data.conversationKey.startsWith('reopen:')) return await addReopenCard(data, now);
     const row = await prisma.botActionRequest.create({ data, include: { attempts: true } });
     return { action: toView(row), created: true };
   } catch (error) {
@@ -707,8 +731,8 @@ export async function extendReview(
     const used = (await tx.botActionDecision.findMany({ where: { requestId: row.id, event: 'extend' } })).length;
     if (used >= MAX_EXTENSIONS) throw new BotActionError(409, 'no_more_time', 'This card cannot wait any longer');
 
-  // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
-  const more = TASK_KEY.test(row.conversationKey) || row.askedByKey || workIdOf(row.conversationKey) ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
+    // A card from a goal or task, or one that asks a shared App's owner, has the one wait a super admin set, here too
+    const more = TASK_KEY.test(row.conversationKey) || row.conversationKey.startsWith('reopen:') || row.askedByKey || workIdOf(row.conversationKey) ? (await getBrickLimits(tx)).scheduledCardWait : (input.reviewMinutes ?? DEFAULTS.reviewMinutes);
     const wait = new Date(now.getTime() + minutes(more));
     const until = wait > row.reviewExpiresAt ? wait : row.reviewExpiresAt;
     const won = await move(tx, row, ['waiting'], { reviewExpiresAt: until }, 'extend', input.actorKey, { reviewExpiresAt: { gt: now } });

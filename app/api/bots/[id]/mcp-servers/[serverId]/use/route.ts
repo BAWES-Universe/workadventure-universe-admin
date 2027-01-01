@@ -37,6 +37,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     return json(request, {
       allowed: verdict.allowed,
+      ...(body.data.tapCheck && verdict.allowed ? { tapChecked: true } : {}),
       ...(verdict.allowed ? {} : { reason: verdict.reason }),
       viaConnection: verdict.viaConnection,
       ...(verdict.allowed && verdict.readyMade ? { readyMade: true } : {}),

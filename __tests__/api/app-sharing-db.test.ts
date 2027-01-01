@@ -119,6 +119,19 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
     if (!member) await prisma.worldMember.create({ data: { worldId: worldA, userId: nora, tags: ['admin'] } });
   });
 
+  it('confirms an owner tap only on a successful explicit check', async () => {
+    const own = await prisma.botMcpServer.create({ data: { botId: guide, name: 'Notes', serverUrl: 'https://notes.example.test/mcp' } });
+    try {
+      expect((await check(guide, own.id, { tapCheck: true, requesterKey: `sara-${tag}` })).body).toMatchObject({ allowed: true, tapChecked: true });
+      const visitor = await check(guide, own.id, { tapCheck: true, requesterKey: `omar-${tag}` });
+      expect(visitor.body).toMatchObject({ allowed: false, reason: 'not_owner' });
+      expect(visitor.body).not.toHaveProperty('tapChecked');
+      expect((await check(guide, own.id)).body).not.toHaveProperty('tapChecked');
+    } finally {
+      await prisma.botMcpServer.delete({ where: { id: own.id } });
+    }
+  });
+
   afterAll(async () => {
     await prisma.universe.deleteMany({ where: { id: { in: [universeA, universeB] } } });
     await prisma.user.deleteMany({ where: { id: { in: [sara, omar, nora, lena] } } });

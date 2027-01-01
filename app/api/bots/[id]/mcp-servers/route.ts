@@ -10,10 +10,12 @@ import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
 import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-input';
+import { tapperOf } from '@/lib/app-actions/may-tap';
 import { WITH_CONNECTION, addLinkSchema, connectedState, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
 import { sameAppOnBrick } from '@/lib/map-share-check';
+import { connectionKind } from '@/lib/github/access';
 
 export const runtime = 'nodejs';
 
@@ -61,7 +63,7 @@ export async function GET(
     // Fetch the bot to check ownership
     const bot = await prisma.bot.findUnique({
       where: { id: botId },
-      select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true },
+      select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, room: { select: { world: { select: { universe: { select: { ownerId: true } } } } } } },
     });
 
     if (!bot) {
@@ -100,13 +102,34 @@ export async function GET(
     // lender allowed), or the universe's own app. The bot server holds the limits again at every use (POST .../use).
     const universeId = bot.roomId ? await botUniverseId(botId) : null;
     const lends = universeId && servers.some((row) => row.connectionId)
-      ? await prisma.appLend.findMany({ where: { universeId, connectionId: { in: servers.map((row) => row.connectionId).filter((id): id is string => !!id) } }, select: { connectionId: true, things: true, usesPerDay: true } })
+      ? await prisma.appLend.findMany({ where: { universeId, connectionId: { in: servers.map((row) => row.connectionId).filter((id): id is string => !!id) } }, select: { connectionId: true, things: true, usesPerDay: true, lentById: true } })
       : [];
     // A grant on someone else's connection (lent to this universe, or the universe's own) shows its manager the app's name and state,
     // never its address or headers: the address can carry a key, and the lender never agreed to show it to everyone who manages bots.
     // A ready-made app's address is the provider's and is never shown to a person. Only the bot server (admin token) is handed them.
     const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || s.connection.mapBotId === botId || (s.connection.ownerId === userId && s.connection.source !== 'ready_made');
     const lendOf = new Map(lends.map((lend) => [lend.connectionId, lend]));
+    // For a person opening the App's page: who it works for and whose tap pays or deletes, when that is not simply whoever is reading
+    const held = isAdminToken || !bot.roomId
+      ? []
+      : servers.map((s) => {
+          const connection = s.connection ?? null;
+          const tapper = tapperOf({ audience: s.audience, roomId: bot.roomId, ownerId: bot.ownerId, universeOwnerId: bot.room?.world.universe.ownerId ?? null, connection }, lendOf.get(s.connectionId ?? '') ?? null);
+          // A sign-in on a Brick's own App is that person's alone (checkAppUse), unless it was open to every visitor before
+          const onlyId = connection?.mapBotId === botId && connection.authType === 'oauth' && !connection.openToVisitors ? connection.connectedById : null;
+          return { id: s.id, onlyId, tapId: tapper };
+        });
+    const others = held.flatMap((row) => [row.onlyId, row.tapId]).filter((id): id is string => !!id && id !== userId);
+    const names = new Map(others.length ? (await prisma.user.findMany({ where: { id: { in: others } }, select: { id: true, name: true } })).map((user) => [user.id, user.name]) : []);
+    const whoOf = new Map(
+      held.map((row) => [
+        row.id,
+        {
+          ...(row.onlyId ? { onlyFor: row.onlyId === userId ? { you: true } : { name: names.get(row.onlyId) ?? null } } : {}),
+          ...(row.tapId !== userId ? { tapBy: 'owner' as const, tapName: names.get(row.tapId ?? '') ?? null } : {}),
+        },
+      ]),
+    );
     // A ready-made App this bot also has its own copy of (switched on) gives way to it (lib/app-same.ts): only read when there is one to ask about
     const ownGrants = servers.some((row) => isReadyMade(row.connection)) ? await ownGrantsOf(botId, (own) => connectedState(own).connected) : [];
     const transformed = await Promise.all(
@@ -157,10 +180,18 @@ export async function GET(
             // If decrypt fails, assume not connected
           }
         }
+        // "Connected as name" on the App's page: only an account Universe knows the name of (GitHub does today), and only to its own
+        // person. Never guessed, and never the person's Universe email
+        const account =
+          s.connection?.source === 'github' && s.connection.ownerId === userId && s.connectionId
+            ? (await connectionKind(s.connectionId)).login
+            : null;
           return {
             id: s.id,
             botId: s.botId,
             name: s.name,
+            ...(account ? { account } : {}),
+            ...whoOf.get(s.id),
             serverUrl: seesWay(s) ? s.serverUrl : '',
             authType: s.authType,
             // A person's GitHub (game #2041) is answered by Orbit itself: its token is never handed out, not even to the bot server
@@ -296,10 +327,15 @@ export async function POST(
     // Soft cap: reject if bot already has 5 servers (atomic check+create)
     let repeated = false;
     let taken = false;
+    let ownerChanged = false;
     const server = await prisma.$transaction(async (tx) => {
       if (requestKey) {
         // A retry still returns the original grant when it filled the last slot.
         await lockBotForApps(tx, botId);
+        if (!isAdminToken && (await tx.bot.findUnique({ where: { id: botId }, select: { ownerId: true } }))?.ownerId !== bot.ownerId) {
+          ownerChanged = true;
+          return null;
+        }
         const previous = await tx.botMcpServer.findFirst({
           where: { botId, connection: { mapBotId: botId, requestKey } }, include: WITH_CONNECTION,
         });
@@ -311,6 +347,11 @@ export async function POST(
         }
       }
       await claimAppSlot(tx, botId);
+      // Asked again with the Brick's row held: one handed over a moment ago gets nothing of the old owner's
+      if (!requestKey && !isAdminToken && (await tx.bot.findUnique({ where: { id: botId }, select: { ownerId: true } }))?.ownerId !== bot.ownerId) {
+        ownerChanged = true;
+        return null;
+      }
       if (bot.roomId) {
         // Someone's App shared there already offers this: with both, the Brick could not tell whose to use (lib/map-share.ts)
         const added = { source: 'map', providerToolkit: null, catalogKey: null, name: validatedData.name, serverUrl: validatedData.serverUrl };
@@ -343,6 +384,10 @@ export async function POST(
         },
       });
     });
+
+    if (ownerChanged) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
+    }
 
     if (!server) return NextResponse.json({ error: taken ? 'This App is already on this Brick. Take it off first.' : 'This request already added a different App.' }, { status: 409, headers: corsHeaders(request) });
     return NextResponse.json(

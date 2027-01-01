@@ -3,8 +3,8 @@ import path from 'node:path';
 import { createThrowaway, deploy, dropThrowaway, manifest, root, stage, type Throwaway } from '../helpers/migration-upgrade';
 
 const run = process.env.ROLES_DB_TEST === 'yes' && process.env.DATABASE_URL ? describe : describe.skip;
-const connections = '20261218130000_map_app_connections';
-const audience = '20261224090000_map_app_audience';
+const connections = '20270106090400_map_app_connections';
+const audience = '20270106090500_map_app_audience';
 
 jest.setTimeout(600_000);
 

@@ -16,8 +16,8 @@ export async function OPTIONS(request: NextRequest) {
  *  - { heading: "looksUp" | "makesNew" | "changesThings" | "deletesOrSends" }: move one tool of a bot's own server under another heading.
  *    A tool that was confirmed stays confirmed, now by the person who moved it; one that was not still waits. Refused (409) on a ready-made
  *    App's grant (`kind: "appActions"`): its actions stay where Universe sorted them.
- *  - { setting: "rightAway" | "asksFirst" | "off" | null }: an App action's own choice over its heading's; null follows the heading again.
- *    Only on a ready-made App's grant (409 on a bot's own server). The policy revision goes up when it changes.
+ *  - { setting: "rightAway" | "asksFirst" | "off" | null }: one tool's own choice over its heading's; null follows the heading again.
+ *    A tool that pays or deletes for good takes no "rightAway" (it is saved as "asksFirst"). The policy revision goes up when it changes.
  * Response: the server's tools, as GET.
  *
  * Auth: Manage bots (403 without it).

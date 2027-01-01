@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/db';
 import { settingsOf, type Setting } from '@/lib/mcp-tool-policy';
 import { actionJudgeFor, ensureAppActionTools, stricterSetting, type ActionJudge, type ActionVerdict } from '@/lib/app-actions/grant';
+import { paysOrDeletes, tapSetting } from '@/lib/app-actions/tap';
 
 /**
  * What the owner of an App shared on a map Brick chose holds on Orbit's side too, at the call itself, whatever the bot server decided:
@@ -14,7 +15,7 @@ export async function sharedJudgeFor(botId: string, connectionId: string): Promi
   if (judge) return judge;
   const grant = await prisma.botMcpServer.findFirst({
     where: { botId, connectionId },
-    select: { id: true, lookUpSetting: true, makeSetting: true, changeSetting: true, deleteSendSetting: true, connection: { select: { providerToolkit: true } } },
+    select: { id: true, lookUpSetting: true, makeSetting: true, changeSetting: true, deleteSendSetting: true, payDeleteSetting: true, connection: { select: { providerToolkit: true } } },
   });
   if (!grant) return null;
   await ensureAppActionTools(grant.id);
@@ -24,7 +25,8 @@ export async function sharedJudgeFor(botId: string, connectionId: string): Promi
   return {
     toolkit: grant.connection?.providerToolkit ?? '',
     knows: () => false,
-    judge: (slug: string): ActionVerdict => ({ slug, title: slug, heading: 'deletesOrSends', setting: strictest }),
+    // Paying or deleting for good is never Right away (lib/app-actions/tap.ts)
+    judge: (slug: string): ActionVerdict => ({ slug, title: slug, heading: 'deletesOrSends', setting: paysOrDeletes({ name: slug, app: grant.connection?.providerToolkit }) && strictest !== 'off' ? tapSetting(null, grant.payDeleteSetting, strictest) : strictest }),
   };
 }
 

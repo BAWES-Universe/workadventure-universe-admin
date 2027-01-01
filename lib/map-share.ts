@@ -18,6 +18,8 @@ import { claimAppSlot, lockBotForApps } from '@/lib/bot-limits';
 import { endApprovalsForServers } from '@/lib/bot-actions';
 import { BotSettingsError } from '@/lib/bot-access-settings';
 import { mapBot, roleIdsOf, sameAppOnBrick, shareRoles, type MapBot } from '@/lib/map-share-check';
+import { keepOtherRows } from '@/lib/app-actions/tap-facts';
+import { tapSetting, type PayDeleteSetting } from '@/lib/app-actions/tap';
 
 export const AUDIENCES = ['everyone', 'roles', 'onlyMe'] as const;
 export type Audience = (typeof AUDIENCES)[number];
@@ -31,7 +33,14 @@ export const shareSchema = z
     roleIds: z.array(z.string().min(1).max(100)).max(50).default([]),
     /** What the Brick does under each heading: Do (rightAway), Ask (asksFirst) or Off. Left out, a new share asks for all four. */
     settings: z
-      .object({ lookUp: z.enum(SETTINGS), make: z.enum(SETTINGS), change: z.enum(SETTINGS), deleteSend: z.enum(SETTINGS) })
+      .object({
+        lookUp: z.enum(SETTINGS),
+        make: z.enum(SETTINGS),
+        change: z.enum(SETTINGS),
+        deleteSend: z.enum(SETTINGS),
+        /** "Pay or delete for good": Tap (asksFirst) or Never (off). A sheet that shows it names it; an older one does not. */
+        payDelete: z.enum(['asksFirst', 'off']).optional(),
+      })
       .strict()
       .optional(),
   })
@@ -63,7 +72,7 @@ export interface SharedAppView {
   name: string;
   audience: Audience;
   roleIds: string[];
-  settings: { lookUp: Setting; make: Setting; change: Setting; deleteSend: Setting };
+  settings: { lookUp: Setting; make: Setting; change: Setting; deleteSend: Setting; payDelete: 'asksFirst' | 'off' };
   enabled: boolean;
   /** Whose App it is: the caller's own can be changed; another manager's can only be taken off. */
   mine: boolean;
@@ -96,6 +105,7 @@ export async function listShares(botId: string, userId: string) {
               make: row.makeSetting as Setting,
               change: row.changeSetting as Setting,
               deleteSend: row.deleteSendSetting as Setting,
+              payDelete: tapSetting(null, row.payDeleteSetting, row.deleteSendSetting),
             },
             enabled: row.enabled,
             mine: row.connection.ownerId === userId,
@@ -151,13 +161,32 @@ export async function setShare(botId: string, userId: string, connectionId: stri
     // A grant already there through a lend was set up by whoever manages the Brick. As the owner's share it starts afresh:
     // nothing chosen on it before (headings, moved tools, confirmations, its switch) carries over
     const lent = existing !== null && existing.audience === null;
-    const settings = input.settings ?? (existing && !lent ? null : ALL_ASK);
+    const settings: ShareInput['settings'] | null = input.settings ?? (existing && !lent ? null : ALL_ASK);
+    let payDeleteSetting: string | null | undefined;
+    if (existing && !lent && settings) {
+      const before = {
+        settings: { looksUp: existing.lookUpSetting as Setting, makesNew: existing.makeSetting as Setting, changesThings: existing.changeSetting as Setting, deletesOrSends: existing.deleteSendSetting as Setting },
+        payDelete: existing.payDeleteSetting as PayDeleteSetting | null,
+      };
+      // An older sheet shows one choice for sending and deleting: its Never turns paying and deleting off too, and nothing turns it back on
+      payDeleteSetting = settings.payDelete ?? (settings.deleteSend === 'off' && before.payDelete !== null ? 'off' : before.payDelete);
+      // A sheet that shows the two rows moves only the row it changes
+      if (settings.payDelete !== undefined) {
+        const after = { settings: { looksUp: settings.lookUp, makesNew: settings.make, changesThings: settings.change, deletesOrSends: settings.deleteSend }, payDelete: payDeleteSetting as PayDeleteSetting };
+        // A row the sheet sends back as it showed it is not one the owner changed
+        const shown = tapSetting(null, before.payDelete, before.settings.deletesOrSends);
+        payDeleteSetting = await keepOtherRows(tx, existing.id, before, after, { payDelete: settings.payDelete !== shown, changesThings: settings.change !== before.settings.changesThings });
+      }
+    } else {
+      payDeleteSetting = settings?.payDelete ?? null;
+    }
     const data = {
       audience: input.audience,
       audienceRoles: input.audience === 'roles' ? roleIds : Prisma.DbNull,
       ...(settings
         ? { lookUpSetting: settings.lookUp, makeSetting: settings.make, changeSetting: settings.change, deleteSendSetting: settings.deleteSend }
         : {}),
+      ...(payDeleteSetting !== undefined ? { payDeleteSetting } : {}),
     };
     if (!existing) {
       const made = await tx.botMcpServer.create({ data: { botId, connectionId, name: connection.name, serverUrl: '', ...data } });

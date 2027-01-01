@@ -39,7 +39,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
  * run. When the server has more tools than the bot server keeps (500), the list is the first 500 and the body says so:
  * `truncated: true`, and `totalSeen` (how many tools the server has) when the bot server read them all. Both are optional
  * and additive: a bot server that does not send them leaves the server "not cut". GET answers `truncated` and `totalSeen`.
- * Response: the same as GET, plus which tools were added, changed and removed.
+ * `does` (a second fingerprint of what the tool does, apart from its wording) and `inputs` ([{ name, label }]) are sent only to an
+ * Orbit whose GET says `takesDoes`: a confirmed tool whose wording alone changed then stays confirmed (lib/tool-reopen.ts).
+ * Response: the same as GET, plus which tools were added, changed and removed, and `reopen` when actions visitors used closed.
  *
  * Auth: the bot server's ADMIN_API_TOKEN only.
  */
