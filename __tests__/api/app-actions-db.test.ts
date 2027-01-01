@@ -1003,7 +1003,9 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       expect((await patch(serverId, await toolId(serverId, 'DELETE_MESSAGE'), { setting: 'off' })).status).toBe(200);
       const response = await link(serverId, batch('FETCH_EMAILS', 'DELETE_MESSAGE'), `call-${randomUUID()}`);
       expect(response.status).toBe(200);
-      const answer = JSON.parse((await response.json()).body);
+      const sentBack = await response.json();
+      expect(sentBack.dispatch).toBe('refused');
+      const answer = JSON.parse(sentBack.body);
       expect(answer.result.isError).toBe(true);
       expect(answer.result.content[0].text).toContain('Delete message is off for Nudge in Gmail. Nothing in this request was done.');
       expect(adapter.callLink).not.toHaveBeenCalled();
