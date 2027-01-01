@@ -19,7 +19,7 @@ import { prisma } from '@/lib/db';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
 import { POST as placesRoute } from '@/app/api/bots/reply-places/route';
 import { ensureDefaultBrick } from '@/lib/brick-default';
-import { NORMAL_LOOK, checkRun, claimWork, createItem, finishRun, markHeldTold } from '@/lib/brick-items';
+import { NORMAL_LOOK, changeItem, checkRun, claimWork, createItem, finishRun, markHeldTold } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, replyRoomNow } from '@/lib/reply-limits';
 import { givePlacesBack, renewPlaces } from '@/lib/reply-places';
@@ -249,6 +249,42 @@ run('a reply holds its place while it is being made', () => {
     expect(await counted(who)).toBe(30);
   });
 
+  const heardNote = (who: Person, clientTurnId: string, createdAt: Date, until: Date) =>
+    prisma.voiceNoteTurn.create({ data: { scope: 'bot', botId: who.brickId, personKey: `person:${who.id}`, clientTurnId, state: 'heard', seconds: 5, target: who.brickId, fingerprint: 'x', payer: 'universe-ai', replySource: 'universe-ai', createdAt, bufferUntil: until } });
+
+  it('counts a note answered late in the window it was sent in', async () => {
+    const who = await person('rpoldnote');
+    await used(who, 5);
+    await heardNote(who, '$late-note', at(5 * HOUR - MIN), at(6 * HOUR));
+    expect(await allowed(who, '$late-note', at(5 * HOUR + 20 * MIN))).toBe(true);
+    await report(who, { replyId: '$late-note', timestamp: at(5 * HOUR + 21 * MIN).toISOString() });
+    expect(await counted(who, await windowOf(who))).toBe(0);
+    expect(await counted(who)).toBe(6);
+  });
+
+  it('keeps a note’s place after a try of its reply failed with no place of its own', async () => {
+    const who = await person('rpfailednote');
+    await used(who, 29);
+    await heardNote(who, '$failed-note', at(MIN), at(20 * MIN));
+    await report(who, { replyId: '$failed-note', error: true });
+    expect(await allowed(who, '$typed')).toBe(false);
+  });
+
+  it('still counts a reply by when it was asked, and once, when its place could not be locked', async () => {
+    const who = await person('rpfallback');
+    await used(who, 28);
+    expect(await allowed(who, '$fell')).toBe(true);
+    const down = jest.spyOn(prisma, '$transaction').mockRejectedValueOnce(new Error('busy') as never).mockRejectedValueOnce(new Error('busy') as never);
+    const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    await report(who, { replyId: '$fell' });
+    down.mockRestore();
+    quiet.mockRestore();
+    expect(await livePlacesOf(who)).toBe(0);
+    await report(who, { replyId: '$fell', tokensUsed: 11 });
+    const rows = await prisma.botsAiUsage.findMany({ where: { botId: who.brickId, replyId: '$fell' }, orderBy: { id: 'asc' }, select: { countedAt: true, again: true } });
+    expect(rows).toEqual([{ countedAt: at(2 * MIN), again: false }, { countedAt: at(2 * MIN), again: true }]);
+  });
+
   it('works as before for a bot server that names no reply', async () => {
     const who = await person('rpold');
     await used(who, 29);
@@ -389,6 +425,39 @@ run('a reply holds its place while it is being made', () => {
       await done(look, at(HOUR + 5 * MIN));
       expect(await counted(who)).toBe(33);
       expect(await allowed(who, '$next', at(HOUR + 6 * MIN))).toBe(false);
+    });
+
+    it('ends a wait not yet said when there is room again but for replies on their way', async () => {
+      const who = await person('rproomagain');
+      await used(who, 30);
+      const item = await watch(who, 'Flight');
+      expect((await claim(at(HOUR + MIN), item)).held).toHaveLength(1);
+      const waitingFor = () => prisma.brickItem.findUniqueOrThrow({ where: { id: item }, select: { heldSince: true } });
+      // There is usage again (three taken back), and a reply being made takes what a look needs
+      const back = await prisma.botsAiUsage.findMany({ where: { talkedPersonId: who.id }, take: 3, select: { id: true } });
+      await prisma.botsAiUsage.deleteMany({ where: { id: { in: back.map((row) => row.id) } } });
+      expect(await allowed(who, '$taking', at(HOUR + 2 * MIN))).toBe(true);
+      expect(await claim(at(HOUR + 3 * MIN), item)).toEqual({ runs: [], held: [] });
+      expect((await waitingFor()).heldSince).toBeNull();
+    });
+
+    it('hands out a run someone else asked for behind runs that only wait', async () => {
+      const busy = await person('rpqueuebusy');
+      const free = await person('rpqueuefree');
+      const ran = async (who: Person, words: string, when: Date) => {
+        const item = await watch(who, words);
+        const answer = await changeItem(who.brickId, item, { userId: who.uuid, action: 'run' }, when);
+        if (!answer.ok) throw new Error(answer.error);
+        return item;
+      };
+      await used(busy, 27);
+      const waiting = [await ran(busy, 'One', at(HOUR)), await ran(busy, 'Two', at(HOUR + SEC))];
+      const other = await ran(free, 'Three', at(HOUR + 2 * SEC));
+      expect(await allowed(busy, '$taking', at(HOUR + 3 * SEC))).toBe(true);
+      await claimWork(at(HOUR + 4 * SEC), 2);
+      const askedFor = (items: string[]) => prisma.brickItemRun.findMany({ where: { itemId: { in: items }, manual: true }, select: { state: true } });
+      expect(await askedFor(waiting)).toEqual([{ state: 'queued' }, { state: 'queued' }]);
+      expect(await askedFor([other])).toEqual([{ state: 'claimed' }]);
     });
 
     it('counts a look let in a moment before the window was begun in that window', async () => {

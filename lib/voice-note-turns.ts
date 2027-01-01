@@ -326,11 +326,13 @@ export async function reserveVoiceNote(
     // The reply slot is taken under the lock: two notes at the same instant never both see the last reply free. What is counted is the
     // replies already used plus the notes reserved and not yet answered (they have no usage row yet), from the same limits the check above read
     const first = slots[0];
+    // A note is never dated before a window it was just checked in: one asked a moment later may have begun it first
+    const askedAt = slots.reduce((at, slot) => (slot.since > at ? slot.since : at), now);
     if (first) await lockReplies(tx, personKey, slots.some((slot) => slot.pending.guestsOnly) ? botId : null);
     for (const slot of slots) {
       // The notes and typed replies on their way are read first, then the replies used: one answered in between is then counted twice at
       // worst (as on its way and as used), never missed
-      const onTheWay = (await notesOnTheWay(tx, slot, now)) + (await placesOnTheWay(tx, slot.pending, slot.since, now));
+      const onTheWay = (await notesOnTheWay(tx, slot, now, slot.since)) + (await placesOnTheWay(tx, slot.pending, slot.since, now));
       const used = await tx.botsAiUsage.count({ where: slot.usage });
       if (used + onTheWay >= slot.limit) {
         await tx.botReplyLimitHit.createMany({ data: [slot.hit], skipDuplicates: true });
@@ -387,7 +389,7 @@ export async function reserveVoiceNote(
     }
 
     const turn = await tx.voiceNoteTurn.create({
-      data: { scope, personKey, target, botId, universeKey, clientTurnId, deviceId, fingerprint, payer: hearing.payer!, providerId: hearing.provider?.id ?? null, seconds, state: 'reserved', replySource, createdAt: now },
+      data: { scope, personKey, target, botId, universeKey, clientTurnId, deviceId, fingerprint, payer: hearing.payer!, providerId: hearing.provider?.id ?? null, seconds, state: 'reserved', replySource, createdAt: askedAt },
     });
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);

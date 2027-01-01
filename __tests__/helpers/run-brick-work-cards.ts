@@ -475,6 +475,27 @@ async function main() {
       await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
       await prisma.meterRequest.deleteMany({ where: { personId: ownerId } });
 
+      // A job that is going on is ended only by usage already counted, never by a typed reply on its way. With the share full
+      // and one reply left, the next round goes on, and a card asking for more names the share, not everything
+      await prisma.brickWorkCard.updateMany({ data: { heldUntil: null } });
+      const going = await start();
+      await mustPass(model(going));
+      await reportRound(going.id, 1);
+      await prisma.botsAiUsage.createMany({ data: Array.from({ length: share }, () => ({
+        botId: toId, providerId: route.provider, talkedPersonId: ownerId, channel: 'task',
+      })) });
+      await filler(fairUsage.signedIn - share - 2);
+      const typed = await prisma.replyPlace.create({ data: {
+        botId: toId, replyId: '$' + randomUUID(), personKey: 'person:' + ownerId, guest: false, source: 'universe-ai',
+        askedAt: new Date(), renewedAt: new Date(),
+      } });
+      await mustPass(model(going));
+      assert.equal((await readWorkRecord(ownerId, held.id))!.usedUp?.limit, 'tasks');
+      await mustPass(end(going));
+      await receipt(null);
+      await prisma.replyPlace.delete({ where: { botId_replyId: { botId: typed.botId, replyId: typed.replyId } } });
+      await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: ownerId } });
+
       // A job let in a moment before the window was begun counts in that window
       await prisma.brickWorkCard.updateMany({ data: { heldUntil: null } });
       const windowKey = 'ua:person:' + ownerId;

@@ -143,6 +143,9 @@ const inFlightSeconds = async () => {
 const spentSeconds = async () =>
   Number((await prisma.meterEvent.aggregate({ where: { kind: 'speech', payerKind: 'universe', occurredAt: { gte: monthStartNow() } }, _sum: { quantity: true } }))._sum.quantity ?? 0);
 
+/** The Brick's reply window began then: a note backdated in a test was asked inside it. */
+const windowBegan = (capped: string, startedAt: Date) => prisma.replyWindow.updateMany({ where: { key: { contains: capped } }, data: { startedAt } });
+
 async function newBot(name: string) {
   const roomId = (await prisma.room.findFirstOrThrow({ where: { world: { universeId: universes[0] } }, select: { id: true } })).id;
   return (await prisma.bot.create({ data: { roomId, name, createdById: makerId } })).id;
@@ -808,6 +811,7 @@ run('voice notes for every bot, in a real database', () => {
       const person = `heard-${randomUUID()}`;
       const heard = turnOf(await reserveFor(capped, person, { seconds: 10 }));
       const long = new Date(Date.now() - 40 * 60_000);
+      await windowBegan(capped, long);
       // Heard 40 minutes ago, its text kept for another hour: the person can still be answered, so the reply is spoken for
       await prisma.voiceNoteTurn.update({ where: { id: heard.id }, data: { state: 'heard', createdAt: long, bufferUntil: new Date(Date.now() + 60 * 60_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
@@ -823,6 +827,7 @@ run('voice notes for every bot, in a real database', () => {
       const first = turnOf(await reserveFor(capped, person, { seconds: 10 }));
       // Reserved a quarter of an hour ago, heard a minute later: its words are kept until 12 minutes from now, so its answer can still be made
       const reservedAt = new Date(Date.now() - 15 * 60_000 - 5_000);
+      await windowBegan(capped, reservedAt);
       await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'heard', createdAt: reservedAt, bufferUntil: new Date(Date.now() + 12 * 60_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
       // Once its words are no longer kept it can never be answered: it holds no place
@@ -866,7 +871,9 @@ run('voice notes for every bot, in a real database', () => {
       const person = `late-${randomUUID()}`;
       const first = turnOf(await reserveFor(capped, person, { seconds: 10 }));
       // Reserved 40 minutes ago, heard soon after, its answer lease taken only now: a live lease with no reply reported yet is one reply on its way
-      await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'answering', generation: 2, createdAt: new Date(Date.now() - 40 * 60_000), leaseUntil: new Date(Date.now() + 2 * 60_000) } });
+      const longAgo = new Date(Date.now() - 40 * 60_000);
+      await windowBegan(capped, longAgo);
+      await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'answering', generation: 2, createdAt: longAgo, leaseUntil: new Date(Date.now() + 2 * 60_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
       // The lease runs out with nothing reported: it holds no place
       await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { leaseUntil: new Date(Date.now() - 1_000) } });
@@ -888,6 +895,29 @@ run('voice notes for every bot, in a real database', () => {
       // The typed reply ends with no usage: its place is free
       await givePlacesBack([{ botId: capped, replyId: '$typed' }]);
       expect(await ask('$other')).toEqual({ allowed: true });
+    });
+
+    it('leaves a note from before the window turned out of the new window', async () => {
+      const capped = await newBot('Capped turn');
+      await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 1 } });
+      const person = `turned-${randomUUID()}`;
+      const first = turnOf(await reserveFor(capped, person, { seconds: 10 }));
+      await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'heard', bufferUntil: new Date(Date.now() + 10 * 60_000) } });
+      const { createdAt } = await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: first.id } });
+      // The window turns after that note was asked
+      await prisma.replyWindow.updateMany({ where: { key: { contains: capped } }, data: { startedAt: new Date(createdAt.getTime() + 1) } });
+      expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: true });
+    });
+
+    it('counts both of two notes that begin a window together', async () => {
+      const capped = await newBot('Capped together');
+      await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 2 } });
+      const person = `together-${randomUUID()}`;
+      const start = Date.now();
+      turnOf(await reserveFor(capped, person, { seconds: 10 }, new Date(start + 5)));
+      // Asked a few milliseconds earlier, taken second
+      turnOf(await reserveFor(capped, person, { seconds: 10 }, new Date(start)));
+      expect(await reserveFor(capped, person, { seconds: 10 }, new Date(start + 10))).toMatchObject({ ok: false, reason: 'reply-limit' });
     });
 
     it('pairs each reported reply with one note being answered: two notes, one reply reported, leaves one on the way', async () => {

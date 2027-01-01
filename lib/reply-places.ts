@@ -64,7 +64,8 @@ async function handedOn(db: Db, notes: NoteRow[]): Promise<Set<string>> {
   if (named.length === 0) return new Set();
   const places = await db.replyPlace.findMany({ where: { OR: named.map((note) => ({ botId: note.botId, replyId: note.clientTurnId })) }, select: { botId: true, replyId: true } });
   const rows = await db.botsAiUsage.findMany({
-    where: { OR: named.map((note) => ({ botId: note.botId, replyId: note.clientTurnId })), greeting: false, imageRead: false },
+    // A failed report counts nothing, so its note still holds its place while it can be answered
+    where: { OR: named.map((note) => ({ botId: note.botId, replyId: note.clientTurnId })), error: false, greeting: false, imageRead: false },
     select: { botId: true, replyId: true },
   });
   return new Set([...places, ...rows].map((one) => JSON.stringify([one.botId, one.replyId])));

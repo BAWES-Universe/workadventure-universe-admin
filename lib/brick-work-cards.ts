@@ -222,7 +222,7 @@ async function admitRound(tx: Tx, row: Card, now: Date) {
   const settings = await roomSettings(tx);
   const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
   // A job under way finishes: only usage that is really spent stops it, not what is still on its way
-  if (!room.ok && room.whole && !room.busy) return 'usage';
+  if (!room.ok && room.spent) return 'usage';
   const since = await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
   // The calls of this try already counted: the place is held until there is one more
   const reported = await tx.botsAiUsage.count({ where: {
@@ -474,7 +474,7 @@ export async function workCardCommand(input: WorkCommand) {
 async function usedUpNow(ownerId: string, now: Date) {
   const room = await goalsRoom(ownerId, now, prisma, await roomSettings(prisma));
   if (room.ok || room.busy) return null;
-  const limit = room.whole ? 'replies' as const : 'tasks' as const;
+  const limit = room.spent ? 'replies' as const : 'tasks' as const;
   // A person with none has no time it is back, and more usage is a multiple of their number: asking cannot help
   if (room.noUsage) return { limit, canAsk: false, asked: false };
   return { limit, resumesAt: room.resumesAt.toISOString(), canAsk: true, asked: !!await openRequestFor(ownerId, limit) };

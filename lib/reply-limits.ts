@@ -12,7 +12,7 @@ import { activeMember } from '@/lib/brick-members';
 import { takesMyKey, answersNow } from '@/lib/brick-own-key';
 import { countedSince } from '@/lib/usage-window';
 import { SPEECH_LOCK } from '@/lib/speech-reserved';
-import { isLive, lockReplies, notesOnTheWay, ON_THE_WAY_MS, placesOnTheWay, readReplyId, sweepPlaces } from '@/lib/reply-places';
+import { isLive, lockReplies, notesOnTheWay, placesOnTheWay, readReplyId, sweepPlaces } from '@/lib/reply-places';
 
 /**
  * Reply limits (game #1159), decided by Khalid 19 Oct and 26 Oct 2026:
@@ -302,7 +302,8 @@ async function holdPlace(
     if (await tx.botsAiUsage.findFirst({ where: { botId, replyId, error: false, greeting: false, imageRead: false }, select: { id: true } })) return null;
     // A note's reply was asked for when the note was reserved
     const note = await tx.voiceNoteTurn.findFirst({ where: { scope: 'bot', botId, clientTurnId: replyId, personKey, released: false }, select: { createdAt: true } });
-    const noteAskedAt = note && note.createdAt.getTime() > now.getTime() - ON_THE_WAY_MS ? note.createdAt : null;
+    // However late it is answered: a note that can no longer be answered never gets here
+    const noteAskedAt = note?.createdAt ?? null;
     // A typed reply is never dated before a window it was just checked in: a message asked a moment later may have begun it first
     let typedAskedAt = now;
     // A look that is going on is left out on purpose: a person's own message comes before a Brick's own work

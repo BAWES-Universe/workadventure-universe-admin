@@ -240,7 +240,12 @@ export async function POST(request: NextRequest) {
           try {
             return await locked(false);
           } catch (err) {
-            console.error('Could not write a reply row together with its place, writing the row alone:', err);
+            console.error('Could not write a reply row together with its place, writing them one by one:', err);
+          }
+          try {
+            return await write(prisma as unknown as Prisma.TransactionClient);
+          } catch (err) {
+            console.error('Could not write a reply row with when it was asked, writing the row alone:', err);
           }
         }
         return await insert(prisma);
