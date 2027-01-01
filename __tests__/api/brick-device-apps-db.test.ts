@@ -136,6 +136,39 @@ run('small apps for a linked device, in a real database', () => {
     expect(await deviceApp('bdt_wrong', app.appId, 2)).toMatchObject({ ok: false, status: 401 });
   });
 
+  it('tells the device whether there is a good version to go back to', async () => {
+    const owner = await person('nada');
+    const pip = await brick(owner.id);
+    const device = await linked(owner, [pip]);
+    const before = async () => {
+      const list = await deviceApps(device.token, undefined);
+      return list.ok ? list.apps.map((app) => app.before) : list.error;
+    };
+    const { appId } = await saved(owner, pip, { source: 'one' });
+    expect(await before()).toEqual([false]);
+    await saved(owner, pip, { appId, source: 'two' });
+    expect(await before()).toEqual([true]);
+    // A version that stopped is not one to go back to
+    await appEnded(device.token, appId, 2, 'error', 1);
+    await saved(owner, pip, { appId, source: 'three' });
+    expect(await before()).toEqual([false]);
+  });
+
+  it('says which devices wait for their update before they can run a change', async () => {
+    const owner = await person('omar');
+    const pip = await brick(owner.id);
+    const older = await linked(owner, [pip], 2);
+    const newer = await linked(owner, [pip], 3);
+    const made = await saved(owner, pip, { engine: 3 });
+    expect(made.placed.map((device) => device.deviceId)).toEqual([newer.id]);
+    expect(made.waiting.map((device) => device.deviceId)).toEqual([older.id]);
+    const { appId } = await saved(owner, pip, { name: 'Tea', symbol: 'cup' });
+    const changed = await saved(owner, pip, { appId, name: 'Tea', symbol: 'cup', engine: 3, source: 'new' });
+    expect(changed.placed.map((device) => device.deviceId)).toEqual([newer.id]);
+    expect(changed.waiting.map((device) => device.deviceId)).toEqual([older.id]);
+    expect(await deviceApp(older.token, appId, 2)).toMatchObject({ ok: false, status: 404 });
+  });
+
   it('keeps the version before, and only that one', async () => {
     const owner = await person('dana');
     const pip = await brick(owner.id);
@@ -246,6 +279,10 @@ run('small apps for a linked device, in a real database', () => {
     expect(await saveApp({ botId: pip, userUuid: owner.uuid, ...dice({ appId: gold.appId, name: 'Gold dice' }) })).toEqual({ ok: true, reason: 'symbol-taken' });
     // A change to an app does not clash with itself
     await saved(owner, pip, { appId: first.appId, source: 'new' });
+    // A green a shade off is the same green, and a built-in app's look is taken too
+    expect(await saveApp({ botId: pip, userUuid: owner.uuid, ...dice({ name: 'Third', look: look('#249a70') }) })).toEqual({ ok: true, reason: 'symbol-taken' });
+    expect(await saveApp({ botId: pip, userUuid: owner.uuid, ...dice({ name: 'Draw', symbol: 'pencil', look: look('#f0589c') }) })).toEqual({ ok: true, reason: 'symbol-taken' });
+    await saved(owner, pip, { name: 'Blue draw', symbol: 'pencil', look: look('#2244cc') });
   });
 
   it('takes the apps off with the Brick’s seat, and erases them with a hand-over or a delete', async () => {

@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { APP_END_REASONS, APP_ENGINE_MAX, APP_LINE_MAX, APP_NAME_MAX, APP_SOURCE_MAX, APP_SYMBOLS, APP_USES, APPS_PER_DEVICE, type AppLook } from './app-values';
+import { APP_END_REASONS, APP_ENGINE_MAX, APP_LINE_MAX, APP_NAME_MAX, APP_SOURCE_MAX, APP_SYMBOLS, APP_USES, APPS_PER_DEVICE, BUILT_IN_APPS, sameColour, type AppLook } from './app-values';
 import { readPublicKey, signedBy } from './crypto';
 import { badRequest, deviceRefused, staleChallenge, tooMany, type Refusal } from './errors';
 import { withinLimits } from './limits';
@@ -32,7 +32,8 @@ export interface FullDevice extends DeviceRef {
   apps: { id: string; name: string }[];
 }
 
-export type Saved = { ok: true; appId: string; revision: number; placed: DeviceRef[]; full: FullDevice[] } | { ok: true; reason: AppReason } | Refusal;
+/** `waiting`: devices whose board can't run this text yet. They need their update; one that had the app keeps its old text. */
+export type Saved = { ok: true; appId: string; revision: number; placed: DeviceRef[]; full: FullDevice[]; waiting: DeviceRef[] } | { ok: true; reason: AppReason } | Refusal;
 
 interface Version {
   name: string;
@@ -108,11 +109,13 @@ const onDevice = (tx: Tx, deviceId: string) =>
     select: { app: { select: { id: true, name: true, symbol: true, revision: true, versions: { orderBy: { revision: 'desc' }, take: 1, select: { look: true } } } } },
   });
 
-/** Whether another app on one of these devices shows the same symbol in the same colour. */
+/** Whether a built-in app, or another app on one of these devices, shows this symbol in a colour that looks the same. */
 async function symbolTaken(tx: Tx, deviceIds: string[], symbol: string, color: string, but?: string): Promise<boolean> {
+  if (BUILT_IN_APPS.some((app) => app.symbol === symbol && sameColour(app.color, color))) return true;
   for (const deviceId of deviceIds) {
     for (const { app } of await onDevice(tx, deviceId)) {
-      if (app.id !== but && app.symbol === symbol && (app.versions[0]?.look as unknown as AppLook | undefined)?.colors[0] === color) return true;
+      const theirs = (app.versions[0]?.look as unknown as AppLook | undefined)?.colors[0];
+      if (app.id !== but && app.symbol === symbol && theirs && sameColour(theirs, color)) return true;
     }
   }
   return false;
@@ -147,12 +150,13 @@ export async function saveApp(input: { botId: unknown; userUuid: unknown; appId?
     if (input.appId !== undefined) {
       const app = await ownApp(tx, who, input.appId);
       if (!app) return noApp;
-      const places = await tx.brickDeviceAppPlace.findMany({ where: { appId: app.id }, select: { device: { select: { id: true, name: true } } } });
+      const places = await tx.brickDeviceAppPlace.findMany({ where: { appId: app.id }, select: { device: { select: { id: true, name: true, appEngine: true } } } });
       const ids = places.map((place) => place.device.id);
       await lockDevices(tx, ids);
       if (await symbolTaken(tx, ids, version.symbol, version.look.colors[0], app.id)) return { ok: true, reason: 'symbol-taken' };
       const revision = await revise(tx, app, version);
-      return { ok: true, appId: app.id, revision, placed: places.map((place) => ref(place.device)), full: [] };
+      const runs = (place: (typeof places)[number]) => (place.device.appEngine ?? 0) >= version.engine;
+      return { ok: true, appId: app.id, revision, placed: places.filter(runs).map((place) => ref(place.device)), full: [], waiting: places.filter((place) => !runs(place)).map((place) => ref(place.device)) };
     }
 
     const asked = deviceOfTurn(input.turnId);
@@ -176,7 +180,7 @@ export async function saveApp(input: { botId: unknown; userUuid: unknown; appId?
       await tx.brickDeviceAppPlace.create({ data: { deviceId: device.id, appId: app.id } });
       placed.push(ref(device));
     }
-    return { ok: true, appId: app.id, revision: 1, placed, full };
+    return { ok: true, appId: app.id, revision: 1, placed, full, waiting: candidates.filter((device) => !able.includes(device)).map(ref) };
   });
 }
 
@@ -296,7 +300,8 @@ const held = (tx: Tx, device: { deviceId: string; ownerId: string }, appId?: str
           id: true,
           revision: true,
           bot: { select: { deviceSeats: { where: { deviceId: device.deviceId }, select: { id: true } } } },
-          versions: { orderBy: { revision: 'desc' }, take: 1 },
+          // The current revision and the one before
+          versions: { orderBy: { revision: 'desc' }, take: 2 },
         },
       },
     },
@@ -310,7 +315,7 @@ export async function deviceApps(token: unknown, engine: unknown, now: Date = ne
     if (!device) return deviceRefused;
     const { appsRev } = await tx.brickDevice.update({ where: { id: device.deviceId }, data: engine === undefined ? {} : { appEngine: engine }, select: { appsRev: true } });
     const apps = (await held(tx, device)).map(({ app }) => {
-      const [version] = app.versions;
+      const [version, before] = app.versions;
       return {
         id: app.id,
         revision: app.revision,
@@ -322,6 +327,8 @@ export async function deviceApps(token: unknown, engine: unknown, now: Date = ne
         engine: version.engine,
         uses: version.uses,
         look: version.look,
+        // Whether "Old one" has anything good to go back to
+        before: !!before && before.revision === app.revision - 1 && !before.endReason,
       };
     });
     return { ok: true as const, rev: appsRev, apps };
