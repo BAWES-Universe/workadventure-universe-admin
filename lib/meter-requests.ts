@@ -8,8 +8,11 @@ import { prisma } from '@/lib/db';
  * it. Nothing the person said is kept, only that they asked and when.
  */
 
-/** What a person can ask for more of: computer time, or Instant Apps credit. Chat and voice keep their own fair usage. */
-export type AskedFor = 'computer' | 'apps';
+/**
+ * What a person can ask for more of: computer time, Instant Apps credit, Universe AI replies, Drive space, or the replies goals and
+ * tasks may use (`tasks`: chat still has room then, so a chat reply must not close this ask as it closes one for `replies`).
+ */
+export type AskedFor = 'computer' | 'apps' | 'replies' | 'storage' | 'tasks';
 
 export interface OpenRequest {
   id: string;
@@ -54,13 +57,21 @@ export async function askForMore(personId: string, now: Date = new Date(), what:
   throw new Error('Could not record the ask for more');
 }
 
+/** The lock an ask holds until it is saved. A grant takes it before it reads the clock, so it never skips an ask that was saved meanwhile. */
+export const lockRequests = (tx: Prisma.TransactionClient, personId: string, what: AskedFor) => tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
+
 /** The request a person has open, if any. */
 export async function openRequestFor(personId: string, what?: AskedFor, db: Pick<typeof prisma, 'meterRequest'> = prisma): Promise<OpenRequest | null> {
   const open = await db.meterRequest.findFirst({ where: { personId, answeredAt: null, ...(what ? { what } : {}) }, orderBy: { createdAt: 'desc' } });
   return open ? { id: open.id, personId: open.personId, what: open.what, createdAt: open.createdAt, askedByBrickId: open.askedByBrickId } : null;
 }
 
-/** Everyone waiting, oldest first. */
+/** Everyone waiting, each with the ask they have waited on longest, oldest first. All of them: a page's counts and search are over everyone. */
+export async function everyoneWaiting(): Promise<{ personId: string; what: string; createdAt: Date }[]> {
+  return prisma.meterRequest.findMany({ where: { answeredAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], distinct: ['personId'], select: { personId: true, what: true, createdAt: true } });
+}
+
+/** The longest waiting, oldest first. */
 export async function openRequests(): Promise<OpenRequest[]> {
   const rows = await prisma.meterRequest.findMany({ where: { answeredAt: null }, orderBy: { createdAt: 'asc' }, take: 200 });
   return rows.map((row) => ({ id: row.id, personId: row.personId, what: row.what, createdAt: row.createdAt }));
@@ -75,12 +86,60 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   // Under the lock an ask holds until it is saved: a grant that answers while an ask is being written waits for it, so it never misses one
   // that was already asked for before the grant began
   const answer = async (tx: Prisma.TransactionClient) => {
-    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
+    await lockRequests(tx, personId, what);
     const { count } = await tx.meterRequest.updateMany({ where: { personId, what, answeredAt: null, createdAt: { lte: askedUntil } }, data: { answeredAt: now, grantKey } });
     return count;
   };
   // Inside the grant's own transaction the answer is saved with the grant or not at all, so a grant that is saved never leaves an ask it answered open
   return within ? answer(within) : prisma.$transaction(answer);
+}
+
+/** `answerRequests` for many people at once, inside the caller's transaction: two round trips however long the list is. */
+export async function answerRequestsOfMany(personIds: readonly string[], grantKey: string, now: Date, what: AskedFor, within: Prisma.TransactionClient): Promise<void> {
+  if (personIds.length === 0) return;
+  // The same lock per person as `answerRequests`, taken in the order given
+  await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || person.id || ${`:${what}`}::text)) FROM unnest(${[...personIds]}::text[]) AS person(id)`);
+  await within.meterRequest.updateMany({ where: { personId: { in: [...personIds] }, what, answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now, grantKey } });
+}
+
+/**
+ * A gift was ended: an Instant Apps request it answered (the only kind a gift answers) is open again for anyone it has written no credit
+ * for. Not one they have asked again since, one other credit for Apps has met since, nor one the gift's shared amount already holds credit for.
+ * One lock query and one update, however many there are. Answers with the people whose ask was opened again.
+ */
+export async function reopenRequests(grantKey: string, programId: string, within: Prisma.TransactionClient, now: Date = new Date()): Promise<string[]> {
+  await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || one.person_id || ':apps')) FROM (SELECT person_id FROM meter_requests WHERE grant_key = ${grantKey} AND what = 'apps' ORDER BY person_id) AS one`);
+  // A later gift to the same person, still active, also answers what this one did without having paid for it: the request moves to that gift,
+  // and ending that one asks again in turn
+  await within.$executeRaw(Prisma.sql`
+    WITH held AS (
+      -- Held until the move is kept, so ending one of them waits and then asks again. One being ended or changed right now is passed over
+      -- (waiting for it could wait on each other): the request is then simply open again
+      SELECT id, request_key, created_at FROM grant_programs
+      WHERE kind = 'gift' AND status = 'active' AND id <> ${programId} AND request_key IS NOT NULL
+        AND EXISTS (SELECT 1 FROM grant_rules g JOIN grant_recipients gr ON gr.rule_id = g.id JOIN meter_requests r ON r.person_id = gr.user_id
+          WHERE g.program_id = grant_programs.id AND r.grant_key = ${grantKey} AND r.what = 'apps')
+      FOR SHARE SKIP LOCKED
+    ), later AS (
+      SELECT r.id, (array_agg('gift:' || p.request_key ORDER BY p.created_at DESC))[1] AS grant_key
+      FROM meter_requests r
+      JOIN held p ON p.created_at >= r.created_at
+      JOIN grant_rules g ON g.program_id = p.id AND g.state = 'current' AND g.recipient_type = 'people' AND 'instant_apps' = ANY(g.covers)
+        AND (g.claim_ends_at IS NULL OR g.claim_ends_at > (${now.toISOString()}::timestamptz AT TIME ZONE 'UTC'))
+      JOIN grant_recipients gr ON gr.rule_id = g.id AND gr.user_id = r.person_id
+      WHERE r.grant_key = ${grantKey} AND r.what = 'apps'
+        AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.program_id = ${programId} AND (l.person_id = r.person_id OR l.person_id IS NULL))
+      GROUP BY r.id
+    )
+    UPDATE meter_requests AS r SET grant_key = later.grant_key FROM later WHERE r.id = later.id`);
+  const opened = await within.$queryRaw<{ person_id: string }[]>(Prisma.sql`
+    UPDATE meter_requests AS r SET answered_at = NULL, grant_key = NULL
+    WHERE r.grant_key = ${grantKey} AND r.what = 'apps'
+      AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.program_id = ${programId} AND (l.person_id = r.person_id OR l.person_id IS NULL))
+      AND NOT EXISTS (SELECT 1 FROM meter_requests o WHERE o.person_id = r.person_id AND o.what = r.what AND o.id <> r.id AND (o.created_at > r.created_at OR o.answered_at IS NULL))
+      AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.person_id = r.person_id AND 'instant_apps' = ANY(l.covers) AND l.issued_at >= r.answered_at)
+    RETURNING r.person_id`);
+  return opened.map((row) => row.person_id);
 }
 
 /** The two team views name the Brick from its owner’s current list, never from words supplied by the caller. */

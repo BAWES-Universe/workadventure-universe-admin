@@ -158,6 +158,12 @@ async function answerAsksFromPools(tx: Tx, person: PersonFacts, now: Date): Prom
   }
 }
 
+/** The same for people whose asks were just opened again: one a shared amount meets (its own rules say which) is answered. */
+export async function answerFromSharedCredit(tx: Tx, personIds: string[], now: Date): Promise<void> {
+  if (personIds.length === 0 || !(await tx.creditLot.findFirst({ where: { subjectKey: { startsWith: 'pool:' }, covers: { has: 'instant_apps' } }, select: { id: true } }))) return;
+  for (const person of (await peopleFacts(tx, personIds)).values()) await answerAsksFromPools(tx, person, now);
+}
+
 type Issued = { lot: IssuedLot; skipped?: undefined } | { lot?: undefined; skipped: SkipReason | null };
 
 /**
@@ -257,6 +263,21 @@ async function issueOne(tx: Tx, rule: RuleFacts, personId: string, now: Date, se
   // Credit for Instant Apps arrived (a gift or a renewal): what the person asked for before now is answered, so a later ask is a new one
   if (rule.covers.includes('instant_apps') && rule.share === 'each') {
     await tx.meterRequest.updateMany({ where: { personId, what: 'apps', answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now, grantKey: `lot:${lot.id}` } });
+  }
+  // Answer in the same transaction that issues a People gift, even if the caller stops here.
+  // A key prefixed with a person's id alone does not distinguish a personal gift from a group grant.
+  if (
+    rule.programKind === 'gift' && rule.share === 'each' && rule.settlement === 'free' &&
+    rule.covers.length === 1 && rule.covers[0] === 'computers' &&
+    rule.recipient.kind === 'people' && rule.recipientIds.size === 1 && rule.recipientIds.has(personId)
+  ) {
+    const program = await tx.grantProgram.findUnique({ where: { id: rule.programId }, select: { requestKey: true, createdAt: true } });
+    if (program?.requestKey?.startsWith(`${personId}:`)) {
+      await tx.meterRequest.updateMany({
+        where: { personId, what: 'computer', answeredAt: null, createdAt: { lte: program.createdAt } },
+        data: { answeredAt: now, grantKey: program.requestKey },
+      });
+    }
   }
   return { lot: { lotId: lot.id, programId: rule.programId, periodKey: plan.periodKey, subjectKey, amountMicros: plan.amountMicros } };
 }

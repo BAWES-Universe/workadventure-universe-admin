@@ -1,9 +1,9 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within, cleanup } from '@testing-library/react';
 
-/** The Costs page (game #1999): what Universe AI costs us, from the meter's books, in the words the mock uses. */
+/** The detail behind the Budget page's "By person, Brick and day" (game #1999, the former Costs page): what Universe AI costs us, from the meter's books. */
 
 const fetchMock = jest.fn();
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
@@ -11,7 +11,7 @@ const replace = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
 jest.mock('next/link', () => ({ __esModule: true, default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
 
-import CostsPage from '@/app/admin/ai-providers/costs/page';
+import { CostsDetail as CostsPage } from '@/app/admin/components/costs-detail';
 import type { CostsReport } from '@/lib/meter-costs';
 
 // A day at midday where the reader is: it shows as that day in any time zone (the page shows days in the reader's own time)
@@ -20,7 +20,7 @@ const localNoon = (year: number, month: number, day: number) => new Date(year, m
 const report = (over: Partial<CostsReport> = {}): CostsReport => ({
   from: '2026-11-04',
   to: '2026-11-10',
-  totals: { costMicros: 39_800_000, people: 38, guests: 84, bricks: 57, computers: 6 },
+  totals: { costMicros: 39_800_000, partEstimated: false, people: 38, guests: 84, bricks: 57, computers: 6 },
   goes: [
     { key: 'models', title: 'AI models', ourMicros: 28_400_000, settledMicros: 26_000_000, uses: null, bytes: null, unpriced: 0, sure: 'Measured' },
     { key: 'voice', title: 'Voice', ourMicros: 4_600_000, settledMicros: 0, uses: null, bytes: null, unpriced: 3, sure: 'Estimated' },
@@ -51,7 +51,7 @@ const report = (over: Partial<CostsReport> = {}): CostsReport => ({
   ],
   guests: [{ universeKey: 'u1', name: 'BAWES Universe', guests: 61, replies: 148, costMicros: 1_320_000 }],
   days: [{ day: '2026-11-10', people: 31, costMicros: 8_900_000 }],
-  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString() }],
+  asked: [{ personId: 'sara', name: 'Sara', woka: [], askedAt: new Date().toISOString(), category: 'computer' }],
   askedMore: 0,
   given: [
     { grantKey: 'g1', personId: 'sara', name: 'Sara', woka: [], multiplier: 5, noLimit: false, startsAt: localNoon(2026, 11, 10), endsAt: localNoon(2026, 11, 30), ended: false, givenByName: 'Khalid', settlement: 'to_bill', billedAt: null, note: null, aboveUsualMicros: 4_200_000 },
@@ -89,6 +89,17 @@ describe('the Costs page', () => {
     expect(within(goes).getByTestId('costs-goes-files').textContent).toContain('Unknown');
   });
 
+  it('says the big total is part estimated only when some of it is', async () => {
+    answer(report({ totals: { costMicros: 4_180_000, partEstimated: true, people: 1, guests: 0, bricks: 1, computers: 0 } }));
+    render(<CostsPage />);
+    expect(await screen.findByText('cost to us · part estimated')).toBeTruthy();
+    cleanup();
+    answer();
+    render(<CostsPage />);
+    expect(await screen.findByText('cost to us')).toBeTruthy();
+    expect(screen.queryByText('cost to us · part estimated')).toBeNull();
+  });
+
   it('lists people with what they did, their extra usage, and one line for the rest', async () => {
     answer();
     render(<CostsPage />);
@@ -108,6 +119,16 @@ describe('the Costs page', () => {
     expect(within(bricks).getByText('111 replies on their own key')).toBeTruthy();
     expect(within(bricks).getByText('Paid by someone else')).toBeTruthy();
     expect(within(bricks).getByText(/55 more Bricks · /)).toBeTruthy();
+  });
+
+  it('never calls an ask computer time when the answer does not say what was asked for', async () => {
+    const row = { ...report().asked[0] };
+    delete row.category;
+    answer(report({ asked: [row] }));
+    render(<CostsPage />);
+    const asked = await screen.findByTestId('costs-asked');
+    expect(within(asked).getByRole('link', { name: 'Sara' })).toBeTruthy();
+    expect(asked.textContent).not.toContain('used up');
   });
 
   it('shows who asked for more and nobody waiting when none did', async () => {
@@ -213,7 +234,7 @@ describe('the Costs page', () => {
   });
 
   it('shows the dates now chosen even when a slower read of older dates comes back last', async () => {
-    const slow = report({ totals: { costMicros: 1_000_000, people: 1, guests: 1, bricks: 1, computers: 1 }, from: '2026-10-01' });
+    const slow = report({ totals: { costMicros: 1_000_000, partEstimated: false, people: 1, guests: 1, bricks: 1, computers: 1 }, from: '2026-10-01' });
     const quick = report();
     let releaseSlow: (value: unknown) => void = () => {};
     let calls = 0;
@@ -283,4 +304,22 @@ it('separates Apps from computer requests and names the asking Brick only on its
   expect(panel.textContent).not.toContain('for you');
   expect(panel.textContent).toContain('Computer time is used up for this month');
   expect(panel.textContent?.match(/Asked by/g)).toHaveLength(1);
+});
+
+it('keeps tasks and Drive requests distinct in the Arabic cost details', async () => {
+  const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
+  try {
+    const person = { personId: 'a', name: 'سارة', askedAt: TODAY.toISOString(), woka: [] };
+    answer(report({ asked: [{ ...person, category: 'tasks' }, { ...person, category: 'storage' }] }));
+    render(<CostsPage />);
+    const asked = await screen.findByTestId('costs-asked');
+    expect(screen.getByTestId('costs-page').getAttribute('dir')).toBe('rtl');
+    expect(asked.textContent).toContain('نفدت ردود Universe AI للأهداف والمهام مؤقتًا');
+    expect(asked.textContent).toContain('طلب مساحة إضافية في Drive');
+    expect(asked.textContent).not.toContain('نفد وقت الكمبيوتر');
+    expect(screen.getByTestId('costs-goes-voice').textContent).toContain('مرات استخدام بلا سعر حتى الآن 3');
+    expect(screen.getByTestId('costs-goes-computers').textContent).toContain('لم تتوفر حصيلتنا بعد');
+  } finally {
+    language.mockRestore();
+  }
 });

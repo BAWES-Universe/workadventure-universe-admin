@@ -1,5 +1,7 @@
 'use client';
 
+import { useAdminLanguage } from '../use-admin-language';
+
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -10,9 +12,8 @@ import { FormSheet } from '../components/form-sheet';
 import { EnabledPill, providerTypeLabel } from './components/provider-state';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { useToast } from '@/components/ui/toast';
-import { UniverseAiLimits } from '../components/limits';
-import { CapabilityPauses } from '../components/pauses';
 import { VoiceSection } from './voice-section';
+import { ChecksSection } from '../checks/section';
 
 interface AiProvider {
   providerId: string;
@@ -35,6 +36,7 @@ interface AiProvider {
 }
 
 export default function AiProvidersPage() {
+  const { ar } = useAdminLanguage();
   const router = useRouter();
   const replacePage = useReplacePage();
   const [providers, setProviders] = useState<AiProvider[]>([]);
@@ -175,7 +177,7 @@ export default function AiProvidersPage() {
             <Button asChild variant="outline" className="h-11">
               <Link href="/admin/ai-providers/costs">
                 <Coins className="mr-2 h-4 w-4" />
-                Costs
+                {ar ? 'الميزانية' : 'Budget'}
               </Link>
             </Button>
             <Button asChild variant="outline" className="h-11">
@@ -193,6 +195,8 @@ export default function AiProvidersPage() {
           </>
         }
       />
+
+      {allowed && <ChecksSection />}
 
       {error && <LoadError label="AI providers" retry={fetchProviders} />}
 
@@ -269,9 +273,10 @@ export default function AiProvidersPage() {
 
       {allowed && <VoiceSection />}
 
-      <CapabilityPauses />
 
-      <UniverseAiLimits />
+      <div className="grid min-w-0 gap-0.5">
+        <EntityRow href="/admin/limits" kind="provider" title={ar ? 'الحدود' : 'Limits'} chevron context={<StatLine items={[ar ? 'حصة كل شخص، والموارد المشتركة، وحدود الأمان' : 'What each person gets, what everyone shares, and the safety limits']} />} />
+      </div>
 
       <FormSheet
         open={makingDefault !== null}

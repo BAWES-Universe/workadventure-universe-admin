@@ -1,3 +1,4 @@
+import { CLEAR_LEFTOVERS_COMMAND } from '@/lib/computer-leftovers';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { LIST_INLINE_BYTES, LIST_MAX_BYTES, LIST_PIECE_END, LIST_READ_PIECE, LIST_SEND_PIECE, LIST_TRIES, asciiJson, checkOutsideManifest, readOutsideManifest, type OutsideManifest } from '@/lib/computer-outside';
 import * as Sentry from '@sentry/nextjs';
@@ -80,7 +81,7 @@ export interface ProviderOptions {
   /** Where the image stands (its build). Without it the image is taken to be there (tests). */
   image?: () => Promise<ImageState | null>;
   /** For tests: where the saved copy goes and what is saved. */
-  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
+  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>, askedAt?: Date) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
 }
 
 const creationId = (botId: string) => `brick:${botId}`;
@@ -413,6 +414,11 @@ export class Agent37ComputerProvider implements ComputerProvider {
    * The first time on a machine it also writes Hermes' config, and Hermes only reads that when it starts: so the machine is stopped and started
    * once, and `universe-up` is run again.
    */
+  async clearLeftovers(ref: string): Promise<void> {
+    const done = await this.client.exec(ref, CLEAR_LEFTOVERS_COMMAND, { timeoutMs: 2 * 60_000 });
+    if (done.exitCode !== 0) throw new Error(`Clearing leftovers ended with ${done.exitCode}`);
+  }
+
   async ready(ref: string, options?: { freshBoot?: boolean; stillMine?: () => Promise<boolean> }): Promise<MachineMark | null> {
     // Before EVERY stop or start of the machine in here (each restart waits for the machine to be down between the two, and a start that lost its wake must never send one after the stop that replaced it was proved): the wake is
     // renewed (a fenced beat) and must still be this start's, else nothing is sent (Opus on #1040)
@@ -455,6 +461,9 @@ export class Agent37ComputerProvider implements ComputerProvider {
       await owned();
       await this.untilHealthy(ref, instance.url);
       up = await again(await this.up(ref));
+      // Still waiting for a restart after the one just made (the machine came back on the same boot, or its boot could not be read): Hermes has not read
+      // its config, so the computer is not ready. Asked again by the next job, which restarts it once more.
+      if (up.restart) throw new Error('The computer still needs a restart');
     }
     if (!up.ready) throw new Error(`The computer is not ready${up.reason ? ` (${up.reason})` : ''}`);
     // Last, once the computer is as it should be and before any job has used it: the mark the take-over fence tells the agent's processes by (everything already
@@ -666,8 +675,9 @@ export class Agent37ComputerProvider implements ComputerProvider {
       await this.wake(ref);
     }
     const url = (await this.client.getInstance(ref)).url || instance.url;
+    const askedAt = new Date();
     const archive = await this.client.archive(url);
-    const saved = await this.copies.store(botId, archive.body as ReadableStream<Uint8Array>);
+    const saved = await this.copies.store(botId, archive.body as ReadableStream<Uint8Array>, askedAt);
     return { bytes: saved.bytes, savedAt: saved.savedAt };
   }
 
@@ -979,12 +989,12 @@ export class Agent37ComputerProvider implements ComputerProvider {
       throw new TurnNotSent(error instanceof Error ? error.message : 'The computer could not be found');
     }
     const response = await this.client.openTurn(url, input, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async reattachTurn(ref: string, responseId: string, signal?: AbortSignal): Promise<AsyncGenerator<TurnEvent>> {
     const response = await this.client.reattachTurn(await this.urlOf(ref), responseId, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async cancelTurn(ref: string, responseId: string): Promise<void> {

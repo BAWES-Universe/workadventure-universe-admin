@@ -22,8 +22,9 @@ import { ModelPicker } from '../../components/ds/model-picker';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { PickCard, Radio, Segmented } from '@/components/ui/choice';
 import { AiKeyFailure, aiKeyError, aiKeyFailureText, useAiKeys } from '../../hooks/use-ai-keys';
+import { KeyModels } from './key-models';
 import { RenameButton, RenameKey } from './rename-key';
-import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText } from './key-text';
+import { DOWN_PHRASE, StatusPill, isRefusing, names, sinceText, withNotWorking } from './key-text';
 import { RefusingActions, refusingText } from './refusing';
 import { VoiceKeyCard } from './voice-key-card';
 import { ChangeSpeechAddress } from './change-speech-address';
@@ -59,6 +60,9 @@ const routesOf = (key: AnyKey) => (isVoiceKey(key) ? '/api/me/voice-keys' : '/ap
 /** Bots running on a key, across the universes it is lent to. */
 const botsOn = (key: AnyKey) => key.lentTo.reduce((total, lent) => total + lent.bots.length, 0);
 
+/** Shared Bricks of other people whose chats with this person run on the key (text keys only). */
+const chatsOn = (key: AnyKey): string[] => ('yourChats' in key ? (key.yourChats ?? []) : []);
+
 /** What revoking does to the bots on a key, in the mock's words: who moves, who is told, that adding it again won't move them back. */
 function revokeEffect(key: AnyKey): string {
   if (isVoiceKey(key)) {
@@ -74,18 +78,22 @@ function revokeEffect(key: AnyKey): string {
         lent.ownedByYou ? '' : `, and the owner of ${lent.universeName} is told`
       }.`;
     });
-  if (lines.length === 0) return '';
+  const chats = chatsOn(key);
+  const yours = chats.length === 0 ? '' : ` Your chats with ${names(chats)} move to Universe AI, on your own allowance.`;
+  if (lines.length === 0) return yours;
   const all = key.lentTo.flatMap((lent) => lent.bots.map((bot) => bot.name));
-  return ` ${lines.join(' ')} Adding the key again later does not move ${names(all)} back.`;
+  return ` ${lines.join(' ')} Adding the key again later does not move ${names(all)} back.${yours}`;
 }
 
 /** The Danger zone's line under Revoke. */
 function dangerLine(key: AnyKey): string {
   const bots = botsOn(key);
   if (isVoiceKey(key)) return bots === 0 ? 'Deletes it everywhere. No Brick uses it now.' : `Deletes it everywhere. ${bots === 1 ? 'Its Brick replies' : `Its ${bots} Bricks reply`} in text.`;
-  if (bots === 0) return 'Deletes it everywhere. No Brick runs on it now.';
+  const chats = chatsOn(key);
+  const yours = chats.length === 0 ? '' : ` Your chats with ${names(chats)} move to Universe AI.`;
+  if (bots === 0) return chats.length === 0 ? 'Deletes it everywhere. No Brick runs on it now.' : `Deletes it everywhere.${yours}`;
   const told = key.lentTo.some((lent) => lent.bots.length > 0 && !lent.ownedByYou);
-  return `Deletes it everywhere. ${bots === 1 ? 'Its Brick moves' : `Its ${bots} Bricks move`} to Universe AI${told ? ' and each universe owner is told' : ''}.`;
+  return `Deletes it everywhere. ${bots === 1 ? 'Its Brick moves' : `Its ${bots} Bricks move`} to Universe AI${told ? ' and each universe owner is told' : ''}.${yours}`;
 }
 
 /** The sentence under a Down key, in the mock's words: since when, why, what its bots do meanwhile, and the 5-minute recheck. */
@@ -95,12 +103,20 @@ function downText(key: AiKeySummary): string {
   const bots = key.lentTo.flatMap((lent) => lent.bots.map((bot) => bot.name));
   const one = bots.length === 1;
   const own = key.address !== null;
-  const meanwhile =
+  const lentBots =
     bots.length === 0
       ? ''
       : key.ifDown === 'stop'
         ? ` ${names(bots)} ${one ? 'rests' : 'rest'} until it’s back.`
         : ` ${names(bots)} ${one ? 'replies' : 'reply'} on Universe AI until it’s back${own ? `, so ${one ? 'its' : 'their'} conversations leave your computer meanwhile` : ''}.`;
+  const chats = chatsOn(key);
+  const yours =
+    chats.length === 0
+      ? ''
+      : key.ifDown === 'stop'
+        ? ` Your chats with ${names(chats)} rest until it’s back.`
+        : ` Your chats with ${names(chats)} are answered on Universe AI until it’s back${own ? ', so they leave your computer meanwhile' : ''}.`;
+  const meanwhile = `${lentBots}${yours}`;
   return `Down since ${sinceText(key.downSince ?? new Date().toISOString())}: ${subject} ${phrase}.${meanwhile} Universe checks again, at most every 5 minutes, whenever a Brick needs it, and switches back as soon as the key answers.`;
 }
 
@@ -273,6 +289,15 @@ export default function AiKeysPage() {
   const voiceKeys = voiceResult.status === 'ready' ? voiceResult.items : [];
   // Text and voice keys in the order they were added
   const keys: AnyKey[] = [...textKeys, ...voiceKeys].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  // A notice about one key opens the page at that key (`#key-…`). The cards are not there yet when the address is followed
+  const shownAtKey = useRef(false);
+  useEffect(() => {
+    if (shownAtKey.current || textResult.status !== 'ready' || !window.location.hash.startsWith('#key-')) return;
+    const card = document.getElementById(window.location.hash.slice(1));
+    if (!card) return;
+    shownAtKey.current = true;
+    card.scrollIntoView({ block: 'start' });
+  });
 
   return (
     <div className="grid gap-6" data-testid="ai-keys-page">
@@ -327,6 +352,7 @@ export default function AiKeysPage() {
       ) : (
         <article
           key={key.id}
+          id={`key-${key.id}`}
           className={`grid gap-4 rounded-2xl border bg-foreground/[.03] p-4 ${key.status === 'down' || isRefusing(key) ? 'border-[rgb(245_196_81/0.55)]' : 'border-foreground/10'}`}
           data-testid="ai-key"
         >
@@ -348,7 +374,7 @@ export default function AiKeysPage() {
                   <ProviderLogo info={key.kind ? kindInfo(key.kind) : undefined} />
                   <h2 className="orbit-display text-lg font-bold [overflow-wrap:anywhere]">{key.name}</h2>
                   <RenameButton name={key.name} onClick={() => setRenaming(key.id)} />
-                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} />
+                  <StatusPill down={key.status === 'down'} refusing={isRefusing(key)} notWorking={key.notWorking?.length ?? 0} />
                 </>
               )}
             </div>
@@ -363,6 +389,19 @@ export default function AiKeysPage() {
             <p className="text-[15px] leading-snug text-muted-foreground" data-testid="ai-key-down-text">
               {downText(key)}
             </p>
+          )}
+          {key.status !== 'down' && (
+            <KeyModels
+              keyItem={key}
+              fallback={(key.notWorking?.length ?? 0) > 0 ? (
+                <p className="text-[15px] leading-snug text-muted-foreground [overflow-wrap:anywhere]" data-testid="ai-key-not-working">
+                  <span className="font-semibold text-[#F5C451]">Not working: {key.notWorking.join(', ')}.</span> {key.kindLabel} doesn’t answer with {key.notWorking.length === 1 ? 'it' : 'them'} on this key.{' '}
+                  {key.repliesWith
+                    ? `Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with ${key.repliesWith} until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}.`
+                    : `Until ${key.notWorking.length === 1 ? 'it answers' : 'they answer'}, Bricks that use ${key.notWorking.length === 1 ? 'it' : 'them'} reply with another model on this key, or ${key.ifDown === 'stop' ? 'stop replying' : 'with Universe AI'} if none can.`}
+                </p>
+              ) : null}
+            />
           )}
           {isRefusing(key) && (
             <div className="grid gap-3" data-testid="ai-key-refusing">
@@ -411,7 +450,12 @@ export default function AiKeysPage() {
                 <div className="flex items-center gap-2 rounded-xl bg-foreground/[.04] py-1 pl-3 pr-1">
                   <span className="min-w-0 flex-1 text-[13px]" data-testid="lent-models">
                     <span className="block text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Models</span>
-                    <span className="block [overflow-wrap:anywhere]">{lent.models ? `Only ${lent.models.join(', ')}` : 'All models'}</span>
+                    <span className="block [overflow-wrap:anywhere]">{lent.models ? `Only ${withNotWorking(lent.models, key.notWorking)}` : 'All models'}</span>
+                    {key.status !== 'down' && lent.models && lent.models.length > 0 && lent.models.every((model) => key.notWorking?.includes(model)) && (
+                      <span className="block text-[#F5C451]" data-testid="lent-none-working">
+                        None of these works, so Bricks there {key.ifDown === 'stop' ? 'have stopped replying' : 'reply on Universe AI'}.
+                      </span>
+                    )}
                   </span>
                   <Button variant="outline" className="h-11 shrink-0 px-4" onClick={() => setLending({ key, universeId: lent.universeId })} data-testid="lent-edit-models" aria-label={`Change the models Bricks in ${lent.universeName} may use`}>
                     Change
@@ -709,11 +753,11 @@ function LendSheet({
     }
     authenticatedFetch(`/api/me/ai-keys/${encodeURIComponent(keyToLend.id)}/models`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
       .then(async (response) => {
-        const data = (await response.json().catch(() => ({}))) as { ok?: boolean; models?: string[]; facts?: Record<string, { tools?: boolean; vision?: boolean }>; message?: string; noList?: boolean };
+        const data = (await response.json().catch(() => ({}))) as { ok?: boolean; models?: string[]; facts?: Record<string, { tools?: boolean; vision?: boolean }>; notWorking?: string[]; message?: string; noList?: boolean };
         if (cancelled) return;
         if (data.ok && Array.isArray(data.models)) {
           const listed = data.models;
-          setModels({ status: 'ready', models: listed, facts: data.facts ?? {} });
+          setModels({ status: 'ready', models: listed, facts: data.facts ?? {}, notWorking: data.notWorking });
           // A model the provider no longer has can't be ticked off, so it is dropped from the ones kept
           setOnly((kept) => kept.filter((id) => listed.includes(id)));
         }
@@ -781,6 +825,9 @@ function LendSheet({
               ? 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you made there, pick this key under Voice.'
               : 'Universes where you can manage Bricks. Lending moves no Brick: in a Brick you manage there, pick this key under Runs on.'}
           </p>
+          <p className="text-sm text-muted-foreground" data-testid="lend-who">
+            {voice ? 'A Brick there on this key uses it for everyone it talks to, guests included.' : 'A Brick there on this key answers everyone it talks to on it, guests included.'}
+          </p>
           {universes === null && !loadFailed && <p className="text-sm text-muted-foreground">Loading your universes…</p>}
           {loadFailed && (
             <p role="alert" className="text-sm text-[#fca5a5]">
@@ -840,7 +887,7 @@ function LendSheet({
           </p>
           {limit === 'only' && voice && <VoiceModelPicker models={voice.models} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" />}
           {limit === 'only' && !voice && models.status === 'ready' && (
-            <ModelPicker models={models.models} facts={models.facts} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" />
+            <ModelPicker models={models.models} facts={models.facts} mode="many" picked={only} onChange={setOnly} label="Models Bricks there may use" notWorking={models.notWorking} />
           )}
           {limit === 'only' && !voice && models.status === 'loading' && <p className="text-sm text-muted-foreground">Loading the models…</p>}
           {limit === 'only' && !voice && models.status === 'failed' && (
@@ -882,7 +929,7 @@ function LendSheet({
 const SEARCH_FROM = 8;
 const SHOWN = 30;
 
-type ModelList = { status: 'loading' } | { status: 'ready'; models: string[]; facts: Record<string, { tools?: boolean; vision?: boolean }> } | { status: 'failed'; message: string } | { status: 'typed' };
+type ModelList = { status: 'loading' } | { status: 'ready'; models: string[]; facts: Record<string, { tools?: boolean; vision?: boolean }>; notWorking?: string[] } | { status: 'failed'; message: string } | { status: 'typed' };
 
 /** A key saved before models with no tools were refused (#706): bots on its one model never reply. */
 const NO_TOOLS = 'This model can’t use tools, so Bricks on it don’t reply.';

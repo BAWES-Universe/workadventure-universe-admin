@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
@@ -11,6 +11,20 @@ export const runtime = 'nodejs';
 // Finishing a job hands its files over before it answers (limited by time: a few minutes), so a host that limits how long a request may run is told how long this one may
 export const maxDuration = 300;
 
+/**
+ * What follows the end of a job (the copy and the rest of its machine) is started now and not waited for, so the runner has its answer first. `after` is handed the work
+ * already running, only so the server does not let the request go before it is done: handed a function, it would wait for the answer to be sent, and a runner that has
+ * hung up by then would leave the work never started. Where there is no request to run after (a call from a test), it is waited for.
+ */
+function afterAnswer(work: () => Promise<void>): void | Promise<void> {
+  const running = work();
+  try {
+    after(running);
+  } catch {
+    return running;
+  }
+}
+
 /** The run a runner is in, and the ownership epoch it won by claiming the job (every request after the claim names it; one that names none is a worker that knows none: good only while the job has none). */
 const runSchema = z.string().min(1).max(40).regex(/^[0-9A-Za-z._:-]+$/);
 const epochSchema = z.number().int().min(0).max(2_000_000_000).nullable().optional();
@@ -21,7 +35,7 @@ const actionSchema = z.discriminatedUnion('action', [
   /** The owner says it is still there (every 30 s, in every state it holds the job), so nobody else may claim it; `release` lets it go at once on a graceful stop. */
   z.object({ action: z.literal('beat'), epoch: epochSchema }),
   z.object({ action: z.literal('release'), epoch: epochSchema }),
-  z.object({ action: z.literal('progress'), epoch: epochSchema, stepDone: z.number().int().min(0), stepTotal: z.number().int().min(1).nullable().optional(), label: z.string().max(200).nullable().optional() }),
+  z.object({ action: z.literal('progress'), epoch: epochSchema, stepDone: z.number().int().min(0), stepTotal: z.number().int().min(1).nullable().optional(), label: z.string().max(200).nullable().optional(), background: z.boolean().nullable().optional() }),
   // A renewal is fenced by the EPOCH alone: the handler passes only `epoch` to `renewJob`, and a worker that was replaced answers `stale` because its epoch is no longer the job's. `run` is a compatibility field of the
   // earlier runners: it is accepted and not read, and does not fence anything (CodeRabbit on #1025)
   z.object({ action: z.literal('renew'), epoch: epochSchema, /** Compatibility only: accepted, never read. The epoch is what fences a renewal. */ run: z.string().min(1).max(40).regex(/^[0-9A-Za-z._:-]+$/).nullable().optional() }),
@@ -116,7 +130,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // Sent on a graceful stop (SIGTERM, a rolling deploy, the person taking the machine), so a replacement claims the job at once instead of waiting out the hold. Ownership itself is not given up: a late request of this worker is still refused
         return NextResponse.json(await releaseJob(jobId, { epoch: body.epoch }));
       case 'progress': {
-        const done = await reportProgressAs(jobId, { stepDone: body.stepDone, stepTotal: body.stepTotal, label: body.label }, { epoch: body.epoch });
+        const done = await reportProgressAs(jobId, { stepDone: body.stepDone, stepTotal: body.stepTotal, label: body.label, background: body.background }, { epoch: body.epoch });
         return NextResponse.json(done.superseded ? { ...SUPERSEDED, job: done.job } : { job: done.job });
       }
       case 'renew':
@@ -134,7 +148,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         return NextResponse.json({ job: done.job });
       }
       case 'finish': {
-        const finished = await finishJobUnder(jobId, body.generation, body.outcome, new Date(), body.why, body.cause, body.turns, body.run, body.epoch);
+        const finished = await finishJobUnder(jobId, body.generation, body.outcome, new Date(), body.why, body.cause, body.turns, body.run, body.epoch, afterAnswer);
         // A finish from an older control generation is business, not an error: HTTP 200 `{ ok: false, reason: 'stale', job }` and nothing changed
         return NextResponse.json(finished.stale ? { ok: false, reason: 'stale', ...(finished.superseded ? { run: 'superseded' } : {}), job: finished.job } : { job: finished.job });
       }

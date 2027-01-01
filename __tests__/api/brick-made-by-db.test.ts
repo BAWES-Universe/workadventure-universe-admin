@@ -65,7 +65,7 @@ run('Made by, in a real database', () => {
   beforeEach(async () => {
     await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
     await prisma.bot.deleteMany({ where: { ownerId: { in: [sara.id, omar.id] }, id: { notIn: [sarasFirst, omarsFirst] } } });
-    await prisma.bot.updateMany({ where: { id: { in: [sarasFirst, omarsFirst] } }, data: { deletedAt: null, goneAt: null } });
+    await prisma.bot.updateMany({ where: { id: { in: [sarasFirst, omarsFirst] } }, data: { deletedAt: null, goneAt: null, enabledBeforeDelete: null } });
     session.mockResolvedValue({ id: sara.id, email: sara.email, name: 'x', isSuperAdmin: false });
   });
 

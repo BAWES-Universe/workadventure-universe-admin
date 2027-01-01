@@ -3,7 +3,7 @@
 // The sheets of the Grants page (spec v3 sections 2, 2a, 7a and 11): Universe AI replies, a default for Instant Apps or computers,
 // an exception, and "Give credit". Each shows the three-part preview before anything is saved, and each save is one request.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/choice';
@@ -22,6 +22,7 @@ import {
   type Interval,
   type MoneyCategory,
   type MoneyDefaultView,
+  type PersonView,
   type PreviewRequest,
   type Recipients,
 } from '@/lib/grants-view';
@@ -34,7 +35,7 @@ const inDays = (days: number) => new Date(Date.now() + days * 86_400_000);
 
 // ---- Universe AI replies ----
 
-export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose: Done; onSaved: Done; ai: { signedIn: number; guest: number; windowHours: number } }) {
+export function AiSheet({ open, onClose, onSaved, ai, note }: { open: boolean; onClose: Done; onSaved: Done; ai: { signedIn: number; guest: number; windowHours: number }; note?: ReactNode }) {
   const { addToast } = useToast();
   const [signedIn, setSignedIn] = useState(String(ai.signedIn));
   const [guest, setGuest] = useState(String(ai.guest));
@@ -90,6 +91,7 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
             </div>
           ))}
         </div>
+        {note}
         <SheetButtons go="Save" disabled={!valid} saving={saving} onCancel={onClose} />
       </form>
     </FormSheet>
@@ -100,7 +102,7 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
 
 type StartsOn = 'next' | 'now';
 
-export function DefaultSheet({ category, view, onClose, onSaved }: { category: MoneyCategory | null; view: MoneyDefaultView | null; onClose: Done; onSaved: Done }) {
+export function DefaultSheet({ category, view, onClose, onSaved, note }: { category: MoneyCategory | null; view: MoneyDefaultView | null; onClose: Done; onSaved: Done; note?: ReactNode }) {
   const { addToast } = useToast();
   const [amount, setAmount] = useState('');
   const [interval, setInterval] = useState<Interval>('once');
@@ -204,6 +206,7 @@ export function DefaultSheet({ category, view, onClose, onSaved }: { category: M
             </Group>
           )}
           {request && <Preview request={request} preview={preview} loading={loading} />}
+          {note}
           <SheetButtons go="Save" disabled={!ready} saving={saving} onCancel={onClose} />
         </form>
       )}
@@ -227,7 +230,7 @@ const settingOf = (draft: SettingDraft): ExceptionSetting | null => {
   return micros === null ? null : { mode: 'own', amountMicros: micros, interval: draft.interval };
 };
 
-export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: boolean; editing: ExceptionView | null; onClose: Done; onSaved: Done }) {
+export function ExceptionSheet({ open, editing, forPerson, onClose, onSaved }: { open: boolean; editing: ExceptionView | null; /** A new one starts with this person already picked. */ forPerson?: PersonView; onClose: Done; onSaved: Done }) {
   const { addToast } = useToast();
   const [audience, setAudience] = useState<RecipientDraft>(emptyDraft('people'));
   const [settings, setSettings] = useState<Record<MoneyCategory, SettingDraft>>({ instant_apps: sameDraft(), computers: sameDraft() });
@@ -239,7 +242,7 @@ export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: bool
       setAudience(draftOfAudience(editing.audience));
       setSettings({ instant_apps: draftOfSetting(editing.instant_apps), computers: draftOfSetting(editing.computers) });
     } else {
-      setAudience(emptyDraft('people'));
+      setAudience({ ...emptyDraft('people'), ...(forPerson ? { people: [forPerson] } : {}) });
       setSettings({ instant_apps: sameDraft(), computers: sameDraft() });
     }
   });
@@ -335,7 +338,8 @@ export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: bool
 
 type Settlement = 'gift' | 'to_bill';
 
-export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: Done; onSaved: Done }) {
+/** `person`: opened from that person's page for what they asked, so they are already picked and it pays for Instant Apps. */
+export function GiftSheet({ open, onClose, onSaved, person }: { open: boolean; onClose: Done; onSaved: Done; person?: PersonView }) {
   const { addToast } = useToast();
   const [audience, setAudience] = useState<RecipientDraft>(emptyDraft('people'));
   const [picking, setPicking] = useState(true);
@@ -351,16 +355,16 @@ export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: 
   const pending = useRef<{ key: string; sig: string } | null>(null);
   useEffect(() => {
     if (!open) return;
-    setAudience(emptyDraft('people'));
-    setPicking(true);
-    setScope('both');
+    setAudience({ ...emptyDraft('people'), people: person ? [person] : [] });
+    setPicking(!person);
+    setScope(person ? 'apps' : 'both');
     setAmount('');
     setShared('each');
     setUntil(dateInput(inDays(30)));
     setSettlement('gift');
     setNote('');
-    pending.current = null;
-  }, [open]);
+    // The key of a save that got no answer is kept: the same gift given again after reopening is still given once
+  }, [open, person]);
 
   const zoneName = (() => {
     try {
@@ -405,7 +409,7 @@ export function GiftSheet({ open, onClose, onSaved }: { open: boolean; onClose: 
   const audienceTitle = audience.kind === 'all' ? 'All signed-in members' : audience.kind === 'new_from' ? 'New people from a date' : audience.kind === 'universe' ? `${audience.universe?.name ?? 'A universe'}’s members` : `${audience.people.length} ${audience.people.length === 1 ? 'person' : 'people'} you picked`;
 
   return (
-    <FormSheet open={open} onOpenChange={(next) => !next && onClose()} title={picking ? 'Give credit to…' : 'Give credit'} description={picking ? 'Who this gift is for. Being picked gives no rooms, apps or admin rights.' : 'A one-time extra with an end date. Paid by Universe.'}>
+    <FormSheet open={open} onOpenChange={(next) => !next && !saving && onClose()} title={picking ? 'Give credit to…' : 'Give credit'} description={picking ? 'Who this gift is for. Being picked gives no rooms, apps or admin rights.' : 'A one-time extra with an end date. Paid by Universe.'}>
       {picking ? (
         <div className="grid max-h-[70dvh] gap-5 overflow-y-auto">
           <RecipientPicker allow={['people', 'universe', 'all', 'new_from']} draft={audience} onChange={setAudience} />

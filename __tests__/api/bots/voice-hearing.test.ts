@@ -11,9 +11,11 @@ import { GET as getGuestHearing } from '@/app/api/guest-brick/hearing/route';
 import { GET as getCapabilities } from '@/app/api/voice-notes/capabilities/route';
 import { GET as getActive } from '@/app/api/bots/[id]/voice/active/route';
 import { lendAccess } from '@/lib/ai-key-lend';
+import { botHearing } from '@/lib/voice-note-hearing';
 import { prisma } from '@/lib/db';
 import { matches } from '../../helpers/voice-provider-rows';
 
+import { hearsNotesWith } from '@/lib/voice-note-hearing';
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/ai-key-lend', () => ({ lendAccess: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: {} }));
@@ -197,7 +199,7 @@ describe('a bot whose maker lent their own listening key', () => {
       route: 'owner-key',
       reason: null,
       payer: 'owner',
-      provider: { id: 'key-soniox', adapter: 'soniox', name: 'My Soniox', endpoint: null, region: null, apiKeyEncrypted: 'iv:tag:own' },
+      provider: { id: 'key-soniox', adapter: 'soniox', name: 'My Soniox', endpoint: null, region: null, apiKeyEncrypted: 'iv:tag:own', keyVersion: expect.any(String) },
       model: 'stt-rt-v3',
       language: null,
     });
@@ -223,6 +225,22 @@ describe('a bot whose maker lent their own listening key', () => {
   ])('never uses a key that %s: Universe AI hears instead', async (_name, arrange) => {
     arrange();
     expect(await heard()).toMatchObject({ route: 'universe-ai', reason: 'own-key-unusable', payer: 'universe-ai', provider: { id: 'ua-soniox', apiKeyEncrypted: 'iv:tag:ua' } });
+  });
+
+  it.each([
+    ['is off', () => Object.assign(providers[2], { enabled: false })],
+    ['no longer lists the model', () => Object.assign(providers[2], { models: [{ id: 'stt-rt-v9', kind: 'recognition' }] })],
+    ['is lent without the model', () => (lends = [{ providerId: 'key-soniox', universeId: 'uni-1', models: ['recognition:other'] }])],
+    ['does not listen', () => Object.assign(providers[2], { recognition: false })],
+  ])('does not count a note as heard on a key that %s', async (_name, arrange) => {
+    await expect(hearsNotesWith('bot-1', 'key-soniox')).resolves.toBe(true);
+    arrange();
+    await expect(hearsNotesWith('bot-1', 'key-soniox')).resolves.toBe(false);
+  });
+
+  it('counts notes as heard with the Brick\'s Voice switch off, and on a key that is Down', async () => {
+    Object.assign(providers[2], { downSince: new Date(), downPart: 'recognition' });
+    await expect(hearsNotesWith('bot-1', 'key-soniox')).resolves.toBe(true);
   });
 
   it('uses a key that is Down only for speaking', async () => {
@@ -251,6 +269,30 @@ describe('a bot whose maker lent their own listening key', () => {
   it('hears nothing when the key can\'t be used and Universe AI is off', async () => {
     providers = [soniox({ enabled: false }), eleven(), ownKey({ enabled: false })];
     expect(await heard()).toMatchObject({ route: 'none', reason: 'universe-ai-off', provider: null });
+  });
+});
+
+describe('asked not to stand in, as for a turn spoken on a linked device', () => {
+  const strictly = () => botHearing('bot-1', new Set(['soniox']), { noStandIn: true });
+
+  it('hears with the key that was chosen, or with Universe AI when no key was', async () => {
+    expect(await strictly()).toMatchObject({ route: 'universe-ai', payer: 'universe-ai' });
+    providers = [soniox(), eleven(), ownKey()];
+    lends = [{ providerId: 'key-soniox', universeId: 'uni-1', models: null }];
+    publish(profile('key-soniox'));
+    expect(await strictly()).toMatchObject({ route: 'owner-key', payer: 'owner' });
+  });
+
+  it.each([
+    ['is Down', () => Object.assign(providers[2], { downSince: new Date(), downPart: 'recognition' })],
+    ['is off', () => Object.assign(providers[2], { enabled: false })],
+    ['is gone', () => providers.pop()],
+  ])('hears nothing when the chosen key %s: Universe AI never pays in its place', async (_name, arrange) => {
+    providers = [soniox(), eleven(), ownKey()];
+    lends = [{ providerId: 'key-soniox', universeId: 'uni-1', models: null }];
+    publish(profile('key-soniox'));
+    arrange();
+    expect(await strictly()).toMatchObject({ route: 'none', reason: 'own-key-unusable', payer: null, provider: null });
   });
 });
 
