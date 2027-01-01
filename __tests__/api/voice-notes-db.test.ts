@@ -86,6 +86,8 @@ import { saveMeterSettings } from '@/lib/meter';
 import { leaseVoiceNoteStage, recordVoiceNote, reserveVoiceNote, sweepStaleReservations, type Reservation } from '@/lib/voice-note-turns';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { checkVoiceAllowance, releaseVoiceReply } from '@/lib/voice-allowance';
+import { checkReplyAllowance } from '@/lib/reply-limits';
+import { givePlacesBack } from '@/lib/reply-places';
 import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
 import { NextRequest } from 'next/server';
@@ -140,6 +142,9 @@ const inFlightSeconds = async () => {
 };
 const spentSeconds = async () =>
   Number((await prisma.meterEvent.aggregate({ where: { kind: 'speech', payerKind: 'universe', occurredAt: { gte: monthStartNow() } }, _sum: { quantity: true } }))._sum.quantity ?? 0);
+
+/** The Brick's reply window began then: a note backdated in a test was asked inside it. */
+const windowBegan = (capped: string, startedAt: Date) => prisma.replyWindow.updateMany({ where: { key: { contains: capped } }, data: { startedAt } });
 
 async function newBot(name: string) {
   const roomId = (await prisma.room.findFirstOrThrow({ where: { world: { universeId: universes[0] } }, select: { id: true } })).id;
@@ -739,6 +744,29 @@ run('voice notes for every bot, in a real database', () => {
       expect(await reserveFor(capped, person, { source: 'own-key', seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: 'bot' } });
     });
 
+    it('says a note may wait when only replies being made are in the way, and writes nothing down', async () => {
+      const capped = await newBot('Capped, typing');
+      await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 2 } });
+      const person = `typing-${randomUUID()}`;
+      await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
+      const hits = () => prisma.botReplyLimitHit.count({ where: { botId: capped } });
+      const note = () => reserveFor(capped, person, { source: 'own-key', seconds: 10 });
+      // One reply made, and one typed message being answered
+      expect((await checkReplyAllowance(capped, { userId: person, isGuest: true, source: 'own-key', replyId: '$made' })).allowed).toBe(true);
+      await prisma.botsAiUsage.create({ data: { botId: capped, providerId: 'universe-ai', talkedUserId: person, talkedGuest: true } });
+      await prisma.replyPlace.deleteMany({ where: { botId: capped } });
+      expect((await checkReplyAllowance(capped, { userId: person, isGuest: true, source: 'own-key', replyId: '$typed' })).allowed).toBe(true);
+      expect(await note()).toMatchObject({ ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: 'bot', waiting: true } });
+      expect(await hits()).toBe(0);
+      // It is answered: now the replies are used up
+      await prisma.botsAiUsage.create({ data: { botId: capped, providerId: 'universe-ai', talkedUserId: person, talkedGuest: true } });
+      await prisma.replyPlace.deleteMany({ where: { botId: capped } });
+      const after = await note();
+      expect(after).toMatchObject({ ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: 'bot' } });
+      expect(after).not.toHaveProperty('allowance.waiting');
+      expect(await hits()).toBe(1);
+    });
+
     it('notes that a signed-in person ran out of replies when their note is refused for it, under the lock too', async () => {
       const before = await prisma.appSetting.findUnique({ where: { key: 'bot-limits' }, select: { value: true } });
       await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
@@ -748,11 +776,23 @@ run('voice notes for every bot, in a real database', () => {
       await saveServerLimits({ fairUsage: { signedIn: 1 } }, makerId);
       try {
         const bot = await newBot('Out of replies');
-        const results = await Promise.all([reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 }), reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 })]);
+        const ask = () => reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 });
+        // Two at once for the one reply: the other may still get it, so they have not run out
+        const results = await Promise.all([ask(), ask()]);
         expect(results.filter((result) => result.ok)).toHaveLength(1);
-        expect(results.find((result) => !result.ok)).toMatchObject({ reason: 'reply-limit', allowance: { limit: 'universe-ai' } });
+        expect(results.find((result) => !result.ok)).toMatchObject({ reason: 'reply-limit', allowance: { limit: 'universe-ai', waiting: true } });
+        expect(await stops()).toBe(0);
+        // The reply is made between the first check and the reservation: refused under the lock, and that is noted
+        await prisma.voiceNoteTurn.deleteMany({ where: { botId: bot } });
+        afterWho = async () => {
+          await prisma.botsAiUsage.create({ data: { botId: bot, providerId: 'universe-ai', talkedPersonId: signed.id } });
+        };
+        const refused = await ask();
+        expect(refused).toMatchObject({ ok: false, reason: 'reply-limit' });
+        expect(refused).not.toHaveProperty('allowance.waiting');
         expect(await stops()).toBe(1);
       } finally {
+        afterWho = null;
         if (before) await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value: before.value as never } });
         else await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
       }
@@ -764,7 +804,7 @@ run('voice notes for every bot, in a real database', () => {
       const person = `race-${randomUUID()}`;
       const results = await Promise.all([reserveFor(capped, person, { seconds: 10 }), reserveFor(capped, person, { seconds: 10 })]);
       expect(results.filter((result) => result.ok)).toHaveLength(1);
-      expect(results.find((result) => !result.ok)).toMatchObject({ reason: 'reply-limit', allowance: { allowed: false, limit: 'bot' } });
+      expect(results.find((result) => !result.ok)).toMatchObject({ reason: 'reply-limit', allowance: { allowed: false, limit: 'bot', waiting: true } });
     });
 
     it('counts a note on its way as a reply, but not one already answered (its usage row is counted instead)', async () => {
@@ -806,6 +846,7 @@ run('voice notes for every bot, in a real database', () => {
       const person = `heard-${randomUUID()}`;
       const heard = turnOf(await reserveFor(capped, person, { seconds: 10 }));
       const long = new Date(Date.now() - 40 * 60_000);
+      await windowBegan(capped, long);
       // Heard 40 minutes ago, its text kept for another hour: the person can still be answered, so the reply is spoken for
       await prisma.voiceNoteTurn.update({ where: { id: heard.id }, data: { state: 'heard', createdAt: long, bufferUntil: new Date(Date.now() + 60 * 60_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
@@ -821,6 +862,7 @@ run('voice notes for every bot, in a real database', () => {
       const first = turnOf(await reserveFor(capped, person, { seconds: 10 }));
       // Reserved a quarter of an hour ago, heard a minute later: its words are kept until 12 minutes from now, so its answer can still be made
       const reservedAt = new Date(Date.now() - 15 * 60_000 - 5_000);
+      await windowBegan(capped, reservedAt);
       await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'heard', createdAt: reservedAt, bufferUntil: new Date(Date.now() + 12 * 60_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
       // Once its words are no longer kept it can never be answered: it holds no place
@@ -864,11 +906,53 @@ run('voice notes for every bot, in a real database', () => {
       const person = `late-${randomUUID()}`;
       const first = turnOf(await reserveFor(capped, person, { seconds: 10 }));
       // Reserved 40 minutes ago, heard soon after, its answer lease taken only now: a live lease with no reply reported yet is one reply on its way
-      await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'answering', generation: 2, createdAt: new Date(Date.now() - 40 * 60_000), leaseUntil: new Date(Date.now() + 2 * 60_000) } });
+      const longAgo = new Date(Date.now() - 40 * 60_000);
+      await windowBegan(capped, longAgo);
+      await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'answering', generation: 2, createdAt: longAgo, leaseUntil: new Date(Date.now() + 2 * 60_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
       // The lease runs out with nothing reported: it holds no place
       await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { leaseUntil: new Date(Date.now() - 1_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: true });
+    });
+
+    it('counts a typed reply that is being made, and counts a note once after its reply has taken a place', async () => {
+      const capped = await newBot('Capped typed');
+      await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 2 } });
+      const person = `typed-${randomUUID()}`;
+      const ask = (replyId: string) => checkReplyAllowance(capped, { userId: person, isGuest: true, source: 'own-key', replyId });
+      expect(await ask('$typed')).toEqual({ allowed: true });
+      const clientTurnId = turnId();
+      turnOf(await reserveFor(capped, person, { seconds: 10, clientTurnId }));
+      expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
+      // The note's reply takes over the note's own place: it is not counted as a second one
+      expect(await ask(clientTurnId)).toEqual({ allowed: true });
+      expect(await ask('$other')).toMatchObject({ allowed: false, limit: 'bot' });
+      // The typed reply ends with no usage: its place is free
+      await givePlacesBack([{ botId: capped, replyId: '$typed' }]);
+      expect(await ask('$other')).toEqual({ allowed: true });
+    });
+
+    it('leaves a note from before the window turned out of the new window', async () => {
+      const capped = await newBot('Capped turn');
+      await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 1 } });
+      const person = `turned-${randomUUID()}`;
+      const first = turnOf(await reserveFor(capped, person, { seconds: 10 }));
+      await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { state: 'heard', bufferUntil: new Date(Date.now() + 10 * 60_000) } });
+      const { createdAt } = await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: first.id } });
+      // The window turns after that note was asked
+      await prisma.replyWindow.updateMany({ where: { key: { contains: capped } }, data: { startedAt: new Date(createdAt.getTime() + 1) } });
+      expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: true });
+    });
+
+    it('counts both of two notes that begin a window together', async () => {
+      const capped = await newBot('Capped together');
+      await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 2 } });
+      const person = `together-${randomUUID()}`;
+      const start = Date.now();
+      turnOf(await reserveFor(capped, person, { seconds: 10 }, new Date(start + 5)));
+      // Asked a few milliseconds earlier, taken second
+      turnOf(await reserveFor(capped, person, { seconds: 10 }, new Date(start)));
+      expect(await reserveFor(capped, person, { seconds: 10 }, new Date(start + 10))).toMatchObject({ ok: false, reason: 'reply-limit' });
     });
 
     it('pairs each reported reply with one note being answered: two notes, one reply reported, leaves one on the way', async () => {

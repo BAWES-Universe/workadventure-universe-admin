@@ -1,3 +1,4 @@
+import { countedSince } from '@/lib/usage-window';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { personUsage } from '@/lib/meter-person';
@@ -258,7 +259,7 @@ export async function personDetail(id: string, viewerId: string, now: Date = new
   const key = `ua:person:${id}`;
   const [window] = await prisma.$queryRaw<{ started_at: Date }[]>(Prisma.sql`SELECT "started_at" FROM "reply_windows" WHERE "key" = ${key}`);
   const open = window && window.started_at.getTime() + limits.windowHours * 60 * 60 * 1000 > now.getTime();
-  const replies = open ? await prisma.botsAiUsage.count({ where: { talkedPersonId: id, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.started_at } } }) : 0;
+  const replies = open ? await prisma.botsAiUsage.count({ where: { talkedPersonId: id, keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(window.started_at) } }) : 0;
   const [moreReplies, moreApps] = await Promise.all([readExtraFor(id, 'replies', now), readExtraFor(id, 'apps', now)]);
   const perWindow = (await repliesPerWindowFor(id, limits.signedIn, now)) * (extra?.multiplier ?? 1) + moreReplies;
 

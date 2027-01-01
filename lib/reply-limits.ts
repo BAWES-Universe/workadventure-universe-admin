@@ -10,6 +10,9 @@ import { recordLimitStop } from '@/lib/limit-stops';
 import { readExtraFor, extraFor } from '@/lib/limit-extras';
 import { activeMember } from '@/lib/brick-members';
 import { takesMyKey, answersNow } from '@/lib/brick-own-key';
+import { countedSince } from '@/lib/usage-window';
+import { SPEECH_LOCK } from '@/lib/speech-reserved';
+import { isLive, lockReplies, notesOnTheWay, placesOnTheWay, readReplyId, sweepPlaces } from '@/lib/reply-places';
 
 /**
  * Reply limits (game #1159), decided by Khalid 19 Oct and 26 Oct 2026:
@@ -20,7 +23,8 @@ import { takesMyKey, answersNow } from '@/lib/brick-own-key';
  *     on, in a 24-hour window. No limit when it is empty.
  * A window starts at the first reply asked for once the last one has ended, so the end time a person sees is fixed.
  * Replies are counted from usage rows (one per reply, failed ones and greetings left out: a greeting the bot makes on its own
- * is free for the person, the usage of whoever's key the bot runs on). A super admin changes the three Universe AI
+ * is free for the person, the usage of whoever's key the bot runs on), and a reply being made holds its place until its row is
+ * written (lib/reply-places.ts). A super admin changes the three Universe AI
  * numbers on the Universe AI page (#666), read through getUniverseAiReplyLimits.
  */
 export const BOT_LIMIT_WINDOW_HOURS = 24;
@@ -50,7 +54,8 @@ export type Asker = 'guest' | 'member' | 'maker';
 
 export type ReplyAllowance =
   | { allowed: true }
-  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean; ownKey?: boolean };
+  // `waiting`: only replies still being made are in the way, so asking again shortly may find room
+  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean; ownKey?: boolean; waiting?: true };
 
 /** Where the reply would run, as the bot's AI credentials said: anything but the maker's own key is Universe AI. */
 export type ReplySource = 'universe-ai' | 'provider' | 'own-key';
@@ -106,6 +111,8 @@ export interface ReplySlot {
   kind: LimitKind;
   limit: number;
   resetsAt: string;
+  /** When the window the limit is counted in began. */
+  since: Date;
   who: Asker;
   team?: boolean;
   /** With `team`: some Brick answers this person on a key of their own, so the card may say those still do. */
@@ -128,7 +135,7 @@ export async function replyRoomNow(db: Prisma.TransactionClient, personId: strin
   const total = (await repliesPerWindowFor(personId, limits.signedIn, now, db)) * (extra?.multiplier ?? 1) + (await readExtraFor(personId, 'replies', now, db));
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${personId}` }, select: { startedAt: true } });
   if (!window || window.startedAt.getTime() + limits.windowHours * HOUR <= now.getTime()) return total > 0;
-  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.startedAt } } });
+  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(window.startedAt) } });
   return used < total;
 }
 
@@ -146,7 +153,7 @@ export async function closeRepliesAsk(personId: string, now: Date): Promise<void
  */
 export async function checkReplyAllowance(
   botId: string,
-  input: { userId?: unknown; isGuest?: unknown; source?: unknown; greeting?: unknown },
+  input: { userId?: unknown; isGuest?: unknown; source?: unknown; greeting?: unknown; replyId?: unknown },
   now: Date = new Date(),
   /** Given by a caller that will count again under its own lock: filled with every limit the reply was allowed under. */
   collect?: ReplySlot[],
@@ -204,7 +211,7 @@ export async function checkReplyAllowance(
         // The replies kept for text grow with the window: they are taken off the window the person really has, after its multiple
         limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1) + more),
         // Every Universe AI reply this person got, from any bot: a reply no personal key paid for
-        where: (since) => ({ ...personRows, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
+        where: (since) => ({ ...personRows, keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(since) }),
         pending: { personKey, notOwnKey: true },
       });
     }
@@ -214,7 +221,7 @@ export async function checkReplyAllowance(
         key: `ua:guests:${bot.id}`,
         hours: limits.windowHours,
         limit: limits.guestPool,
-        where: (since) => ({ botId: bot.id, talkedGuest: true, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
+        where: (since) => ({ botId: bot.id, talkedGuest: true, keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(since) }),
         pending: { personKey, botId: bot.id, guestsOnly: true, notOwnKey: true },
       });
     }
@@ -225,9 +232,32 @@ export async function checkReplyAllowance(
       key: `bot:${bot.id}:${personKey}`,
       hours: BOT_LIMIT_WINDOW_HOURS,
       limit: bot.dailyReplyCap,
-      where: (since) => ({ ...personRows, botId: bot.id, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
+      where: (since) => ({ ...personRows, botId: bot.id, error: false, greeting: false, imageRead: false, ...countedSince(since) }),
       pending: { personKey, botId: bot.id, notOwnKey: false },
     });
+  }
+
+  const asker = { who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}) };
+  /** What is written down when a limit turns a reply away. A greeting that is not made is not a person running out: nobody asked for it. */
+  const turnedAway = async (check: Check, resetsAt: Date) => {
+    if (greeting) return;
+    await prisma.botReplyLimitHit
+      .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
+      .catch((error) => console.error('Error remembering a reached reply limit:', error));
+    // The People page lists who ran out of their Universe AI replies
+    if (check.kind === 'universe-ai' && person.personId) await recordLimitStop({ product: 'replies', personId: person.personId, botId: bot.id, reason: 'person' }, now);
+  };
+
+  const replyId = greeting ? null : readReplyId(input.replyId);
+  if (replyId && !collect) {
+    const full = await holdPlace({ botId: bot.id, replyId, personKey, guest, source, checks }, now);
+    if (full) {
+      // Someone who may still get this reply has not run out, so nothing is written down
+      if (!full.waiting) await turnedAway(full.check, full.resetsAt);
+      return { allowed: false, limit: full.check.kind, resetsAt: full.resetsAt.toISOString(), ...asker, ...(full.waiting ? { waiting: true as const } : {}) };
+    }
+    if (source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
+    return { allowed: true };
   }
 
   for (const check of checks) {
@@ -235,21 +265,66 @@ export async function checkReplyAllowance(
     const used = await prisma.botsAiUsage.count({ where: check.where(since) });
     if (used < check.limit) {
       const endsAt = new Date(since.getTime() + check.hours * HOUR);
-      collect?.push({ personId: check.kind === 'universe-ai' ? person.personId : null, kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}), usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
+      collect?.push({ personId: check.kind === 'universe-ai' ? person.personId : null, kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), since, ...asker, usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
       continue;
     }
     const resetsAt = new Date(since.getTime() + check.hours * HOUR);
-    // A greeting that is not made is not a person running out: nobody asked for it
-    if (!greeting) {
-      await prisma.botReplyLimitHit
-        .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
-        .catch((error) => console.error('Error remembering a reached reply limit:', error));
-    }
-    // The People page lists who ran out of their Universe AI replies
-    if (!greeting && check.kind === 'universe-ai' && person.personId) await recordLimitStop({ product: 'replies', personId: person.personId, botId: bot.id, reason: 'person' }, now);
-    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}) };
+    await turnedAway(check, resetsAt);
+    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), ...asker };
   }
   // A caller that counts again under its own lock (`collect`) closes the ask itself, once the reply is really theirs
   if (!collect && source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
   return { allowed: true };
+}
+
+/**
+ * Takes a reply's place in every limit it counts against, or says which one is full: finished replies, typed replies being made and voice
+ * notes on their way, all counted and the place written under the person's lock, so the last place is never given twice. The same reply
+ * asked again keeps the place it has. A note's own reply takes over the place its note holds.
+ */
+async function holdPlace(
+  reply: { botId: string; replyId: string; personKey: string; guest: boolean; source: ReplySource; checks: Check[] },
+  now: Date,
+): Promise<{ check: Check; resetsAt: Date; waiting?: true } | null> {
+  const { botId, replyId, personKey, guest, source, checks } = reply;
+  // Nothing limits this reply (their own key on a Brick with no number of its own, or no limit at all): it needs no place
+  if (checks.length === 0) return null;
+  await sweepPlaces(now).catch((error) => console.error('Error clearing ended reply places:', error));
+  return prisma.$transaction(async (tx) => {
+    await lockReplies(tx, personKey, checks.some((check) => check.pending.guestsOnly) ? botId : null);
+    const name = { botId, replyId };
+    const place = await tx.replyPlace.findUnique({ where: { botId_replyId: name } });
+    const own = place && place.personKey === personKey && isLive(place, now) ? place : null;
+    // One taken for the person's own key does not cover the reply on anything else: asked so, it is checked again below
+    if (own && (own.source !== 'own-key' || source === 'own-key')) {
+      await tx.replyPlace.update({ where: { botId_replyId: name }, data: { renewedAt: now } });
+      return null;
+    }
+    // Made and counted already (its server stopped before it could send it): there is nothing left to hold
+    if (await tx.botsAiUsage.findFirst({ where: { botId, replyId, error: false, greeting: false, imageRead: false }, select: { id: true } })) return null;
+    // A note's reply was asked for when the note was reserved
+    const note = await tx.voiceNoteTurn.findFirst({ where: { scope: 'bot', botId, clientTurnId: replyId, personKey, released: false }, select: { createdAt: true } });
+    // However late it is answered: a note that can no longer be answered never gets here
+    const noteAskedAt = note?.createdAt ?? null;
+    // A typed reply is never dated before a window it was just checked in: a message asked a moment later may have begun it first.
+    // One that holds a place already was asked when that says
+    let typedAskedAt = own?.askedAt ?? now;
+    // A look that is going on is left out on purpose: a person's own message comes before a Brick's own work
+    let onlyOnTheWay: { check: Check; resetsAt: Date; waiting: true } | null = null;
+    for (const check of checks) {
+      const since = await windowStart(check.key, check.hours, now, tx);
+      if (since > typedAskedAt) typedAskedAt = since;
+      const usage = check.where(since);
+      // What is on its way is read first, then what is used: one finished in between is counted twice at worst, never missed
+      const onTheWay = (await notesOnTheWay(tx, { pending: check.pending, usage }, now, since, name)) + (await placesOnTheWay(tx, check.pending, since, now, name));
+      const used = await tx.botsAiUsage.count({ where: usage });
+      const resetsAt = new Date(since.getTime() + check.hours * HOUR);
+      if (used >= check.limit) return { check, resetsAt };
+      if (used + onTheWay >= check.limit) onlyOnTheWay ??= { check, resetsAt, waiting: true };
+    }
+    if (onlyOnTheWay) return onlyOnTheWay;
+    const held = { personKey, guest, source, askedAt: noteAskedAt ?? typedAskedAt, renewedAt: now, endedAt: null };
+    await tx.replyPlace.upsert({ where: { botId_replyId: name }, create: { ...name, ...held }, update: held });
+    return null;
+  }, SPEECH_LOCK);
 }

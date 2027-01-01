@@ -13,6 +13,7 @@ const reserved = speechReserved as jest.Mock;
 import { POST } from '@/app/api/bots/[id]/voice-allowance/route';
 import { POST as RELEASE } from '@/app/api/bots/[id]/voice-allowance/release/route';
 import { POST as LEFT } from '@/app/api/bots/[id]/voice-allowance/left/route';
+import { countedSince } from '@/lib/usage-window';
 
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/speech-cap', () => ({ checkSpeechCap: jest.fn() }));
@@ -365,9 +366,9 @@ describe('what is left', () => {
 
   it('counts the replies a person got from any bot on Universe AI, never ones a personal key paid for or greetings', async () => {
     await checkVoiceAllowance('bot-1', SARA, NOW);
-    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { talkedPersonId: 'u-sara', keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: STARTED } } });
+    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { talkedPersonId: 'u-sara', keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(STARTED) } });
     await checkVoiceAllowance('bot-1', GUEST, NOW);
-    expect(db.botsAiUsage.count).toHaveBeenLastCalledWith({ where: { talkedUserId: 'wa-guest', talkedGuest: true, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: STARTED } } });
+    expect(db.botsAiUsage.count).toHaveBeenLastCalledWith({ where: { talkedUserId: 'wa-guest', talkedGuest: true, keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(STARTED) } });
   });
 
   it("counts the typed replies inside the person's transaction, on the transaction's own connection", async () => {
