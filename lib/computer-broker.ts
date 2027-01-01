@@ -955,6 +955,8 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     if (held[0].status !== 'running' || held[0].control !== 'brick' || held[0].generation !== live.job.generation) return { ok: false, reason: 'not_running' };
     if (held[0].finishing) return { ok: false, reason: 'finish_pending' };
     if (held[0].machine !== 'agent') return { ok: false, reason: 'person_has_it' };
+    // A copy put back under a new name since this ask read it has another path: looked at again
+    if (held.some((row) => rows.find((asked) => asked.id === row.inputId)?.name !== row.inputName)) return { ok: false, reason: 'not_running' };
     for (const row of held) {
       const file = judgeSnapshotFile(row, job.botId, job.personId, new Date(), limits);
       if (!file.ok) {
@@ -1026,9 +1028,10 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       if (other) return other;
       continue;
     }
-    // ONE request copies a file: whoever claims the row (pending -> copying) runs the copy; another that asks while it runs is told it is being copied, and never starts a second one
+    // ONE request copies a file: whoever claims the row (pending -> copying) runs the copy; another that asks while it runs is told it is being copied, and never starts a second one. The claim names the file too: a row
+    // put back under a new name since this ask read it (`giveFileIn`) is not copied to the old path, and the next ask copies it under the new one
     const claimId = randomUUID();
-    const claimed = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'pending' }, data: { state: 'copying', copyingAt: new Date(), claimId } });
+    const claimed = await prisma.computerJobInput.updateMany({ where: { id: row.id, name: row.name, state: 'pending' }, data: { state: 'copying', copyingAt: new Date(), claimId } });
     if (claimed.count === 0) {
       underWay(row);
       continue;
@@ -1144,15 +1147,15 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     // control number and owner), decided in ONE statement (one snapshot of the row and its job: no hand-over or removal can fall between the two reads): a path is given only for a copy that is still on the list of a job that has not changed hands
     // The finish intent, the computer's own control and the chat file are part of the same snapshot (a finish committed to, a take-over that began or a file removed after the looks above gives no path)
     const finalLimits = (await getServerLimitsOrThrow()).files;
-    const [current] = await prisma.$queryRaw<Array<SnapshotFile & { state: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
-      SELECT i."state" AS "state", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
+    const [current] = await prisma.$queryRaw<Array<SnapshotFile & { state: string; inputName: string; status: string; control: string; generation: number; epoch: number; finishing: boolean; machine: string }>>`
+      SELECT i."state" AS "state", i."name" AS "inputName", j."status" AS "status", j."control" AS "control", j."control_generation" AS "generation", j."owner_epoch" AS "epoch",
         (f."job_id" IS NOT NULL) AS "finishing", COALESCE(c."control_state", 'agent') AS "machine", ${SNAPSHOT_FILE}
       FROM "computer_job_inputs" i JOIN "computer_jobs" j ON j."id" = i."job_id"
       LEFT JOIN "computer_finish_intents" f ON f."job_id" = j."id"
       LEFT JOIN "brick_computers" c ON c."bot_id" = j."bot_id"
       LEFT JOIN "bot_files" bf ON bf."id" = i."bot_file_id"
       WHERE i."id" = ${row.id}`;
-    if (!current || current.state !== 'copied') return { ok: false, reason: 'not_running' };
+    if (!current || current.state !== 'copied' || current.inputName !== row.name) return { ok: false, reason: 'not_running' };
     if (current.epoch !== still.job.ownerEpoch) return { ok: false, reason: 'superseded' };
     if (current.status !== 'running' || current.control !== 'brick' || current.generation !== live.job.generation) return { ok: false, reason: 'not_running' };
     if (current.finishing) return { ok: false, reason: 'finish_pending' };

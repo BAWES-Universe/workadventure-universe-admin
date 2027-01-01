@@ -1023,6 +1023,35 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await prisma.computerJob.count({ where: { personId: sara.id } })).toBe(0);
     });
 
+    /** Between this ask's read of the row and its next step (it looks at the chat file), the file is put back under another name. */
+    async function renamedMidAsk<T>(rowId: string, data: { name: string; state: string }, ask: () => Promise<T>): Promise<T> {
+      const original = prisma.botFile.findUnique.bind(prisma.botFile);
+      const spy = jest.spyOn(prisma.botFile, 'findUnique').mockImplementationOnce(((args: never) =>
+        prisma.computerJobInput.update({ where: { id: rowId }, data }).then(() => original(args))) as never);
+      try {
+        return await ask();
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    it('an ask that read a file before it was put back under a new name copies nothing to the old path; the next ask copies the new one', async () => {
+      const { jobId, row } = await brought('renamedcopy');
+      fake.commands.length = 0;
+      const answer = await renamedMidAsk(row.id, { name: '(2) review-pack.zip', state: 'pending' }, () => bringJobFiles(jobId, { links: { [row.id]: LINK } }));
+      expect(answer).toMatchObject({ ok: true, ready: [], copying: ['review-pack.zip'] });
+      expect(fake.commands.some((entry) => entry.command.includes('--max-filesize'))).toBe(false);
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: [{ name: '(2) review-pack.zip' }] });
+    });
+
+    it('...and one that read it as copied gives no path for the old name', async () => {
+      const { jobId, row } = await brought('renamedready');
+      await bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      const answer = await renamedMidAsk(row.id, { name: '(2) review-pack.zip', state: 'copied' }, () => bringJobFiles(jobId, {}));
+      expect(answer).toEqual({ ok: false, reason: 'not_running' });
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: '(2) review-pack.zip' }] });
+    });
+
     it('a bad link never fails a copy another request has begun: the row stays copying, and the ask is told so', async () => {
       const { jobId, row } = await brought('badlink');
       // both requests read the row as pending; the other one claims it while this one looks at the chat file
