@@ -5,7 +5,7 @@
  */
 import * as Sentry from '@sentry/nextjs';
 import { Prisma } from '@prisma/client';
-import { tellSentry } from '@/lib/computer-alerts';
+import { ALERT_TRANSACTION_OPTIONS, tellSentry } from '@/lib/computer-alerts';
 import { prisma } from '@/lib/db';
 import { allProblems, lockProblems, moveProblem, runningOrbit, withdrawUndelivered, type ProblemRow } from './brick-reports';
 import { gotWorse, quietEnough } from './report-level';
@@ -118,15 +118,24 @@ function alert(message: string): void {
   });
 }
 
+/**
+ * Told once (lib/computer-alerts): under a lock of this problem's alerts, so two processes never both send, and marked only after Sentry
+ * confirms. A send that fails, or a process that stops half way, leaves no mark, and the next sweep tells it again. No row is locked while
+ * it sends, so reports keep coming in.
+ */
 async function tell(row: { id: string }, mark: 'highToldAt' | 'backToldAt', from: Date | null, now: Date, message: string): Promise<void> {
-  // Claimed before it is sent, so two processes never both send; given back if the send fails
-  const claimed = await prisma.brickReportProblem.updateMany({ where: { id: row.id, [mark]: from }, data: { [mark]: now } });
-  if (!claimed.count) return;
-  try {
-    await tellSentry(() => alert(message));
-  } catch {
-    await prisma.brickReportProblem.updateMany({ where: { id: row.id, [mark]: now }, data: { [mark]: from } });
-  }
+  await prisma.$transaction(async (tx) => {
+    const [lock] = await tx.$queryRaw<[{ held: boolean }]>`SELECT pg_try_advisory_xact_lock(hashtextextended(${'brick-report-tell:' + row.id}, 0)) AS held`;
+    if (!lock.held) return;
+    const due = await tx.brickReportProblem.count({ where: { id: row.id, [mark]: from } });
+    if (!due) return;
+    try {
+      await tellSentry(() => alert(message));
+    } catch {
+      return;
+    }
+    await tx.brickReportProblem.updateMany({ where: { id: row.id, [mark]: from }, data: { [mark]: now } });
+  }, ALERT_TRANSACTION_OPTIONS);
 }
 
 /** Admins are told at once when a problem turns High by the rule, and when one comes back after a fix. */

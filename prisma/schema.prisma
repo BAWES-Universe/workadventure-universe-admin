@@ -18,8 +18,6 @@ model User {
   companionTextureId String? @map("companion_texture_id")
   lastIpAddress String? @map("last_ip_address") // Last known IP address
   isGuest      Boolean  @default(false) @map("is_guest") // True for unauthenticated guest users
-  // Set at sign-up until their own place is made, so a failed try happens again on their next visit.
-  placeDue     Boolean  @default(false) @map("place_due")
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
@@ -115,9 +113,6 @@ model User {
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
-  showcaseEntries ShowcaseEntry[]
-  showcasePasses  ShowcasePass[]
-
   @@map("users")
   // Drive space given to this person above the server's amount, in GB. Null: the server's.
   driveGb Int? @map("drive_gb")
@@ -639,8 +634,6 @@ model Universe {
   emojis        UniverseEmoji[]
 
   brickTeams BrickTeam[]
-  showcase    Showcase?
-
   @@map("universes")
 }
 
@@ -684,8 +677,6 @@ model Room {
   wamUrl      String?  @map("wam_url") // WAM file URL in map-storage (created via PUT)
   templateMapId String? @map("template_map_id") // Reference to template map if created from template
   authenticationMandatory Boolean @default(false) @map("authentication_mandatory")
-  // The private place somebody was given when they signed up: its first map file gets a door to Headquarters.
-  isPlace     Boolean  @default(false) @map("is_place")
   isPublic    Boolean  @default(true) @map("is_public")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
@@ -1198,7 +1189,6 @@ model RoomTemplateMap {
   templateId          String   @map("template_id")
   slug                String
   name                String
-  tagline             String? // the short line under the map's picture
   description         String?
   mapUrl              String   @map("map_url")
   previewImageUrl     String?  @map("preview_image_url")
@@ -4463,6 +4453,8 @@ model ComputerJob {
   // starting a turn (until its id is kept). A claim that was never released lapses by itself.
   prepareClaimedAt  DateTime? @map("prepare_claimed_at")
   turnClaimedAt     DateTime? @map("turn_claimed_at")
+  /// Set the first time a turn of this job is seen on the agent, and never cleared: the job was given to it, however short it ran.
+  turnSeenAt        DateTime? @map("turn_seen_at")
   /// Set before the first turn of a job (one with no conversation known yet) is sent to the agent, and cleared when that turn's id is kept or the turn ends. Found set with no turn id and no conversation, the first turn may be running with nothing to find it by, so no second one is opened beside it.
   firstTurnSentAt   DateTime? @map("first_turn_sent_at")
   // What the person asked for in more words than the title, for the agent only: never shown, never sent anywhere else, and cleared when the job ends
@@ -5062,10 +5054,12 @@ model ComputerJobInput {
   id         String    @id @default(uuid())
   jobId      String    @map("job_id")
   botFileId  String    @map("bot_file_id")
+  // The chat file's short id (f12): a file removed from the chat since has no row left to match it by. Null: made before this was kept
+  fileNumber Int?      @map("file_number")
   // The file's own name and size as Orbit recorded them when the person said yes (a name is only text: it is never put in a command as it is)
   name       String    @db.VarChar(255)
   bytes      Int
-  // pending (not copied yet) | copying (one copy is running now: claimed at `copyingAt`, so a second ask never starts a second copy) | copied | failed (could not be copied: `failWhy`) | removed (the copy was taken off the machine at the end of the job)
+  // pending (not copied yet) | copying (one copy is running now: claimed at `copyingAt`, so a second ask never starts a second copy) | copied | failed (could not be copied: `failWhy`) | removing (a carried file taken back, its removal not confirmed yet) | dropped (taken back and confirmed off: the job goes on without it) | removed (the copy was taken off the machine at the end of the job)
   state      String    @default("pending") @db.VarChar(10)
   copyingAt  DateTime? @map("copying_at")
   // The id of the request that claimed the copy: only it records how the copy went (a request that was slow to come back after its claim went stale does not settle a row another one is copying)
@@ -5073,6 +5067,10 @@ model ComputerJobInput {
   failWhy    String?   @map("fail_why") @db.VarChar(20)
   createdAt  DateTime  @default(now()) @map("created_at")
   copiedAt   DateTime? @map("copied_at")
+  // It had arrived once before it was given to the job again: `copiedAt` is about the copy asked for now, and the job's record still says the file got there
+  arrivedBeforeAt DateTime? @map("arrived_before_at")
+  // Given to the job after it was made (with what the person told it): a copy of it that fails is told to the job, which goes on, where a failed copy of a file it was started with ends it
+  added      Boolean   @default(false)
 
   job ComputerJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
 
@@ -5546,6 +5544,8 @@ model DiscoverShelf {
   autoItems  DiscoverItem[] @relation("DiscoverShelfAuto")
   makerItems DiscoverItem[] @relation("DiscoverShelfMaker")
   lockItems  DiscoverItem[] @relation("DiscoverShelfLock")
+  secondAutoItems  DiscoverItem[] @relation("DiscoverShelfSecondAuto")
+  secondMakerItems DiscoverItem[] @relation("DiscoverShelfSecondMaker")
 
   @@map("discover_shelves")
 }
@@ -5571,6 +5571,14 @@ model DiscoverItem {
   lockShelfId     String?   @map("lock_shelf_id")
   lockedById      String?   @map("locked_by_id")
   lockedAt        DateTime? @map("locked_at")
+  // The optional second category and the tags, each as the check suggested and as the maker answered
+  secondAutoId     String?  @map("second_auto_id")
+  makerSecondState String   @default("unanswered") @map("maker_second_state") @db.VarChar(12)
+  makerSecondId    String?  @map("maker_second_id")
+  autoTags         String[] @default([]) @map("auto_tags")
+  // Once the maker has answered, their list stands, an empty one included
+  tagsByMaker      Boolean  @default(false) @map("tags_by_maker")
+  makerTags        String[] @default([]) @map("maker_tags")
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
@@ -5579,6 +5587,8 @@ model DiscoverItem {
   shelfAuto     DiscoverShelf?  @relation("DiscoverShelfAuto", fields: [shelfAutoId], references: [id], onDelete: Restrict)
   makerShelf    DiscoverShelf?  @relation("DiscoverShelfMaker", fields: [makerShelfId], references: [id], onDelete: Restrict)
   lockShelf     DiscoverShelf?  @relation("DiscoverShelfLock", fields: [lockShelfId], references: [id], onDelete: Restrict)
+  secondAuto    DiscoverShelf?  @relation("DiscoverShelfSecondAuto", fields: [secondAutoId], references: [id], onDelete: Restrict)
+  makerSecond   DiscoverShelf?  @relation("DiscoverShelfSecondMaker", fields: [makerSecondId], references: [id], onDelete: Restrict)
   lockedBy      User?           @relation("DiscoverShelfLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
   listings      DiscoverListing[]
 
@@ -5672,7 +5682,7 @@ model DiscoverEvent {
   id        String   @id @default(uuid())
   itemId    String?  @map("item_id")
   listingId String?  @map("listing_id")
-  // listing | shelf | lock | shelf_record | setting | hold | showcase_offer (counted against the hourly limit)
+  // listing | shelf | lock | shelf_record | setting | hold | review (a person kept a check's "no") | notice (a check said no: tell the maker)
   kind      String   @db.VarChar(20)
   // The person who did it; null when Orbit did it by itself
   actorId   String?  @map("actor_id")
@@ -5680,7 +5690,6 @@ model DiscoverEvent {
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([itemId, createdAt])
-  @@index([actorId, kind, createdAt])
   @@map("discover_events")
 }
 
@@ -6283,120 +6292,4 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
-}
-
-// The Showcase of a universe: one public page of work its makers offered and an organiser added (lib/showcase.ts).
-// It points to the maker's own artifact or Brick template, never to a Library team copy, and shows only the version live on Discover.
-model Showcase {
-  universeId String    @id @map("universe_id")
-  intro      String    @default("") @db.VarChar(280)
-  // What last passed the automatic check, and where the words above stand: passed | checking | needs_changes | cant_verify
-  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
-  wordsState     String   @default("passed") @map("words_state") @db.VarChar(20)
-  wordsRevision  Int      @default(1) @map("words_revision")
-  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
-  // Set when an organiser closed it, or its universe turned private (a trigger); cleared when an organiser opens it again
-  closedAt   DateTime? @map("closed_at")
-  createdAt  DateTime  @default(now()) @map("created_at")
-
-  universe    Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
-  collections ShowcaseCollection[]
-  entries     ShowcaseEntry[]
-
-  @@index([wordsState])
-  @@map("showcases")
-}
-
-model ShowcaseCollection {
-  id         String   @id @default(uuid())
-  universeId String   @map("universe_id")
-  title      String   @db.VarChar(120)
-  intro      String   @default("") @db.VarChar(280)
-  // As on Showcase. shownTitle is null until the words have passed once: until then only organisers see the collection
-  shownTitle     String?  @map("shown_title") @db.VarChar(120)
-  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
-  wordsState     String   @default("checking") @map("words_state") @db.VarChar(20)
-  wordsRevision  Int      @default(1) @map("words_revision")
-  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
-  // anyone | members (who may see it), chosen when it is made and never changed. Members' words are never sent to the check
-  audience   String   @default("anyone") @db.VarChar(10)
-  position   Int
-  createdAt  DateTime @default(now()) @map("created_at")
-
-  showcase Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
-  items    ShowcaseCollectionItem[]
-  offers   ShowcaseEntry[]
-
-  @@index([universeId, position])
-  @@index([wordsState])
-  @@map("showcase_collections")
-}
-
-// One work in one Showcase. In it when addedAt is set; offer "waiting" is the maker asking for it to be added (to the Showcase, or to
-// the collection named), "declined" is an organiser's "No thanks" the maker has not dismissed. audience is what the maker agreed to.
-model ShowcaseEntry {
-  id                String    @id @default(uuid())
-  universeId        String    @map("universe_id")
-  kind              String    @db.VarChar(20)
-  subjectId         String    @map("subject_id")
-  makerId           String    @map("maker_id")
-  audience          String    @default("anyone") @db.VarChar(10)
-  addedAt           DateTime? @map("added_at")
-  position          Int       @default(0)
-  offer             String?   @db.VarChar(10)
-  offerCollectionId String?   @map("offer_collection_id")
-  offeredAt         DateTime  @default(now()) @map("offered_at")
-  // The exact version a members-only entry is of; an "anyone" entry follows the live version on Discover and has none
-  version           Int?
-  // Who the waiting offer is for (null: anyone). audience above changes only when an organiser adds it
-  offerAudience     String?   @map("offer_audience") @db.VarChar(10)
-  // SHA-256 of the page a members-only version holds, so a page the Universe team removed stays out
-  contentHash       String?   @map("content_hash") @db.VarChar(64)
-
-  showcase        Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
-  maker           User                     @relation(fields: [makerId], references: [id], onDelete: Cascade)
-  offerCollection ShowcaseCollection?      @relation(fields: [offerCollectionId], references: [id], onDelete: SetNull)
-  items           ShowcaseCollectionItem[]
-  passes          ShowcasePass[]
-
-  @@unique([universeId, kind, subjectId])
-  @@index([makerId])
-  @@index([offerCollectionId])
-  @@map("showcase_entries")
-}
-
-model ShowcaseCollectionItem {
-  collectionId String @map("collection_id")
-  entryId      String @map("entry_id")
-  position     Int
-
-  collection ShowcaseCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
-  entry      ShowcaseEntry      @relation(fields: [entryId], references: [id], onDelete: Cascade)
-
-  @@id([collectionId, entryId])
-  @@index([entryId])
-  @@map("showcase_collection_items")
-}
-
-// One member opening one members-only Showcase entry (lib/showcase-open.ts), at the address /af/<pass>/... Like LibraryPass it is
-// checked against the Universe's members on every request.
-model ShowcasePass {
-  id            String    @id @default(uuid())
-  // SHA-256 of the random part of the address. The address itself is never stored, so this table opens nothing.
-  tokenHash     String    @unique @map("token_hash") @db.VarChar(64)
-  entryId       String    @map("entry_id")
-  userId        String    @map("user_id")
-  versionNumber Int       @map("version_number")
-  cookieHash    String?   @map("cookie_hash") @db.VarChar(64)
-  redeemedAt    DateTime? @map("redeemed_at")
-  expiresAt     DateTime  @map("expires_at")
-  createdAt     DateTime  @default(now()) @map("created_at")
-
-  entry ShowcaseEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
-  user  User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([entryId])
-  @@index([userId])
-  @@index([expiresAt])
-  @@map("showcase_passes")
 }

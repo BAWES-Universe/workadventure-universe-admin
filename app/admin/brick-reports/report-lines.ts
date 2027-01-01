@@ -26,7 +26,7 @@ export const paidBy = (ownKey: boolean, ar: boolean) => (ownKey ? screenWords(ar
 
 export function factLines(problem: ProblemDetail, report: Report, ar: boolean): Line[] {
   const t = screenWords(ar);
-  const lines: Line[] = [[t.itWas, reportDoing({ tool: problem.operation, area: problem.area, appName: problem.appName }, ar)]];
+  const lines: Line[] = [[t.itWas, reportDoing({ tool: report.operation, area: problem.area, appName: report.operation === problem.operation ? problem.appName : null }, ar)]];
   const model = modelOf(report, ar);
   if (model) lines.push([t.model, model]);
   const kind = kindOfModel(report, ar);
@@ -44,10 +44,10 @@ export function technicalLines(problem: ProblemDetail, report: Report, ar: boole
   const lines: Line[] = [];
   // This report's own reason: grouped in, it may not be the problem's
   const code = report.code ?? problem.code;
-  const step = stepOf(code, problem.operation);
+  const step = stepOf(code, report.operation);
   if (step) lines.push([t.step, t.steps[step]]);
   if (report.run?.before?.length) lines.push([t.stepsBefore, report.run.before.join(', ')]);
-  const stop = stopOf(report, code, problem.failure);
+  const stop = stopOf(report, code, report.failure);
   if (stop) lines.push([t.stopReason, t.stops[stop]]);
   if (report.run?.http) lines.push([t.errorCode, `HTTP ${report.run.http} (${String(report.run.http)[0]}xx)`]);
   if (report.run?.firstMs !== undefined) lines.push([t.firstWord, duration(report.run.firstMs, ar)]);

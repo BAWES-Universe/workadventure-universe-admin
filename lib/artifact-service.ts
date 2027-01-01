@@ -1073,7 +1073,9 @@ export async function readVersionPicture(id: string, number: number, viewer: Vie
     ? `من ${byName ? byName+' مع ' : ''}${brickCalled(artifact.makerName)}`
     : 'By '+artifactCredit({makerName:artifact.makerName,byName});
   const title = number === artifact.publishedVersion ? artifact.publishedTitle ?? shown.title : row.title ?? shown.title;
-  return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title};
+  // The owner's card says "New, not published" for a version made after the one their link shows
+  const newer = owner && artifact.publishedVersion !== null && number > artifact.publishedVersion;
+  return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title, ...(newer ? { newer } : {})};
 }
 
 type PictureEdit = { locale?:string; line?: string | null; choice?: string; image?: string };
