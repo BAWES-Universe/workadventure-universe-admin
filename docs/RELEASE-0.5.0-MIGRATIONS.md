@@ -741,7 +741,7 @@ the statements it sends keep working against the new columns, which are all null
 313. `20270101080000_picture_heavy_games_again`
 <!-- migrations:end -->
 
-**Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on.
+**Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. If the new Orbit does not come up within that time, run the same `UPDATE` once more when it does.
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
 

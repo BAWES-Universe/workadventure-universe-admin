@@ -79,34 +79,38 @@ export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: bo
  * held, with whatever the page asks for meanwhile, and one frame after it for a page that redraws over two. The service then sends the
  * same resize again, which the page never hears of. A scene whose frames are slow gets that second one only if it may
  * need it: when that is another draw than the last, when more than one draw was let go, or when it watches its size in a way that
- * empties the canvas late.
+ * empties the canvas late. A page that draws only when something changes may empty its canvas later still, from that watcher or a timer,
+ * and ask for its one draw there: what is asked for outside a draw is let through for a second after the resize, with one frame after it
+ * as above.
  */
 export function heldStill(kind: ArtifactKind, retry: boolean): string {
   return `(() => {
     const next = window.requestAnimationFrame.bind(window);
     const frames = new Map();
     const over = () => performance.now() >= ${settles(kind, retry)};
-    let last = 0, slow = false, spare = false, letGo = null, shown = '';
+    let last = 0, slow = false, spare = false, drawing = false, letGo = null, shown = '', late = 0;
     // Slow to come after the one before it, or to be drawn
     const since = (start) => { slow ||= performance.now() - start >= 700; };
-    const ask = (frame, sure) => {
+    const ask = (frame, sure, final) => {
       const asked = performance.now();
       next((at) => {
         if (!sure) since(asked);
-        if (sure || !over()) run(frame, at, false);
+        if (sure || !over()) run(frame, at, final);
       });
     };
     const run = (frame, at, final) => {
       const draw = frames.get(frame);
       if (!frames.delete(frame)) return;
       letGo = final ? draw : null;
+      drawing = true;
       const start = performance.now();
-      try { draw(at); } catch (error) { setTimeout(() => { throw error; }); } finally { letGo = null; }
+      try { draw(at); } catch (error) { setTimeout(() => { throw error; }); } finally { letGo = null; drawing = false; }
       if (!final) since(start);
     };
     window.requestAnimationFrame = (draw) => {
       frames.set(++last, draw);
-      if (letGo ? !slow || spare || letGo !== draw : !over()) ask(last, Boolean(letGo));
+      const fitted = !drawing && performance.now() < late;
+      if (letGo ? !slow || spare || letGo !== draw : fitted || !over()) ask(last, fitted || Boolean(letGo), fitted);
       return last;
     };
     window.cancelAnimationFrame = (frame) => { frames.delete(frame); };
@@ -122,6 +126,7 @@ export function heldStill(kind: ArtifactKind, retry: boolean): string {
         const held = [...frames.keys()];
         spare ||= held.length > 1;
         held.forEach((frame) => run(frame, at, true));
+        late = performance.now() + 1000;
       });
     });
   })()`;

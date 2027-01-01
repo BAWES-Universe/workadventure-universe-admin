@@ -118,20 +118,21 @@ run('pictures and origins, in a real database', () => {
     for (const end = Date.now() + ms; !(await done()) && Date.now() < end; ) await new Promise((next) => setTimeout(next, 100));
   };
   /** The workers at this one target, with a picture service that is down until `up`. Whatever happens inside, nothing of it is left running. */
-  async function working(target: string, inside: (service: { up: boolean; draws: boolean; asked: string[]; http: Server }) => Promise<void>, port = 0) {
+  async function working(target: string, inside: (service: { up: boolean; draws: boolean; empty?: string; asked: string[]; http: Server }) => Promise<void>, port = 0) {
     await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
     const scene = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420"><rect width="400" height="420" fill="red"/></svg>';
     const picture = await sharp(Buffer.from(scene)).png().toBuffer();
+    const nothing = await sharp({ create: { width: 800, height: 420, channels: 3, background: 'white' } }).png().toBuffer();
     const http = createServer((ask, answer) => {
       const draw = ask.method === 'POST';
       let sent = '';
       ask.on('data', (part) => (sent += part));
       ask.on('end', () => {
         if (draw) service.asked.push(sent);
-        answer.writeHead(!service.up ? 503 : draw && !service.draws ? 500 : 200).end(draw ? picture : undefined);
+        answer.writeHead(!service.up ? 503 : draw && !service.draws ? 500 : 200).end(!draw ? undefined : service.empty && sent.includes(service.empty) ? nothing : picture);
       });
     });
-    const service = { up: false, draws: true, asked: [] as string[], http };
+    const service = { up: false, draws: true, empty: undefined as string | undefined, asked: [] as string[], http };
     try {
       await once(http.listen(port, '127.0.0.1'), 'listening');
       process.env.ARTIFACT_PICTURES_URL = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
@@ -311,6 +312,27 @@ run('pictures and origins, in a real database', () => {
     expect(await still(target)).toMatchObject({ state: 'rest', tries: 2 });
     expect((await version(id)).pictures).toEqual({});
   }, 30000);
+
+  it('a page that is pictured again but not in time keeps its picture, and one that has only its title gets a new title', async () => {
+    for (const blank of [false, true]) {
+      const { id, pictures } = await page(['card', 'link'], { blank });
+      const target = (await version(id)).id;
+      // One colour all over is no picture either, so the last try ends in the title
+      bucket.set((await version(id)).fileKey, `<p>Empty ${id}</p>`);
+      await now(target);
+      await working(target, async (service) => {
+        service.up = true;
+        service.empty = `Empty ${id}`;
+        await now(target);
+        await until(async () => (await still(target))!.state === 'done', 12000);
+      });
+      expect(await still(target)).toMatchObject({ state: 'done', tries: 2 });
+      const after = await version(id);
+      expect(after.blank).toBe(blank);
+      if (blank) expect((after.pictures as Record<string, string>).card).not.toBe(pictures.card);
+      else expect(after.pictures).toEqual(pictures);
+    }
+  }, 40000);
 
   it('leaves no worker, timer or listener behind when a check inside fails, or the service never starts', async () => {
     const target = (await version((await page([])).id)).id;

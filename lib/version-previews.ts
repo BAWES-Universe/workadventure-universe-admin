@@ -21,7 +21,7 @@ import {
   type Keys,
 } from './artifact-picture';
 import { takeClip } from './artifact-clip';
-import { scheduleClips, backfillPreviews, claimPreview, enqueuePreview, finishPreview, postponePreview, type PreviewJob } from './preview-queue';
+import { METHOD, scheduleClips, backfillPreviews, claimPreview, enqueuePreview, finishPreview, postponePreview, type PreviewJob } from './preview-queue';
 
 type Version = { id: string; fileKey: string; pictures: unknown; choice?: string; blank?: boolean; line?: string | null };
 export type Renditions = Record<string, Uint8Array>;
@@ -221,6 +221,10 @@ async function work(job: PreviewJob, files: ArtifactFiles): Promise<boolean | 'd
   if (!(await serviceUp(service))) return 'down';
   const result = await renderStill(service, subject, job.tries > 1, files);
   if (!result) return false;
+  // Pictured again and not in time: the picture it has stays. Only a title is changed for a title, whose words may be new
+  const { row } = subject;
+  const pictured = keys(row.pictures).card?.includes(`/preview-${METHOD}-`) && !('blank' in row && row.blank);
+  if (result.blank && pictured) return true;
   await persist(job, subject, files, result.made, result.blank);
   return true;
 }

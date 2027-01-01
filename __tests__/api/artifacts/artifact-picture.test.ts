@@ -408,6 +408,23 @@ describe('the picture of a page', () => {
       shown.pass(5);
       expect(shown.drawn).toEqual(['first', 'second']);
     });
+    it('draws for a page that asks only once its size watcher or a timer has emptied the canvas, for a second and no longer', () => {
+      const shown = page(RENAMED);
+      shown.ready(2600);
+      shown.ask('before');
+      shown.pass(3);
+      shown.resize();
+      shown.pass();
+      expect(shown.drawn).toEqual(['before']);
+      shown.ready(2900);
+      shown.ask('emptied', () => shown.ask('over two', () => shown.ask('on and on')));
+      shown.pass(5);
+      expect(shown.drawn).toEqual(['before', 'emptied', 'over two']);
+      shown.ready(3700);
+      shown.ask('too late');
+      shown.pass(3);
+      expect(shown.drawn).toHaveLength(3);
+    });
     it('never draws a frame the page took back, whether it was still held or about to be let go', () => {
       const shown = page(RENAMED);
       shown.ready(2600);
