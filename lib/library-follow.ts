@@ -53,9 +53,20 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   const taking = { itemId: item.id, artifactId: source.id, person, timeZone };
   await takeShared(taking, ctx);
-  const marked = await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
-  // Taken out or deleted while the version was on its way: nothing follows, and the answer does not say it does
-  if (marked.count !== 1) throw notFound();
+  // Written only while the maker is still the member who asked, in the one statement: after leaving and joining again
+  // meanwhile, `follows` would refuse a mark from before
+  const marked = await prisma.libraryItem.updateMany({
+    where: { id: item.id, withdrawnAt: null, universe: { OR: [{ ownerId: who.id }, { members: { some: { userId: who.id, joinedAt: { lte: now } } } }] } },
+    data: { followsSince: now },
+  });
+  if (marked.count !== 1) {
+    // Still here to them, so it is their membership that changed: asking again starts from the new one
+    await loadForMember(item.id, person, now).then(({ item: left }) => {
+      if (!left.withdrawnAt) throw new ArtifactError('stale_version', 409, 'Your place in this team changed at the same moment; try again.');
+    });
+    // Taken out or deleted while the version was on its way, or they left: nothing follows, and the answer does not say it does
+    throw notFound();
+  }
   // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
   await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: now }, who.id, now)).catch((error) => {
     if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
