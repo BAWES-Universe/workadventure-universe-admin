@@ -292,6 +292,26 @@ run('the team Library (real database)', () => {
     };
     const publish = async (artifactId: string, version: number, who = 'maker') => (await receipt(artifactId, version, who)).places;
 
+    test('a newer publish waits while an earlier one is being written to the Library', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      const since = (await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).followsSince!;
+      await published(source.id, 2);
+      let landed = false;
+      let later: Promise<void> | undefined;
+      // Asked inside the write, after it has seen that version 2 is the published one
+      const check = async () => {
+        later = published(source.id, 3).then(() => { landed = true; });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(landed).toBe(false);
+        return true;
+      };
+      await updateTeamCopy({ itemId: item.id, person: personOf('maker'), version: 2 }, ctx(), { whilePublished: true, following: { since, check } });
+      await later;
+      expect(landed).toBe(true);
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
     test('no Library follows: the receipt is complete and empty', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       expect(await receipt(source.id, 2)).toEqual({ complete: true, places: [] });
