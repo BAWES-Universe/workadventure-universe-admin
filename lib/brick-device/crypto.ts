@@ -65,7 +65,7 @@ export function serverName(): string | null {
   return /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(name) ? name : null;
 }
 
-export type Purpose = 'start' | 'confirm' | 'signin' | 'bye';
+export type Purpose = 'start' | 'confirm' | 'signin' | 'bye' | 'wiped';
 
 /**
  * What a device signs: a fixed first line, what the signature is for, then each value on its own line. A sealed device's

@@ -109,6 +109,7 @@ model User {
   botFiles         BotFile[]         @relation("BotFileOwner")
   brickDevices        BrickDevice[]
   brickDevicePairings BrickDevicePairing[]
+  brickDeviceApps     BrickDeviceApp[]
 
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
@@ -1339,6 +1340,7 @@ model Bot {
   // When this Brick first delivered the line about working while its owner chats. Independent of devices and computer replacement.
   sideBySideToldAt DateTime? @map("side_by_side_told_at")
   deviceSeats BrickDeviceSeat[]
+  deviceApps  BrickDeviceApp[]
 
   // A shared Brick: the people it is shared with besides its holder (`ownerId`), and the universes everyone of which may join.
   members        BrickMember[]
@@ -5925,7 +5927,14 @@ model BrickDevice {
   revokedAt          DateTime? @map("revoked_at")
   // What the owner was told when the link was made (lib/brick-device/values.ts SPEECH_CONSENT)
   speechVersion      Int       @default(0) @map("speech_version")
+  // Raised by the database whenever the device's list of apps changes
+  appsRev            Int       @default(0) @map("apps_rev")
+  // The app engine the board last said it runs; null until it says
+  appEngine          Int?      @map("app_engine")
+  // When a signed-out device last said it had erased its apps
+  appsWipedAt        DateTime? @map("apps_wiped_at")
 
+  apps   BrickDeviceAppPlace[]
   owner  User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   seats  BrickDeviceSeat[]
   tokens BrickDeviceToken[]
@@ -5933,6 +5942,64 @@ model BrickDevice {
 
   @@index([ownerId])
   @@map("brick_devices")
+}
+
+// A small app a Brick made for its owner's linked device: the account's, whether or not a device has it now. It goes
+// with the account or the Brick, and the database removes it when the Brick is handed to someone else.
+model BrickDeviceApp {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  botId     String   @map("bot_id")
+  name      String   @db.VarChar(64)
+  symbol    String   @db.VarChar(16)
+  revision  Int      @default(1)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  owner    User                    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  bot      Bot                     @relation(fields: [botId], references: [id], onDelete: Cascade)
+  versions BrickDeviceAppVersion[]
+  places   BrickDeviceAppPlace[]
+
+  @@index([ownerId])
+  @@index([botId])
+  @@map("brick_device_apps")
+}
+
+// The current text of an app and the one before it. `endReason` and `endLine` are the device's last report of it stopping.
+model BrickDeviceAppVersion {
+  appId     String   @map("app_id")
+  revision  Int
+  source    String
+  sha256    String   @db.VarChar(64)
+  engine    Int
+  name      String   @db.VarChar(64)
+  symbol    String   @db.VarChar(16)
+  uses      String[] @default([])
+  look      Json
+  endReason String?  @map("end_reason") @db.VarChar(16)
+  endLine   Int?     @map("end_line")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  app BrickDeviceApp @relation(fields: [appId], references: [id], onDelete: Cascade)
+
+  @@id([appId, revision])
+  @@map("brick_device_app_versions")
+}
+
+// Which devices have an app
+model BrickDeviceAppPlace {
+  deviceId String   @map("device_id")
+  appId    String   @map("app_id")
+  addedAt  DateTime @default(now()) @map("added_at")
+  cleared  Int      @default(0)
+
+  device BrickDevice    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  app    BrickDeviceApp @relation(fields: [appId], references: [id], onDelete: Cascade)
+
+  @@id([deviceId, appId])
+  @@index([appId])
+  @@map("brick_device_app_places")
 }
 
 // One Brick on one device. The device names the seat (a random id), never the Brick.

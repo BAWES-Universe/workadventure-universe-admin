@@ -102,3 +102,18 @@ it.each([
   await act(async () => undefined);
   expect(screen.getByText(text)).toBeTruthy();
 });
+
+it('reads the list again while a disconnected device has yet to erase its apps', async () => {
+  jest.useFakeTimers();
+  const empty = { devices: [], bricks: [], canLink: true };
+  authenticatedFetch.mockResolvedValueOnce(answer({ ...empty, erasing: [{ id: 'old', name: 'Old Brick' }] })).mockResolvedValue(answer({ ...empty, erasing: [] }));
+  render(<DevicesPage />);
+  await act(async () => undefined);
+  expect(screen.getByText(/Old Brick: Disconnected/)).toBeTruthy();
+
+  await act(async () => void jest.advanceTimersByTime(30_000));
+  expect(screen.queryByText(/Old Brick: Disconnected/)).toBeNull();
+  await act(async () => void jest.advanceTimersByTime(90_000));
+  expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  jest.useRealTimers();
+});

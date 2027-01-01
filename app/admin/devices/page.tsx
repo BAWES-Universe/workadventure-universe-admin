@@ -15,6 +15,8 @@ import styles from './devices.module.css';
 
 type Device = DeviceList['devices'][number];
 type Brick = DeviceList['bricks'][number];
+/** How often the list is read while a disconnected device has yet to erase its apps. */
+const ERASING_READ_MS = 30_000;
 
 /** Your devices: each one's name, whether it is on, which of your Bricks live on it, and Disconnect. */
 export default function DevicesPage() {
@@ -46,6 +48,19 @@ export default function DevicesPage() {
     void reload(controller.signal);
     return () => controller.abort();
   }, [reload]);
+
+  // A disconnected device erases its apps when it next goes online: read again until it has, so the line about it goes
+  const erasing = !!list?.erasing?.length;
+  useEffect(() => {
+    if (!erasing) return;
+    const again = () => void reload();
+    const timer = window.setInterval(again, ERASING_READ_MS);
+    window.addEventListener('focus', again);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', again);
+    };
+  }, [erasing, reload]);
 
   // A link straight to one device (from the notice): bring it into view once it is drawn
   const drawn = list !== null;
@@ -90,6 +105,11 @@ export default function DevicesPage() {
       )}
       {list?.devices.map((device) => (
         <DeviceCard key={device.id} device={device} bricks={list.bricks} act={act} stale={failed} />
+      ))}
+      {list?.erasing?.map((device) => (
+        <p key={device.id} className={styles.hint}>
+          {device.name}: Disconnected. Its apps are erased the next time it goes online.
+        </p>
       ))}
     </div>
   );
