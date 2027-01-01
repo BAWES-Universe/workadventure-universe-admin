@@ -459,6 +459,14 @@ describe('POST /api/bricks: New Brick (game #1996)', () => {
       expect(db.bot.update).toHaveBeenCalledTimes(1);
     });
 
+    it('answers 409, and writes nothing, when what the save expected to replace changed before the second go', async () => {
+      const held = { behavior_config: brick.behaviorConfig, ai_provider_ref: 'key-2', ai_model: null, name: 'Chef' };
+      db.$queryRaw.mockResolvedValueOnce([held]).mockResolvedValue([{ ...held, name: 'Baker' }]);
+      const response = await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { aiProviderRef: 'key-1', expected: { name: 'Chef' } } }), params());
+      expect(response.status).toBe(409);
+      expect(db.bot.update).not.toHaveBeenCalled();
+    });
+
     it('goes round once more when the database ends the save as the loser of a deadlock, and not for any other error', async () => {
       (lockKeysOfRun as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('Raw query failed. Code: `40P01`. Message: `deadlock detected`'), { code: 'P2010' }));
       db.bot.findUnique.mockResolvedValue({ ...brick, aiProviderRef: 'key-2' });
@@ -722,6 +730,38 @@ describe('POST /api/bricks/sweep: what waited long enough is removed for good (g
 });
 
 describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
+  it('keeps ordinary shared edits but refuses a card Undo from someone other than the owner', async () => {
+    const members = jest.requireMock<typeof import('@/lib/brick-members')>('@/lib/brick-members');
+    const standing = jest.spyOn(members, 'standingOf').mockResolvedValue('runs');
+    const save = jest.spyOn(members, 'changeSettings').mockResolvedValue(brick);
+    const patch = (body: unknown) => changeBrick(request(`/api/bricks/${BRICK_ID}`, OMAR, { method: 'PATCH', body }), params());
+    try {
+      expect((await patch({ name: '  Helper  ' })).status).toBe(200);
+      expect(save).toHaveBeenCalledWith(BRICK_ID, OMAR.id, { name: 'Helper' });
+      expect((await patch({ name: 'Helper', expected: { name: 'Brick' } })).status).toBe(400);
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(db.bot.update).not.toHaveBeenCalled();
+    } finally {
+      save.mockRestore();
+      standing.mockRestore();
+    }
+  });
+
+  it('requires an expected value for every field that Undo would put back', async () => {
+    const body = { name: 'Brick', chatInstructions: 'Be brief.', expected: { name: 'Chef' } };
+    expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body }), params())).status).toBe(400);
+    expect(db.bot.update).not.toHaveBeenCalled();
+  });
+
+  it('returns a conflict if another edit changed the expected look or words', async () => {
+    db.$queryRaw.mockResolvedValue([{ name: 'Chef', character_texture_id: 'brick-blue', chat_instructions: 'Be brief.' }]);
+    for (const expected of [{ characterTextureId: 'brick-teal' }, { chatInstructions: 'Be brief. ' }]) {
+      const body = { name: 'Brick', expected: { name: 'Chef', ...expected } };
+      expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body }), params())).status).toBe(409);
+    }
+    expect(db.bot.update).not.toHaveBeenCalled();
+  });
+
   it('saves its name, its line, what it is told to be like and whether it is on', async () => {
     const response = await changeBrick(
       request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: '  Helper ', description: ' For recipes ', chatInstructions: ' Be kind. ', enabled: false } }),
