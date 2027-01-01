@@ -5,6 +5,8 @@ import { resolveApp, resolveAppNow, resolveOnApp, pricedOwn, capExemptConnection
 import { connectKindFor } from '@/lib/provider-apps/connect-kind';
 import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
+import { configuredOrigin } from '@/lib/origin-policy';
+import { lockReadyMadeApp } from '@/lib/disconnected-sign-ins';
 import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { getMeterSettings } from '@/lib/meter';
@@ -69,7 +71,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   try {
     return await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockReadyMadeApp(tx, ownerId, key);
         // How the App connects, read again here with its row of the list of Apps held: a read of that list that changes it waits for this
         // connect to be saved (and then clears what it must, lib/provider-apps/refresh.ts), and one that changed it first is seen here.
         // So a connection is never confirmed with no account once the App needs a sign-in. (An App a super admin added by hand has no row.)
@@ -202,7 +204,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
   try {
     const outcome = await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockReadyMadeApp(tx, ownerId, key);
         // How the App connects, read again now with its row of the list of Apps held (as connectReadyMade does): the App read above, before
         // this connect waited for its turn, may be older than a read of the list saved since. One that no longer takes a person's own key is
         // answered so before any field is sent anywhere. (An App a super admin added by hand has no row; a setup never makes an App a key App
@@ -229,7 +231,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, signInOrigin: configuredOrigin() ?? null, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
           });
           return { status: 'done' as const, id: existing.id, created: false };
         }
@@ -272,7 +274,7 @@ async function restartIfNotSignedIn(
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
     await db.appConnection.update({
       where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+      data: { serverUrl: link.url, providerAccountId: null, signInOrigin: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -288,7 +290,7 @@ async function restartIfNotSignedIn(
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
   await db.appConnection.update({
     where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, signInOrigin: configuredOrigin() ?? null, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }

@@ -2040,6 +2040,8 @@ model AppConnection {
   // A ready-made app made through the adapter (source = ready_made, OFF until Khalid says): which app, and the adapter's id for this person's sign-in
   providerToolkit    String? @map("provider_toolkit") @db.VarChar(60)
   providerAccountId  String? @map("provider_account_id") @db.VarChar(255)
+  // Captured when the named ready-made sign-in is saved, never inferred from a request.
+  signInOrigin       String? @map("sign_in_origin")
   // How it was connected when it was made: none | signIn | key | setup. The App's kind can change at the provider; what a use is priced at
   // and whether it counts toward the monthly ceiling follow how THIS connection was made. Null on older rows (the App's kind then).
   connectKind        String? @map("connect_kind") @db.VarChar(10)
@@ -6452,6 +6454,21 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
+}
+
+// One named sign-in from a confirmed disconnect. No cascade or replacement schedules work here.
+model DisconnectedAppSignIn {
+  connectionId      String   @id @map("connection_id")
+  ownerId           String   @map("owner_id")
+  toolkit           String   @db.VarChar(60)
+  providerAccountId String   @map("provider_account_id") @db.VarChar(255)
+  origin            String?
+  attempts          Int      @default(0)
+  nextAttempt       DateTime? @default(now()) @map("next_attempt")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@index([origin, nextAttempt])
+  @@map("disconnected_app_sign_ins")
 }
 
 // Handover notes are kept for their owners even after the original Brick has gone.

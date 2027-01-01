@@ -197,6 +197,8 @@ export interface ReadyMadeAdapter {
   dropAuthConfig?(authConfigId: string): Promise<void>;
   /** Removes a person's account at the provider that nothing uses (a key connection that was not saved, or one replaced by a new key). Never throws. */
   dropConnectedAccount?(providerAccountId: string): Promise<void>;
+  /** Ends only this named sign-in. A refused or unavailable request must not be mistaken for success. */
+  removeDisconnectedSignIn?(providerAccountId: string): Promise<'gone' | 'retry' | 'review'>;
   /** The code jobs' side of the provider (the bounded Workbench). Absent on an adapter that cannot run them. */
   workbench?: WorkbenchAdapter;
   /** The Instant executor's side of the provider. Absent on an adapter that cannot run Instant. */
