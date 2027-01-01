@@ -30,6 +30,7 @@ jest.mock('@/lib/db', () => ({
     bot: { findUnique: jest.fn(), update: jest.fn() },
     user: { findUnique: jest.fn(), findFirst: jest.fn(), create: jest.fn() },
     userPreference: { findUnique: jest.fn() },
+    brickMember: { findUnique: jest.fn(async () => null) },
     $queryRaw: jest.fn(),
     $transaction: jest.fn(),
   },
@@ -46,6 +47,8 @@ jest.mock('@/lib/brick-default', () => ({
   isDefaultBrick: jest.fn(),
 }));
 jest.mock('@/lib/brick-delete', () => ({ deleteBrick: jest.fn(), undoBrickDelete: jest.fn(), removeGoneBricks: jest.fn(), recentlyRemovedBricks: jest.fn(async () => []) }));
+// What others share with a person has its own database tests (__tests__/api/brick-people-db.test.ts)
+jest.mock('@/lib/brick-members', () => ({ ...jest.requireActual('@/lib/brick-members'), sharedWithMe: jest.fn(async () => ({ shared: [], invites: [], ownShared: {}, former: [] })) }));
 jest.mock('@/lib/brick-visit', () => ({ endStaleVisits: jest.fn(async () => 0) }));
 jest.mock('@/lib/brick-home', () => ({ dropHomesWithoutAccess: jest.fn(async () => 0) }));
 jest.mock('@/lib/brick-make', () => ({ ...jest.requireActual('@/lib/brick-make'), makeBrickOnce: jest.fn() }));
@@ -196,7 +199,7 @@ describe('GET /api/bricks: a person’s own Bricks', () => {
   it('lists the person’s own, and reading the list makes nothing', async () => {
     const response = await listMine(request('/api/bricks', SARA));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7 });
+    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [] });
     expect(list).toHaveBeenCalledWith(SARA.id);
     expect(ensure).not.toHaveBeenCalled();
   });
@@ -204,7 +207,7 @@ describe('GET /api/bricks: a person’s own Bricks', () => {
   it('lists the ones that wait deleted on their own, each with the day it is gone for good, and how long a delete waits (game #1996)', async () => {
     listDeleted.mockResolvedValue([waitingCard]);
     const response = await listMine(request('/api/bricks', SARA));
-    expect(await response.json()).toEqual({ bricks: [card], deleted: [waitingCard], undoDays: 7 });
+    expect(await response.json()).toEqual({ bricks: [card], deleted: [waitingCard], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [] });
     expect(listDeleted).toHaveBeenCalledWith(SARA.id, expect.any(Date));
   });
 
@@ -219,7 +222,7 @@ describe('GET /api/bricks: a person’s own Bricks', () => {
     removeGone.mockRejectedValue(new Error('down'));
     const response = await listMine(request('/api/bricks', SARA));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7 });
+    expect(await response.json()).toEqual({ bricks: [card], deleted: [], undoDays: 7, shared: [], invites: [], ownShared: {}, former: [] });
     error.mockRestore();
   });
 
@@ -727,6 +730,38 @@ describe('POST /api/bricks/sweep: what waited long enough is removed for good (g
 });
 
 describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
+  it('keeps ordinary shared edits but refuses a card Undo from someone other than the owner', async () => {
+    const members = jest.requireMock<typeof import('@/lib/brick-members')>('@/lib/brick-members');
+    const standing = jest.spyOn(members, 'standingOf').mockResolvedValue('runs');
+    const save = jest.spyOn(members, 'changeSettings').mockResolvedValue(brick);
+    const patch = (body: unknown) => changeBrick(request(`/api/bricks/${BRICK_ID}`, OMAR, { method: 'PATCH', body }), params());
+    try {
+      expect((await patch({ name: '  Helper  ' })).status).toBe(200);
+      expect(save).toHaveBeenCalledWith(BRICK_ID, OMAR.id, { name: 'Helper' });
+      expect((await patch({ name: 'Helper', expected: { name: 'Brick' } })).status).toBe(400);
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(db.bot.update).not.toHaveBeenCalled();
+    } finally {
+      save.mockRestore();
+      standing.mockRestore();
+    }
+  });
+
+  it('requires an expected value for every field that Undo would put back', async () => {
+    const body = { name: 'Brick', chatInstructions: 'Be brief.', expected: { name: 'Chef' } };
+    expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body }), params())).status).toBe(400);
+    expect(db.bot.update).not.toHaveBeenCalled();
+  });
+
+  it('returns a conflict if another edit changed the expected look or words', async () => {
+    db.$queryRaw.mockResolvedValue([{ name: 'Chef', character_texture_id: 'brick-blue', chat_instructions: 'Be brief.' }]);
+    for (const expected of [{ characterTextureId: 'brick-teal' }, { chatInstructions: 'Be brief. ' }]) {
+      const body = { name: 'Brick', expected: { name: 'Chef', ...expected } };
+      expect((await changeBrick(request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body }), params())).status).toBe(409);
+    }
+    expect(db.bot.update).not.toHaveBeenCalled();
+  });
+
   it('saves its name, its line, what it is told to be like and whether it is on', async () => {
     const response = await changeBrick(
       request(`/api/bricks/${BRICK_ID}`, SARA, { method: 'PATCH', body: { name: '  Helper ', description: ' For recipes ', chatInstructions: ' Be kind. ', enabled: false } }),
@@ -736,7 +771,8 @@ describe('PATCH /api/bricks/:id: what a Brick’s owner can change', () => {
     expect(await response.json()).toEqual({ brick: card });
     expect(db.bot.update).toHaveBeenCalledWith({
       where: { id: BRICK_ID },
-      data: { name: 'Helper', description: 'For recipes', chatInstructions: 'Be kind.', enabled: false, updatedById: SARA.id },
+      // Changed instructions are marked, so anybody else on the Brick can be told once
+      data: { name: 'Helper', description: 'For recipes', chatInstructions: 'Be kind.', instructionsChangedAt: expect.any(Date), instructionsChangedById: SARA.id, enabled: false, updatedById: SARA.id },
     });
   });
 

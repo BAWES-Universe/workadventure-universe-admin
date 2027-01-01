@@ -1,15 +1,11 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { getInstantPause, pauseInstant, resumeInstant } from '@/lib/instant/state';
+import { getInstantPause, resumeInstant } from '@/lib/instant/state';
 
 /**
- * The team's pause for each paid capability on its own: Instant, Apps and computers (spec "pause now"). A pause is one row in the
- * app's own settings table that every new piece of work reads first, so it takes hold at once and needs no restart. A paused
- * capability takes no NEW work and says so kindly; what it already made (files, pages, finished jobs) is kept, and work already
- * going finishes and is settled as always. Nothing here is a setting for people: only a super admin pauses and resumes.
- *
- * Instant keeps its own state (`lib/instant/state.ts`): it also pauses itself when too many runs fail or a price moves, and a super
- * admin's pause is the same pause, so one resume answers both. Apps and computers keep a row each.
+ * Stops the team made by hand, before the Pause buttons were removed. Nothing can make one any more: there is no switch. One that
+ * was on when the buttons went stays in force, so nothing starts to spend by surprise, until a super admin looks at it on the
+ * Status page (`lib/stops`) and starts it again. Each is one row in the app's own settings table.
  */
 
 export const CAPABILITIES = ['instant', 'apps', 'computers'] as const;
@@ -92,21 +88,7 @@ async function writeRow(key: string, value: Record<string, unknown>, userId: str
   });
 }
 
-/** Pauses one capability at once. Asked twice it is the same: the first time stands (and for Instant the first reason stands). */
-export async function pauseCapability(capability: Capability, userId: string): Promise<CapabilityPause> {
-  if (capability === 'instant') {
-    await pauseInstant('manual', userId);
-    return getCapabilityPause('instant');
-  }
-  const key = KEYS[capability];
-  const now = await readRow(key);
-  if (now.paused && now.reason === 'manual') return now;
-  await writeRow(key, { paused: true, at: new Date().toISOString() }, userId);
-  console.warn(`[Pause] ${capability} paused by`, userId);
-  return readRow(key);
-}
-
-/** Resumes one capability at once. Asked twice it is the same. */
+/** Starts again what was stopped by hand. Asked twice it is the same. */
 export async function resumeCapability(capability: Capability, userId: string): Promise<CapabilityPause> {
   if (capability === 'instant') {
     await resumeInstant(userId);
@@ -116,24 +98,4 @@ export async function resumeCapability(capability: Capability, userId: string): 
   await writeRow(key, { paused: false, at: null }, userId);
   console.warn(`[Pause] ${capability} resumed by`, userId);
   return readRow(key);
-}
-
-/** Why Instant is paused, in the team's words (it can pause itself). */
-export function pauseReasonWords(capability: Capability, reason: string | null): string | null {
-  if (!reason) return null;
-  if (reason === 'manual') return 'Paused by the team';
-  if (reason === 'unreadable') return 'Paused: its state could not be read';
-  if (capability !== 'instant') return 'Paused';
-  switch (reason) {
-    case 'failure_rate':
-      return 'Paused by itself: too many runs failed';
-    case 'price_over_top':
-      return 'Paused by itself: a price went over its top';
-    case 'price_drift':
-      return 'Paused by itself: a price changed';
-    case 'provider_empty':
-      return 'Paused by itself: the provider’s balance ran out';
-    default:
-      return 'Paused';
-  }
 }

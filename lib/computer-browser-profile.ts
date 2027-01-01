@@ -445,7 +445,8 @@ async function settleUnder(under: Under, jobId: string, botId: string, back: Sig
 async function writePrep(jobId: string, ready: boolean, fence: ResumeFence, at: Date | (() => Date)): Promise<boolean> {
   try {
     // The stretch starts at the moment of this write, read here (after any clear that was needed), never at a moment sampled before the claim was waited for
-    const done = await prisma.computerJob.updateMany({ where: prepWhere(jobId, fence), data: ready ? { prepState: null, stretchStarted: typeof at === 'function' ? at() : at } : { prepState: 'recover' } });
+    const from = typeof at === 'function' ? at() : at;
+    const done = await prisma.computerJob.updateMany({ where: prepWhere(jobId, fence), data: ready ? { prepState: null, stretchStarted: from, countedFrom: from } : { prepState: 'recover' } });
     return done.count === 1;
   } catch (error) {
     console.error('[Computer] Could not write whether a resumed job is ready:', error instanceof Error ? error.message : 'unknown');
