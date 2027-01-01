@@ -707,13 +707,15 @@ the statements it sends keep working against the new columns, which are all null
 297. `20261229150000_artifact_name_on_link`
 298. `20261230120000_drive_trash_guard`
 299. `20261230130000_task_call_counted_once`
-300. `20261230190000_artifact_name_off_carried_over`
-301. `20261230210000_version_previews`
-302. `20261230211000_file_previews`
-303. `20261230212000_bot_files_owner_index`
-304. `20261230213000_file_origin_copies`
-305. `20261231100000_brick_device_longer_keys`
-306. `20261231101000_file_origin_deleted_files`
+300. `20261230160000_brick_report_close`
+301. `20261230190000_artifact_name_off_carried_over`
+302. `20261230210000_version_previews`
+303. `20261230211000_file_previews`
+304. `20261230212000_bot_files_owner_index`
+305. `20261230213000_file_origin_copies`
+306. `20261231060000_brick_report_undo_grouping`
+307. `20261231100000_brick_device_longer_keys`
+308. `20261231101000_file_origin_deleted_files`
 <!-- migrations:end -->
 
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
