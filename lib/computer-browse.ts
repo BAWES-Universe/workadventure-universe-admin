@@ -21,7 +21,7 @@ import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
-import { openSealedStream, latestSavedCopy } from '@/lib/agent37/saved-copies';
+import { openSealedStream, latestSavedCopy, SavedCopyMissing } from '@/lib/agent37/saved-copies';
 import { contentHoldsSecret, profileFolderOf, shownPath } from '@/lib/computer-file-secrets';
 import { readTar } from '@/lib/tar-reader';
 import { ZipStream } from '@/lib/zip-stream';
@@ -360,7 +360,8 @@ export async function readCopy(botId: string, waitMs: number = WAIT_MS, who: str
       const index = await Promise.race([indexOf(botId, copy, who), late]);
       return index ? { state: 'ready', copy, index } : { state: 'preparing', savedAt: copy.savedAt };
     } catch (error) {
-      if (!(error instanceof CopyChanged) || attempt >= 2) throw error;
+      // A newer generation can also remove this key after selection and before the open.
+      if (attempt >= 2 || !(error instanceof CopyChanged || error instanceof SavedCopyMissing)) throw error;
     } finally {
       clearTimeout(timer);
     }

@@ -26,10 +26,7 @@ export interface Place {
 
 export const MAX_PLACES = 5;
 
-/**
- * The most rooms one read takes. The database leaves out what the person may not enter before this cuts, and when the
- * cut is met the rooms that rank first are read by themselves.
- */
+// Keep each database read bounded. A room in the last batch can still rank first.
 const MAX_CANDIDATES = 500;
 
 function playBaseUrl(): string {
@@ -136,10 +133,10 @@ export async function findPlaces(
           })),
         ],
       };
-  const read = (also?: Prisma.RoomWhereInput) =>
+  const read = (after?: string) =>
     prisma.room.findMany({
-      where: also ? { AND: [where, also] } : where,
-      orderBy: [{ name: 'asc' }, { world: { name: 'asc' } }, { id: 'asc' }],
+      where: after ? { AND: [where, { id: { gt: after } }] } : where,
+      orderBy: { id: 'asc' },
       take: MAX_CANDIDATES,
       select: {
         id: true,
@@ -162,56 +159,54 @@ export async function findPlaces(
       },
     });
 
-  let rooms = await read();
-  if (rooms.length === MAX_CANDIDATES) {
-    // More matches than one read takes: ask for those that rank first by themselves, so the cut never loses them
-    const ranked = await Promise.all(
-      [
-        ...(asked ? [{ name: { equals: asked, mode: 'insensitive' as const } }] : []),
-        ...(botWorld ? [{ worldId: botWorld.id }] : []),
-        ...(mine.length ? [{ OR: mine }] : []),
-      ].map(read),
-    );
-    rooms = [...new Map([...ranked.flat(), ...rooms].map((room) => [room.id, room])).values()];
-  }
-
-  const found = rooms.filter((room) => {
-    const { universe } = room.world;
-    if (!one && universe.slug === 'default' && room.world.slug === 'default' && room.slug === 'default') return false;
-    if (!one && hidden && universe.ownerId === hidden) return false;
-    if (!canSeeRoom(room, viewer, memberWorldIds) || banned(room.world)) return false;
-    const text = [room.name, room.world.name, universe.name, room.description ?? ''].join(' ').toLocaleLowerCase();
-    return one !== undefined || words.every((word) => text.includes(word));
-  });
-
-  const yours = (room: (typeof found)[number]) => !!viewer && room.world.universe.ownerId === viewer.id;
-  const member = (room: (typeof found)[number]) => !yours(room) && memberWorldIds.has(room.world.id);
-  const rank = (room: (typeof found)[number]) =>
+  type Room = Awaited<ReturnType<typeof read>>[number];
+  const yours = (room: Room) => !!viewer && room.world.universe.ownerId === viewer.id;
+  const member = (room: Room) => !yours(room) && memberWorldIds.has(room.world.id);
+  const rank = (room: Room) =>
     (room.name.toLocaleLowerCase() === asked ? 8 : 0) +
     (yours(room) ? 4 : 0) +
     (member(room) ? 2 : 0) +
     (botWorld && room.world.id === botWorld.id ? 1 : 0);
-  // How often the person was in each: with several rooms of their own, the one they use most comes first
-  const visits = new Map<string, number>(
-    viewer && found.length > 1
-      ? (
-          await prisma.roomAccess.groupBy({
-            by: ['roomId'],
-            where: { userId: viewer.id, roomId: { in: found.map((room) => room.id) } },
-            _count: { _all: true },
-          })
-        ).map((row) => [row.roomId, row._count._all])
-      : [],
-  );
-  found.sort(
-    (a, b) =>
-      rank(b) - rank(a) ||
-      (visits.get(b.id) ?? 0) - (visits.get(a.id) ?? 0) ||
-      a.name.localeCompare(b.name) ||
-      a.world.name.localeCompare(b.world.name),
-  );
+  const best: { room: Room; visits: number }[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const rooms = await read(after);
+    const found = rooms.filter((room) => {
+      const { universe } = room.world;
+      if (!one && universe.slug === 'default' && room.world.slug === 'default' && room.slug === 'default') return false;
+      if (!one && hidden && universe.ownerId === hidden) return false;
+      if (!canSeeRoom(room, viewer, memberWorldIds) || banned(room.world)) return false;
+      const text = [room.name, room.world.name, universe.name, room.description ?? ''].join(' ').toLocaleLowerCase();
+      return one !== undefined || words.every((word) => text.includes(word));
+    });
 
-  return found.slice(0, MAX_PLACES).map((room) => ({
+    // How often the person was in each: with several rooms of their own, the one they use most comes first
+    const visits = new Map<string, number>(
+      viewer && found.length > 0
+        ? (
+            await prisma.roomAccess.groupBy({
+              by: ['roomId'],
+              where: { userId: viewer.id, roomId: { in: found.map((room) => room.id) } },
+              _count: { _all: true },
+            })
+          ).map((row) => [row.roomId, row._count._all])
+        : [],
+    );
+    best.push(...found.map((room) => ({ room, visits: visits.get(room.id) ?? 0 })));
+    best.sort(
+      (a, b) =>
+        rank(b.room) - rank(a.room) ||
+        b.visits - a.visits ||
+        a.room.name.localeCompare(b.room.name) ||
+        a.room.world.name.localeCompare(b.room.world.name) ||
+        a.room.id.localeCompare(b.room.id),
+    );
+    best.length = Math.min(best.length, MAX_PLACES);
+    if (rooms.length < MAX_CANDIDATES) break;
+    after = rooms[rooms.length - 1].id;
+  }
+
+  return best.map(({ room }) => ({
     roomUrl: buildPlayUri(playBaseUrl(), room.world.universe.slug, room.world.slug, room.slug),
     room: room.name,
     world: room.world.name,
