@@ -92,6 +92,26 @@ describe('buildLiveView', () => {
     expect(view.people.map((person) => [person.userId, person.you])).toEqual([['u-me', true], ['u-sara', false]]);
   });
 
+  it('keeps you before an alphabetically earlier friend without changing the room count or its arrival order', async () => {
+    db.user.findMany.mockResolvedValueOnce([
+      { id: 'u-me', uuid: 'me', name: 'Zara', preferences: [] },
+      { id: 'u-sara', uuid: 'sara', name: 'Amal', preferences: [] },
+    ]);
+    db.friendship.findMany.mockResolvedValueOnce([{ user1Id: 'u-me', user2Id: 'u-sara' }]);
+    const view = await buildLiveView(snapshot(), viewer);
+    expect(view.people.map((p) => [p.name, p.you, p.friend])).toEqual([['Zara', true, false], ['Amal', false, true]]);
+    expect(view.places[0].people.map((p) => p.name)).toEqual(['Amal', 'Zara']);
+    expect(view.places[0].count).toBe(4);
+  });
+
+  it('does not add a viewer outside the rooms in this view', async () => {
+    const elsewhere = snapshot();
+    elsewhere.users[0].sessions = [{ playUri: VAULT, since: 10 }];
+    const view = await buildLiveView(elsewhere, viewer);
+    expect(view.people.map((p) => p.uuid)).toEqual(['sara']);
+    expect(view.places.some((room) => room.here)).toBe(false);
+  });
+
   it('lists you in the room marked Here when you are in two, whichever you went to last', async () => {
     const twice = snapshot();
     twice.users[0].sessions.push({ playUri: BOTS_ONLY, since: 50 });

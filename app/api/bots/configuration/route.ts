@@ -8,6 +8,7 @@ import { parsePlayUri } from '@/lib/utils';
 import { validateAccessToken } from '@/lib/oidc';
 import { resolveRoomIdFromPlayUri, transformBotToServerFormat } from '@/lib/bot-config-helpers';
 import { startWithToolCallsOn } from '@/lib/bot-tool-call-default';
+import { roomBehaviorConfigSchema, startMatchingAnswers } from '@/lib/bot-answer-length';
 import { checkAiProviderRef } from '@/lib/ai-provider-ref';
 import { checkConfigVision, dropOthersVisionKey } from '@/lib/bot-vision';
 import { toolTimeoutSecondsSchema } from '@/lib/bot-tool-timeout';
@@ -38,7 +39,7 @@ const botConfigSchema = z.object({
   behaviorType: z.enum(['idle', 'patrol', 'social'], {
     message: "behaviorType must be one of: 'idle', 'patrol', 'social'",
   }),
-  behaviorConfig: z.record(z.string(), z.any()).optional(),
+  behaviorConfig: roomBehaviorConfigSchema.optional(),
   enabled: z.boolean().optional().default(true),
   characterTextureIds: z.array(z.string()).optional(),
   description: z.string().optional().nullable(),
@@ -601,7 +602,7 @@ export async function POST(request: NextRequest) {
       bot = await prisma.bot.create({
         data: {
           ...data,
-          behaviorConfig: startWithToolCallsOn(data.behaviorConfig),
+          behaviorConfig: startMatchingAnswers(startWithToolCallsOn(data.behaviorConfig)),
           createdById: userId ?? null,
         },
         include: {

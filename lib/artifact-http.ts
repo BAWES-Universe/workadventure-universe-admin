@@ -1,3 +1,4 @@
+import { playSchema } from './artifact-play';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
@@ -111,7 +112,7 @@ export function artifactRoute<B extends z.ZodType>(
   name: string,
   caller: ArtifactCaller,
   bodySchema: B,
-  handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[]) => Promise<unknown>,
+  handler: (body: z.infer<B>, params: Record<string, string>, media: MediaUpload[], headers: Headers) => Promise<unknown>,
   options: { media?: boolean; bodyBytes?: number } = {},
 ) {
   return async (request: NextRequest, context?: { params?: Params }) => {
@@ -121,8 +122,8 @@ export function artifactRoute<B extends z.ZodType>(
       const parsed = bodySchema.safeParse(body.json);
       if (!parsed.success) return NextResponse.json({ error: 'Invalid request data', details: parsed.error.issues.map((issue) => ({ path: issue.path, message: issue.message })) }, { status: 400 });
       // A built app passes `params: undefined` for an address with no [id] in it
-      const answer = await handler(parsed.data, (await context?.params) ?? {}, body.media);
-      return NextResponse.json(answer, { headers: { 'Cache-Control': 'no-store' } });
+      const answer = await handler(parsed.data, (await context?.params) ?? {}, body.media, request.headers);
+      return NextResponse.json(answer, { headers: { 'Cache-Control': name.endsWith('/picture') ? 'private, no-store' : 'no-store' } });
     } catch (error) {
       if (error instanceof ArtifactError) {
         return NextResponse.json({ error: error.code, message: error.message, ...(error.extra ?? {}) }, { status: error.status });
@@ -157,6 +158,10 @@ export const viewerSchema = z.object({ person: personSchema, inChat: z.boolean()
 
 const botCall = { botId: z.string().trim().min(1).max(255), person: personSchema, chat: chatSchema };
 
+const graphemes = new Intl.Segmenter(undefined,{granularity:'grapheme'});
+export const publicLine = z.string().max(4096).transform(text => text.replace(/\s+/g,' ').trim())
+  .refine(text => [...graphemes.segment(text)].length<=80).transform(text=>text||null).nullish();
+
 export const makeSchema = z
   .object({
     ...botCall,
@@ -165,6 +170,7 @@ export const makeSchema = z
     // A little above the cap so the size rule, not the parser, gives the answer
     content: text(LARGEST_ARTIFACT_BYTES * 2),
     summary: text(1000).nullish(),
+    line: publicLine, play: playSchema.optional(),
   })
   .strict();
 
@@ -196,9 +202,12 @@ export const changeSchema = z
       .nullish(),
     content: text(LARGEST_ARTIFACT_BYTES * 2).nullish(),
     summary: text(1000).nullish(),
+    line: publicLine, play: playSchema.optional(),
     title: text(500).nullish(),
     // Names of media the new version leaves out (#1510); new media come as form parts
     dropMedia: z.array(text(200)).nullish(),
+    // The change lands only where nobody but the asker sees it (asked after a Brick read its computer)
+    onlyTheirOwn: z.boolean().nullish(),
   })
   .strict();
 
@@ -210,7 +219,14 @@ export const openSchema = z.object({ viewer: viewerSchema, version: versionNumbe
 
 export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
-export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional() }).strict();
+// nameOnLink: a game window opened on 0.5.11 may still send it with a share. It is taken and ignored; sent alone it changes nothing.
+export const shareSchema = z.object({ viewer: viewerSchema, openScope: z.string().optional(), changeScope: z.string().optional(), nameOnLink: z.boolean().optional() }).strict();
+
+/**
+ * The IANA zone of the person's browser, for the daily record, as the Game sends it. A header and not part of the body, so an
+ * Orbit from before the record ignores it. Anything unusable is dropped, never a reason to refuse.
+ */
+export const gameZone = (headers: Pick<Headers, 'get'>): string | undefined => headers.get('x-time-zone')?.slice(0, 100) || undefined;
 
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
