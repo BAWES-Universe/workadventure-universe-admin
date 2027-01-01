@@ -418,6 +418,8 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     // What the Brick kept of a long file review (notes it wrote about their files) is something it remembers about them too: it goes with the rest. The files themselves stay
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
     await clearOwnerCheckReferences(tx, botId, who.userId);
+    // And how they like things done, when it is their own Brick
+    await tx.brickCorrection.deleteMany({ where: { botId, ownerId: who.userId } });
     return count;
   }, { timeout: 70_000, maxWait: 10_000 });
 }

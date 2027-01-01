@@ -8,6 +8,8 @@ datasource db {
 
 // Users
 model User {
+  ownerFacts OwnerFact[]
+  brickCorrections BrickCorrection[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -428,6 +430,11 @@ model LibraryItem {
   platformRemovedAt     DateTime? @map("platform_removed_at")
   platformRemovedById   String?   @map("platform_removed_by")
   platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
+  // Since when it takes each version its maker publishes (lib/library-follow.ts). Null: it changes only when its maker updates it.
+  // It only counts while the maker has been a member without a break since that moment.
+  followsSince     DateTime? @map("follows_since")
+  // The time of its maker's own withdrawal, when they took it out: only they put it back, also once their account is gone.
+  makerRemovedAt   DateTime? @map("maker_removed_at")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -1221,6 +1228,8 @@ model AppSetting {
 
 // Bots
 model Bot {
+  learnsCorrections Boolean @default(true) @map("learns_corrections")
+  corrections BrickCorrection[]
   id                  String   @id @default(uuid())
   // Where the bot lives. A room bot has a room and no owner. A Brick (game #1992) has an owner and no room: it lives in
   // its owner's chats. The database holds a bot to exactly one of the two (bots_room_or_owner).
@@ -1546,6 +1555,50 @@ model GuestBrickPendingHandover {
 // A suggestion to make a Brick for a kind of job that keeps coming back (game #1996). One row per person and topic, and
 // the row is the whole rule: a topic is suggested at most once to a person, in every chat and on every device, whatever
 // they answered. `answer` is made | not_now once they tapped one; null while the card waits or was closed unanswered.
+model OwnerFact {
+  id        String   @id @default(uuid())
+  ownerId   String   @map("owner_id")
+  // What it was saved from (a night note or a correction)
+  offerId   String?  @map("offer_id") @db.VarChar(64)
+  // "saved", or "declined" once forgotten (only its hash stays)
+  state     String   @db.VarChar(10)
+  text      String?  @db.VarChar(200)
+  // SHA-256 of the text as compared (spaces and case folded)
+  textHash  String   @map("text_hash") @db.VarChar(64)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([ownerId, textHash])
+  @@index([ownerId, state, createdAt])
+  @@map("owner_facts")
+}
+
+model BrickCorrection {
+  id        String   @id @default(uuid())
+  botId     String   @map("bot_id")
+  ownerId   String   @map("owner_id")
+  // Null once forgotten or replaced
+  text      String?  @db.VarChar(200)
+  // SHA-256 of the text as compared (spaces and case folded)
+  textHash  String   @map("text_hash") @db.VarChar(64)
+  // When the line it came from was said
+  saidAt    DateTime @map("said_at")
+  // Other chat lines that said the same words, and lines whose words no longer hold (changed since)
+  alsoSaidAt DateTime[] @default([]) @map("also_said_at")
+  goneAt     DateTime[] @default([]) @map("gone_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  bot   Bot  @relation(fields: [botId], references: [id], onDelete: Cascade)
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([botId, ownerId, textHash])
+  @@index([botId, ownerId, updatedAt])
+  @@map("brick_corrections")
+}
+
 model BrickOffer {
   userId     String    @map("user_id")
   // The topic in a few plain words as the Brick named it, lower case ("recipes")
@@ -5810,6 +5863,8 @@ model DailyProfilePin {
   // When the owner published the version this pin was made for (artifacts.published_at). A later publication is a new
   // moment, so a pin never comes back by itself after the page was withdrawn and published again.
   publishedAt DateTime? @map("published_at")
+  // When it was pinned, or its reason last saved: the latest is shown at the top of the page. Null for a pin from before this.
+  pinnedAt DateTime? @map("pinned_at")
   publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, artifactId])
@@ -6225,8 +6280,10 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. A maker handle survives opting out. No avatar or personal
-// details are copied. The migration removes a person's rows on account deletion.
+// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). It holds the web address; the name, bio and links on the
+// page are read from the person's profile. `name` and `bio` are what an earlier Orbit saved on the page itself: `enabled` keeps such a name as a
+// pen name until the person next saves their profile (lib/discover-credit.ts). Nothing new is written to any of the three.
+// The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)

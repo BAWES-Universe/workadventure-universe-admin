@@ -1,6 +1,6 @@
 import { nudgePreviews, pictureFields, requestStill, settlePictures, stagePictures } from './version-previews';
 import type { PlayStep } from './artifact-play';
-import { artifactCredit } from './artifact-labels';
+import { artifactCredit, brickCalled } from './artifact-labels';
 import sharp from 'sharp';
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
@@ -1070,7 +1070,7 @@ export async function readVersionPicture(id: string, number: number, viewer: Vie
   await stillShown(artifact, shown);
   const byName = owner ? await nameShownByLink(artifact.ownerId) : null;
   const credit = !owner ? undefined : locale==='ar'
-    ? `من ${byName ? byName+' مع ' : ''}${artifact.makerName}`
+    ? `من ${byName ? byName+' مع ' : ''}${brickCalled(artifact.makerName)}`
     : 'By '+artifactCredit({makerName:artifact.makerName,byName});
   const title = number === artifact.publishedVersion ? artifact.publishedTitle ?? shown.title : row.title ?? shown.title;
   return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title};
@@ -1368,6 +1368,12 @@ export async function setArtifactDiscover(id: string, viewer: Viewer, input: Dis
   const { now } = ctx;
   const { artifact, userId } = await discoverOwner(id, viewer, now);
   return { discover: await setOnDiscover({ kind: 'artifact', id: artifact.id }, input, userId, now) };
+}
+
+/** The artifact as it stands, for its owner and nobody else: who can open it and what is published. */
+export async function readOwnArtifact(id: string, viewer: Viewer, ctx: Context = defaultContext()): Promise<{ artifact: ArtifactView; latestVersion: number }> {
+  const { artifact } = await discoverOwner(id, viewer, ctx.now);
+  return { artifact: viewOf(artifact), latestVersion: artifact.latestVersion };
 }
 
 /** Where an artifact stands on Discover, for its owner. */

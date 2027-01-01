@@ -233,6 +233,35 @@ it('counts cut text as partial and suppresses text that resembles a credential',
   expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: true, text: '' } });
 });
 
+it('says why part of a version was not read, and never what a key was', async () => {
+  const unread = async (body: string) => {
+    source(body);
+    const got = await load();
+    if (!got.ok) throw new Error('not loaded');
+    return got.subject.unread;
+  };
+  expect(await unread('<p>Plain words</p>')).toBeUndefined();
+  expect(await unread('<script src="https://cdn.jsdelivr.net/npm/x.js"></script>')).toBe('code');
+  expect(await unread('<iframe src="https://example.invalid/"></iframe>')).toBe('embed');
+  expect(await unread('<link rel="stylesheet" href="https://example.invalid/a.css">')).toBe('code');
+  expect(await unread('<style>@import "https://example.invalid/a.css";</style>')).toBe('code');
+  // Nothing is loaded by these, so "from another website" would be wrong
+  for (const page of [
+    '<meta http-equiv="refresh" content="0;url=https://example.invalid">',
+    '<base href="https://example.invalid/">',
+    '<script>new RTCPeerConnection()</script>',
+    '<script>location.href = "https://example.invalid"</script>',
+    '<a href="https://example.invalid">go</a><script>document.querySelector("a").click()</script>',
+  ]) expect(await unread(page)).toBe('other');
+  expect(await unread('M'.repeat(MAX_TEXT_CHARS + 1))).toBe('long');
+  // Sound cannot be fixed by a Brick, so it is the cause told even beside one that can
+  expect(await unread('<audio></audio><iframe></iframe>')).toBe('media');
+  // A possible key comes before everything, and only that there may be one is kept
+  expect(await unread('<audio></audio><p>password: Zx9qLm4TvB7n</p>')).toBe('secret');
+  source('<p>password: Zx9qLm4TvB7n</p>');
+  expect(JSON.stringify(await load())).not.toContain('Zx9qLm4TvB7n');
+});
+
 it('reads code as code when looking for keys, and keeps what only calls itself a picture', async () => {
   source('<script>const secret = Math.random(); const token = this.nextToken();</script>');
   expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: false, text: expect.stringContaining('nextToken') } });
