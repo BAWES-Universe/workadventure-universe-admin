@@ -15,8 +15,6 @@ export interface DiscoverCard extends ListedItem, PublicMedia {
   makerName: string | null;
   makerHandle: string | null;
   brickName: string | null;
-  /** A listed Brick template's "first thing to try", for its cover. Null for artifacts and anything not listed. */
-  firstThing: string | null;
   starred: boolean;
 }
 
@@ -43,11 +41,10 @@ const subjectId = Prisma.sql`COALESCE(i."artifact_id", i."brick_template_id")`;
 // PostgreSQL simple full text gives Arabic and English the same token semantics without
 // a language-specific stemmer. A literal fallback also handles a prefix or an unsegmented
 // phrase. Bind the search as data and filter *before* LIMIT, never in a click/analytics URL.
-// ArtifactVersion.summary is a private change request and is never searched. A page's public words are its one-line
-// description (checked with its title); a template's are its description.
+// ArtifactVersion.summary is a private change request. Only templates have public descriptions.
 function searchClause(search: string | undefined, name: Prisma.Sql) {
   if (!search) return Prisma.empty;
-  const document = Prisma.sql`concat_ws(' ', l."shown_title", pv.line, ${name}, sh."label_en", sh."label_ar", array_to_string(sh."aliases", ' '),
+  const document = Prisma.sql`concat_ws(' ', l."shown_title", ${name}, sh."label_en", sh."label_ar", array_to_string(sh."aliases", ' '),
     (SELECT tv."description" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = l."version_number"))`;
   return Prisma.sql`AND (to_tsvector('simple', ${document}) @@ plainto_tsquery('simple', ${search})
     OR strpos(lower(${document}), lower(${search})) > 0)`;
@@ -56,12 +53,6 @@ function searchClause(search: string | undefined, name: Prisma.Sql) {
 // A template names its maker; a page names them unless its owner turned their name off. Search reads the same name, so it never
 // reaches one that is not shown.
 const listedPerson = (profiles: boolean) => personFields(makerId, Prisma.sql`(a."id" IS NULL OR ${namesOnPages(Prisma.sql`a."owner_id"`)})`, profiles);
-
-// Text of the listed version itself: the Discover check reads it with the rest of the template before a pass
-// (lib/decisions/content.ts), and version rows are never edited. A Brick's look is not sent: nothing checks a picture yet.
-export function coverLine(version: Prisma.Sql) {
-  return Prisma.sql`(SELECT tv."first_thing" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = ${version})`;
-}
 
 function cardFields(userId: string | null, profile: ReturnType<typeof listedPerson>) {
   const starred = !userId
@@ -74,7 +65,7 @@ function cardFields(userId: string | null, profile: ReturnType<typeof listedPers
     l."listed_at" AS "listedAt", sh."id" AS "shelfId", l."shown_title" AS title, a."kind" AS "artifactKind",
     pv.pictures AS "mediaKeys", pv.choice AS pick, pv.blank AS "blankTitle", pv.line AS introduction,
     ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
-    CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${coverLine(Prisma.sql`l."version_number"`)} AS "firstThing", ${starred} AS starred`;
+    CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${starred} AS starred`;
 }
 
 export async function discoverPage(options: ListOptions & { search?: string; format?: ArtifactKind | 'brick_template' }, userId: string | null) {

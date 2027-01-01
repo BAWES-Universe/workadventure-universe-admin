@@ -39,6 +39,7 @@ export async function POST(request: NextRequest) {
       timestamp = new Date(),
       greeting = false,
       imageRead = false,
+      midReplyCheck = false,
       eventId: clientEventId = null,
       runId: sentRunId = null,
     } = body;
@@ -87,6 +88,8 @@ export async function POST(request: NextRequest) {
     // A look Universe AI's vision took at an image for this bot (game: the describe call): that person's Universe AI use, never a reply.
     // A bot server also marks it a greeting, so an Orbit from before this still keeps it out of every reply count; this one stores what it is
     const image = imageRead === true;
+    // The check of a message sent mid-reply: its cost on the bot's key, never anyone's reply, so it is kept like a greeting (no limit counts one)
+    const check = midReplyCheck === true && !image;
 
     // This report's own id, made here: every write of this report carries it, so a write that meets the row an earlier write of the same report
     // left (its commit went through and only the answer was lost) is told so by the database, exactly
@@ -134,7 +137,8 @@ export async function POST(request: NextRequest) {
         talkedPersonId: person.personId,
         talkedGuest: person.guest,
         // A greeting the bot made on its own: still the payer's usage, never counted against the person it greeted
-        greeting: greeting === true && !image,
+        greeting: (greeting === true && !image) || check,
+        midReplyCheck: check,
         // A look at an image (see above): Universe pays for it and it is the person's use, but it is never counted as a reply anywhere
         imageRead: image,
         // The run of a goal or task the call was made for (game #2002), kept only as the bot server's word for it

@@ -1,4 +1,5 @@
 import {
+  Activity,
   Orbit,
   Telescope,
   Earth,
@@ -17,6 +18,8 @@ import {
   Sparkles,
   Github,
   Inbox,
+  Gauge,
+  UsersRound,
 } from 'lucide-react';
 import { LucideIcon } from 'lucide-react';
 import { Planet } from '@/app/admin/components/ds/planet-icon';
@@ -68,8 +71,11 @@ export const NAV_ITEMS: NavItem[] = [
   // What Bricks hit, counted across every Brick (mock "Brick reports inbox")
   { href: '/admin/brick-reports', label: 'Brick reports', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/discover/cases', label: 'Pages on Discover', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
+  { href: '/admin/status', label: 'Status', icon: Activity, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/library-reports', label: 'Library reports', icon: Inbox, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/ai-providers', label: 'Universe AI', icon: Sparkles, requiresSuperAdmin: true, group: 'admin' },
+  { href: '/admin/people', label: 'People', icon: UsersRound, requiresSuperAdmin: true, group: 'admin' },
+  { href: '/admin/limits', label: 'Limits', icon: Gauge, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/ai-providers/usage', label: 'AI usage', icon: BarChart3, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/bots/database', label: 'Brick database', icon: Database, requiresSuperAdmin: true, group: 'admin' },
   { href: '/admin/bots/mcp-servers', label: 'Apps', icon: Server, requiresSuperAdmin: true, group: 'admin' },
