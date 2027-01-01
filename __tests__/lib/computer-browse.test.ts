@@ -2,6 +2,7 @@
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 
 import fs from 'node:fs';
+import { SavedCopyMissing } from '@/lib/agent37/saved-copies';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -243,6 +244,30 @@ describe('heavy work', () => {
     mine[1]();
     others[1]();
     expect(gate.free('me')).toBe(true);
+  });
+
+  it('selects the newest generation again if the one listed vanished before opening', async () => {
+    const copies = memoryCopies();
+    copies.save('brick', rawTar([{ name: 'new.txt', data: '1' }]));
+    const latest = jest.fn(copies.source.latest).mockResolvedValueOnce({ key: 'gone', version: 'old', savedAt: new Date() });
+    const open = jest.fn(copies.source.open).mockRejectedValueOnce(new SavedCopyMissing());
+    setCopySourceForTests({ latest, open });
+    const read = await readCopy('brick');
+    expect(read.state).toBe('ready');
+    expect(latest).toHaveBeenCalledTimes(2);
+    expect(open.mock.calls.map(([key]) => key)).toEqual(['gone', 'computer-saves/brick.ubc']);
+  });
+
+  it('bounds retries for missing saves and never retries an unrelated bucket error', async () => {
+    const copies = memoryCopies();
+    copies.save('brick', rawTar([{ name: 'new.txt', data: '1' }]));
+    const open = jest.fn(copies.source.open).mockRejectedValue(new SavedCopyMissing());
+    setCopySourceForTests({ latest: copies.source.latest, open });
+    await expect(readCopy('brick')).rejects.toBeInstanceOf(SavedCopyMissing);
+    expect(open).toHaveBeenCalledTimes(3);
+    open.mockClear().mockRejectedValue(new Error('bucket unavailable'));
+    await expect(readCopy('brick')).rejects.toThrow('bucket unavailable');
+    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it('says a copy is being prepared while the reader has no free place', async () => {

@@ -736,7 +736,16 @@ the statements it sends keep working against the new columns, which are all null
 311. `20270105100400_stop_account`
 312. `20270105100500_budget_page`
 313. `20270105100600_brick_item_held_again`
+314. `20270105100700_brick_deleted_keeps_switch`
+315. `20270105100800_computer_job_step_background`
+316. `20270105100900_computer_job_counted_from`
 <!-- migrations:end -->
+
+**`20270105100900_computer_job_counted_from`** Adds a nullable starting time to computer jobs for reporting paused usage. No rate, allowance or admission rule changes.
+
+**`20270105100800_computer_job_step_background`** Adds nullable step type and report time to computer jobs. Older runners may leave both fields empty.
+
+**`20270105100700_brick_deleted_keeps_switch`** The existing Undo switch is retained for deleted Bricks. The migration checks the bots table under a five-second lock timeout.
 
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
 

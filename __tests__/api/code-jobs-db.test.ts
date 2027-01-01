@@ -727,7 +727,7 @@ run('code jobs for Apps, in a real database', () => {
     it('stay when the job ends in a cancel record, expires, or the Brick is deleted, and only the Brick’s name turns into "A deleted Brick"', async () => {
       const { output } = await keepOne('keep.txt', 'keep me');
       const original = await prisma.bot.findUniqueOrThrow({ where: { id: saraBrick }, select: { roomId: true, enabled: true } });
-      await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: new Date(), goneAt: new Date(), roomId: null, enabled: false } });
+      await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: new Date(), goneAt: new Date(), roomId: null, enabled: false, enabledBeforeDelete: true } });
       try {
         asUser(sara);
         const listed = (await (await listRoute(request(''))).json()) as { results: { madeBy: string }[] };
@@ -737,7 +737,7 @@ run('code jobs for Apps, in a real database', () => {
         await sweepCodeJobs(deps());
         expect(await prisma.ownedResult.count({ where: { id: output.id } })).toBe(1);
       } finally {
-        await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: null, goneAt: null, roomId: original.roomId, enabled: original.enabled } });
+        await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: null, goneAt: null, roomId: original.roomId, enabled: original.enabled, enabledBeforeDelete: null } });
       }
     });
 

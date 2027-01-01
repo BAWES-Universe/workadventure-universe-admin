@@ -13,13 +13,13 @@ process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'a'.repeat(64);
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 // The bucket, for the one test of which copy is read; every other test reads its copies from memory
-jest.mock('@/lib/agent37/saved-copies', () => ({ ...jest.requireActual('@/lib/agent37/saved-copies'), sealedInfo: jest.fn(), openSealedStream: jest.fn() }));
+jest.mock('@/lib/agent37/saved-copies', () => ({ ...jest.requireActual('@/lib/agent37/saved-copies'), latestSavedCopy: jest.fn(), openSealedStream: jest.fn() }));
 
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { createBrick } from '@/lib/brick-create';
 import { Readable } from 'node:stream';
-import { openSealedStream, savedCopyKey, sealedInfo } from '@/lib/agent37/saved-copies';
+import { openSealedStream, legacyCopyKey, latestSavedCopy } from '@/lib/agent37/saved-copies';
 import { listBrickFiles } from '@/lib/brick-files';
 import { getServerLimits } from '@/lib/bot-limits';
 import { downloads, setCopySourceForTests, mintTicket } from '@/lib/computer-browse';
@@ -107,7 +107,7 @@ run('a Brick computer’s files (real database)', () => {
   beforeEach(async () => {
     await prisma.brickComputer.deleteMany({ where: { botId: { in: [brickId, otherId] } } });
     await prisma.brickComputer.create({ data: { botId: brickId, machine: 'resting', filesSavedAt: new Date('2026-11-09T10:00:00Z'), filesBytes: BigInt(1_288_490_188) } });
-    await prisma.bot.update({ where: { id: brickId }, data: { ownerId: people.sara.id, deletedAt: null, goneAt: null, enabled: true } });
+    await prisma.bot.update({ where: { id: brickId }, data: { ownerId: people.sara.id, deletedAt: null, goneAt: null, enabled: true, enabledBeforeDelete: null } });
     copies.save('unused', Buffer.alloc(0));
     copies.save(brickId, HOME(), new Date('2026-11-09T10:00:00Z'));
     provider.calls.length = 0;
@@ -242,7 +242,7 @@ run('a Brick computer’s files (real database)', () => {
     await prisma.bot.update({ where: { id: brickId }, data: { ownerId: people.omar.id } });
     expect((await fetchWith(ticket)).status).toBe(404);
     expect((await list('sara')).status).toBe(404);
-    await prisma.bot.update({ where: { id: brickId }, data: { ownerId: people.sara.id, deletedAt: new Date(), goneAt: new Date(), enabled: false } });
+    await prisma.bot.update({ where: { id: brickId }, data: { ownerId: people.sara.id, deletedAt: new Date(), goneAt: new Date(), enabled: false, enabledBeforeDelete: true } });
     expect((await fetchWith(ticket)).status).toBe(404);
     expect((await list('sara')).status).toBe(404);
   });
@@ -271,7 +271,12 @@ run('a Brick computer’s files (real database)', () => {
 
   it('reads the newer of the copy saved before a rest and the copy packed away, and never one that failed its check', async () => {
     const held = new Map<string, { body: Buffer; at: Date }>();
-    jest.mocked(sealedInfo).mockImplementation(async (key) => (held.has(key) ? { bytes: held.get(key)!.body.length, savedAt: held.get(key)!.at, version: `"${held.get(key)!.at.getTime()}"` } : null));
+    let plainKey = legacyCopyKey(brickId);
+    jest.mocked(latestSavedCopy).mockImplementation(async (botId) => {
+      const plain = held.get(plainKey);
+      if (botId !== brickId || !plain) return null;
+      return { key: plainKey, info: { bytes: plain.body.length, savedAt: plain.at, version: `"${plain.at.getTime()}"` } };
+    });
     jest.mocked(openSealedStream).mockImplementation(async (key) => ({ stream: Readable.from([held.get(key)!.body], { objectMode: false }), bytes: held.get(key)!.body.length, version: `"${held.get(key)!.at.getTime()}"` }));
     const pack = async (generation: number, state: string, name: string, createdAt: Date) => {
       const id = randomUUID();
@@ -283,15 +288,21 @@ run('a Brick computer’s files (real database)', () => {
     setCopySourceForTests(null);
     try {
       expect((await list('sara')).body.state).toBe('none');
-      held.set(savedCopyKey(brickId), { body: rawTar([{ name: 'plain.txt', data: 'x' }]), at: new Date('2026-11-05T00:00:00Z') });
+      held.set(plainKey, { body: rawTar([{ name: 'plain.txt', data: 'x' }]), at: new Date('2026-11-05T00:00:00Z') });
       expect(await names()).toEqual(['plain.txt']);
       await pack(1, 'verified', 'packed.txt', new Date('2026-11-06T00:00:00Z'));
       await pack(2, 'failed', 'failed.txt', new Date('2026-11-07T00:00:00Z'));
       expect(await names()).toEqual(['packed.txt']);
       const got = await fetchWith((await ask('sara', { kind: 'file', path: 'packed.txt' })).body.ticket);
       expect(got.bytes.toString()).toBe('x');
-      held.set(savedCopyKey(brickId), { body: rawTar([{ name: 'newer.txt', data: 'x' }]), at: new Date('2026-11-08T00:00:00Z') });
+      held.set(plainKey, { body: rawTar([{ name: 'newer.txt', data: 'x' }]), at: new Date('2026-11-08T00:00:00Z') });
       expect(await names()).toEqual(['newer.txt']);
+      const at = new Date('2026-11-09T00:00:00Z');
+      plainKey = `computer-saves/${brickId}.v${String(at.getTime()).padStart(15, '0')}.${randomUUID()}.ubc`;
+      held.set(plainKey, { body: rawTar([{ name: 'versioned.txt', data: 'latest' }]), at });
+      expect(await names()).toEqual(['versioned.txt']);
+      const versioned = await fetchWith((await ask('sara', { kind: 'file', path: 'versioned.txt' })).body.ticket);
+      expect(versioned.bytes.toString()).toBe('latest');
     } finally {
       setCopySourceForTests(copies.source);
       await prisma.computerArchive.deleteMany({ where: { botId: brickId } });

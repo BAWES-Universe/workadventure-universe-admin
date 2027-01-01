@@ -21,7 +21,7 @@ import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { prisma } from '@/lib/db';
 import { derivedKey } from '@/lib/encryption';
-import { openSealedStream, savedCopyKey, sealedInfo } from '@/lib/agent37/saved-copies';
+import { openSealedStream, latestSavedCopy, SavedCopyMissing } from '@/lib/agent37/saved-copies';
 import { contentHoldsSecret, profileFolderOf, shownPath } from '@/lib/computer-file-secrets';
 import { readTar } from '@/lib/tar-reader';
 import { ZipStream } from '@/lib/zip-stream';
@@ -44,12 +44,12 @@ export interface CopySource {
 const bucketSource: CopySource = {
   async latest(botId, signal) {
     const [plain, packed] = await Promise.all([
-      sealedInfo(savedCopyKey(botId), signal),
+      latestSavedCopy(botId, signal),
       prisma.computerArchive.findFirst({ where: { botId, state: { in: ['verified', 'stored'] } }, orderBy: { generation: 'desc' }, select: { id: true, objectKey: true, createdAt: true } }),
     ]);
-    if (packed && (!plain || packed.createdAt > plain.savedAt)) return { key: packed.objectKey, version: packed.id, savedAt: packed.createdAt };
+    if (packed && (!plain || packed.createdAt > plain.info.savedAt)) return { key: packed.objectKey, version: packed.id, savedAt: packed.createdAt };
     if (!plain) return null;
-    return { key: savedCopyKey(botId), version: plain.version ?? String(plain.savedAt.getTime()), savedAt: plain.savedAt };
+    return { key: plain.key, version: plain.info.version ?? String(plain.info.savedAt.getTime()), savedAt: plain.info.savedAt };
   },
   async open(key, signal) {
     const opened = await openSealedStream(key, signal);
@@ -360,7 +360,8 @@ export async function readCopy(botId: string, waitMs: number = WAIT_MS, who: str
       const index = await Promise.race([indexOf(botId, copy, who), late]);
       return index ? { state: 'ready', copy, index } : { state: 'preparing', savedAt: copy.savedAt };
     } catch (error) {
-      if (!(error instanceof CopyChanged) || attempt >= 2) throw error;
+      // A newer generation can also remove this key after selection and before the open.
+      if (attempt >= 2 || !(error instanceof CopyChanged || error instanceof SavedCopyMissing)) throw error;
     } finally {
       clearTimeout(timer);
     }

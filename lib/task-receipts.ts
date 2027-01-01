@@ -18,11 +18,13 @@ import {
   receiptLines,
   receiptLink,
   RUN_OPEN_STATES,
+  runParts,
   spentOf,
   stateOfOutcome,
   settlingForRun,
   takenForRun,
   withComputerRefund,
+  isComputerLine,
   type ActionOutcome,
   type ActivityOutcome,
   type LineEvent,
@@ -31,9 +33,11 @@ import {
   type ReceiptLine,
   type ReceiptOutcome,
   type ReceiptState,
+  type RunPart,
 } from '@/lib/task-receipts-values';
-import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, outcomeNote, outcomeTextOf, type NoteFacts } from '@/lib/task-receipt-words';
-import { isOver } from '@/lib/computer-values';
+import { actionWords, HOLD_BEING_RELEASED, HOLD_RELEASED, NOTHING_TAKEN, OUTCOME_WORDS, outcomeNote, outcomeTextOf, pausedNote, type NoteFacts } from '@/lib/task-receipt-words';
+import { pausedWords } from '@/lib/computer-job-steps';
+import { isOver, type PausedWhy } from '@/lib/computer-values';
 import { isUnconfirmedRun } from '@/lib/instant/values';
 
 /**
@@ -77,6 +81,10 @@ export interface ActivityItem {
   /** The label as the reader sees it ("Paid by you"). */
   paidBy: string;
   lines: ReceiptLine[];
+  /** Set while the task's computer job is paused: what paused it. The receipt is what it used so far. */
+  paused?: { why: PausedWhy };
+  /** A finished computer job that ran in more than one part because it was paused: when each part began and ended. */
+  parts?: RunPart[];
 }
 
 export interface ActivityAction {
@@ -541,26 +549,35 @@ const headerOfRow = (row: ReceiptRow): Header => ({
 });
 
 /**
- * The books' events for a set of tasks, in one read: by the task's own key, or by the run the task's chat model calls were made under.
+ * A meter event (a `meter_events` row under `alias`) that is this person's: booked to them, or written against nobody because it was given back to them
+ * (`detail.forPersonId`: a computer job that failed on our side).
+ */
+const eventOfPerson = (alias: Prisma.Sql, person: Prisma.Sql): Prisma.Sql =>
+  Prisma.sql`(${alias}"person_id" = ${person} OR (${alias}"person_id" IS NULL AND ${alias}"detail"->>'forPersonId' = ${person}))`;
+
+/**
+ * The books' events for a set of one person's tasks, in one read, and only that person's own events: by the task's own key, or by the run the task's chat model calls were made under.
  * A run's own events (no job on them) belong to one task: the first receipt opened for that run (a run can have several receipts, and
  * each must not show the same run-wide cost again). An event that belongs to a job is only ever that job's.
  */
-async function eventsFor(headers: readonly Header[]): Promise<Map<string, LineEvent[]>> {
+async function eventsFor(headers: readonly Header[], personId: string): Promise<Map<string, LineEvent[]>> {
   const out = new Map<string, LineEvent[]>();
   if (headers.length === 0) return out;
   const keys = headers.map((header) => header.taskKey);
   const bots = [...new Set(headers.map((header) => header.botId))];
   const runs = [...new Set(headers.map((header) => header.runId).filter((run): run is string => !!run))];
+  // Only the reader's own lines.
   const [rows, opened] = await Promise.all([
     prisma.$queryRaw<Array<{ kind: string; route: string | null; payerKind: string | null; quantity: bigint; costMicros: bigint | null; detail: unknown; jobId: string | null; botId: string | null }>>(Prisma.sql`
     SELECT "kind", "route", "payer_kind" AS "payerKind", "quantity", "cost_micros" AS "costMicros", "detail", "job_id" AS "jobId", "bot_id" AS "botId"
     FROM meter_events
-    WHERE "job_id" = ANY(${keys}::text[])
+    WHERE ${eventOfPerson(Prisma.empty, Prisma.sql`${personId}`)}
+      AND ("job_id" = ANY(${keys}::text[])
        OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND "detail"->>'taskKey' = ANY(${keys}::text[]))
-       OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND ${runs.length > 0 ? Prisma.sql`"detail"->>'runId' = ANY(${runs}::text[])` : Prisma.sql`FALSE`})`),
-    runs.length === 0 ? Promise.resolve([]) : prisma.taskReceipt.findMany({ where: { runId: { in: runs } }, select: { id: true, botId: true, runId: true }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }] }),
+       OR ("job_id" IS NULL AND "bot_id" = ANY(${bots}::text[]) AND ${runs.length > 0 ? Prisma.sql`"detail"->>'runId' = ANY(${runs}::text[])` : Prisma.sql`FALSE`}))`),
+    runs.length === 0 ? Promise.resolve([]) : prisma.taskReceipt.findMany({ where: { runId: { in: runs }, personId }, select: { id: true, botId: true, runId: true }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }] }),
   ]);
-  // The receipt that owns each run's own events: the first one opened for it
+  // The receipt that owns each run's own events: the first one opened for it among this person's own (the events are only theirs, so a receipt of someone else on the same run never takes them)
   const ownerOfRun = new Map<string, string>();
   for (const row of opened) {
     const key = `${row.botId}:${row.runId}`;
@@ -698,13 +715,13 @@ async function receiptsNewest(personId: string, limit: number): Promise<ReceiptR
       AND NOT (
         r."state" = 'refunded' AND COALESCE(r."category", '') = 'apps'
         AND NOT EXISTS (SELECT 1 FROM instant_runs i WHERE i."bot_id" = r."bot_id" AND i."person_id" = r."person_id" AND i."task_key" = r."task_key" AND i."state" <> 'refused')
-        AND NOT EXISTS (SELECT 1 FROM meter_events m WHERE m."bot_id" = r."bot_id" AND (m."kind" <> 'model_call' OR m."cost_micros" IS NULL OR m."cost_micros" > 0) AND (
+        AND NOT EXISTS (SELECT 1 FROM meter_events m WHERE m."bot_id" = r."bot_id" AND ${eventOfPerson(Prisma.raw('m.'), Prisma.sql`r."person_id"`)} AND (m."kind" <> 'model_call' OR m."cost_micros" IS NULL OR m."cost_micros" > 0) AND (
           m."job_id" = r."task_key"
           OR (m."job_id" IS NULL AND m."detail"->>'taskKey' = r."task_key")
           -- A charged use made under the task's run that names no task of its own is shown on a receipt of that run (see eventsFor): never hide it. Uncharged lines (the Brick's own thinking) are not money taken.
           OR (m."job_id" IS NULL AND r."run_id" IS NOT NULL AND m."detail"->>'runId' = r."run_id" AND m."detail"->>'taskKey' IS NULL AND ((m."kind" = 'app_use' AND m."route" = 'instant') OR m."kind" = 'computer_time')
             -- ...only on the receipt that owns the run's own events: the first one opened for it, as eventsFor says
-            AND NOT EXISTS (SELECT 1 FROM task_receipts o WHERE o."bot_id" = r."bot_id" AND o."run_id" = r."run_id" AND (o."started_at" < r."started_at" OR (o."started_at" = r."started_at" AND o."id" < r."id"))))
+            AND NOT EXISTS (SELECT 1 FROM task_receipts o WHERE o."bot_id" = r."bot_id" AND o."run_id" = r."run_id" AND o."person_id" = r."person_id" AND (o."started_at" < r."started_at" OR (o."started_at" = r."started_at" AND o."id" < r."id"))))
         ))
       )
     ORDER BY COALESCE(r."ended_at", r."started_at") DESC, r."id" DESC
@@ -758,29 +775,61 @@ async function computerMoneyOf(jobs: readonly { id: string; given: boolean }[]):
   return out;
 }
 
+/** A paused job's receipt so far (steering mock, pictures 25 and D7): headed Paused, with what paused it and that nothing is counted meanwhile. */
+function pausedItem(item: ActivityItem, why: PausedWhy, pausedAt: Date | null, unbooked: boolean): ActivityItem {
+  return {
+    ...item,
+    at: pausedAt?.toISOString() ?? item.at,
+    state: 'done',
+    outcome: 'paused',
+    outcomeText: OUTCOME_WORDS.paused,
+    outcomeNote: pausedNote(pausedWords(why)),
+    spentMicros: unbooked ? null : item.spentMicros,
+    // While a pause's time is not in the books yet, the computer's line would be only the earlier pauses' minutes and amount: neither is said
+    lines: unbooked ? item.lines.map((line) => (isComputerLine(line) ? { label: 'Computer', note: 'Price not known yet' } : line)) : item.lines,
+    paused: { why },
+  };
+}
+
 /**
- * The Activity list of a person: their finished tasks, newest first, at most `ACTIVITY_LISTED`. Tasks that are still running are not
+ * The Activity list of a person: their finished tasks and their paused computer jobs, newest first, at most `ACTIVITY_LISTED`. Tasks that are still running are not
  * listed (their status is in the chat), and neither is one the system is still looking up (an answer did not come back): it is listed
  * as done or refunded once the lookup settles, so nobody reads a state they cannot act on. Reads only; it never starts or changes anything.
  */
 export async function activityFor(personId: string, limit: number = ACTIVITY_LISTED): Promise<ActivityItem[]> {
-  const [rows, jobs] = await Promise.all([
+  const [rows, ended, pausedJobs] = await Promise.all([
     receiptsNewest(personId, limit),
     // A job a rule the person said refused before it ever ran took nothing and did nothing: it is not a task they had, so it is not listed
     prisma.computerJob.findMany({ where: { personId, status: { in: ['done', 'stopped', 'failed'] }, endedAt: { not: null }, OR: [{ endedBy: null }, { endedBy: { not: 'rule' } }, { startedAt: { not: null } }] }, orderBy: [{ endedAt: 'desc' }, { id: 'desc' }], take: limit }),
+    // A job paused after it ran: its time so far was counted at the pause, so it has a receipt so far. One paused while only waiting in line used nothing and has none
+    prisma.computerJob.findMany({ where: { personId, status: 'queued', queuedFor: 'paused', secondsBilled: { gt: 0 } }, orderBy: [{ pausedAt: 'desc' }, { id: 'desc' }], take: limit }),
   ]);
   const headers = rows.map(headerOfRow);
   // A computer's job with a receipt of its own is that receipt: shown once. One whose receipt is still being looked up (checking) is not
   // listed either, so it does not come back as the job's own line
-  const lookingUp = jobs.length === 0 ? [] : await prisma.taskReceipt.findMany({ where: { personId, state: 'checking', taskKey: { in: jobs.map((job) => job.id) } }, select: { botId: true, taskKey: true } });
+  const lookingUp = ended.length === 0 ? [] : await prisma.taskReceipt.findMany({ where: { personId, state: 'checking', taskKey: { in: ended.map((job) => job.id) } }, select: { botId: true, taskKey: true } });
+  // A paused job is listed even while its task's receipt is still open: the person can act on it
+  const jobs = [...ended, ...pausedJobs];
   const kept = new Set([...rows, ...lookingUp].map((row) => `${row.botId}:${row.taskKey}`));
+  // A paused job's open receipt is absent from the finished list. Keep the id returned to the person and the
+  // receipt's own run, so the first receipt of that run still owns its run-wide events.
+  if (pausedJobs.length) {
+    const paused = new Set(pausedJobs.map((job) => `${job.botId}:${job.id}`));
+    const stored = await prisma.taskReceipt.findMany({ where: { personId, taskKey: { in: pausedJobs.map((job) => job.id) } } });
+    for (const row of stored) {
+      const key = `${row.botId}:${row.taskKey}`;
+      if (!paused.has(key) || kept.has(key)) continue;
+      headers.push(headerOfRow(row));
+      kept.add(key);
+    }
+  }
   const youPay = (id: string): Payer => ({ kind: 'person', personId: id, name: null });
   const computerHeaders: Header[] = jobs
     .filter((job) => !kept.has(`${job.botId}:${job.id}`))
     .map((job) => ({
       id: jobActivityIdOf(job.id),
       title: job.title,
-      at: job.endedAt ?? job.createdAt,
+      at: job.endedAt ?? job.pausedAt ?? job.createdAt,
       // Filled in below from what the books say it took
       state: 'done' as ReceiptState,
       category: 'computer' as ReceiptCategory,
@@ -800,17 +849,21 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
       letGoRuns: new Set<string>(),
     }));
   const all = [...headers, ...computerHeaders];
-  const [events, bots] = await Promise.all([eventsFor(all), prisma.bot.findMany({ where: { id: { in: [...new Set(all.map((header) => header.botId))] } }, select: { id: true, name: true } })]);
-  const names = new Map(bots.map((bot) => [bot.id, bot.name]));
   // Failed on our side: the same endings `recordComputerTime` gives back
   // (by bot and task key: a job with a receipt of its own is shown as that receipt, whose id is not the job's)
   // The jobs behind the selected receipts too: the receipts and the jobs are each cut to the newest few on their own, so a receipt can be kept
   // while its job is not among the newest jobs
   const listedJobIds = new Set(jobs.map((job) => job.id));
   const receiptJobKeys = rows.map((row) => row.taskKey).filter((key) => !listedJobIds.has(key));
-  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true } });
+  const behindReceipts = receiptJobKeys.length === 0 ? [] : await prisma.computerJob.findMany({ where: { personId, id: { in: receiptJobKeys } }, select: { id: true, botId: true, status: true, endedBy: true, startedAt: true, endedAt: true, pausedAt: true, pausedWhy: true, queuedFor: true, pauses: true, secondsRun: true, secondsBilled: true, pricedUntil: true, countedFrom: true } });
   const jobRows = new Map([...jobs, ...behindReceipts].map((job) => [`${job.botId}:${job.id}`, job]));
   const failedJobs = new Set([...jobRows.values()].filter((job) => givenBackJob(job.status, job.endedBy)).map((job) => `${job.botId}:${job.id}`));
+  const pausedIds = [...jobRows.values()].filter((job) => job.pauses > 0).map((job) => job.id);
+  const pauseRows = pausedIds.length === 0 ? [] : await prisma.computerJobPause.findMany({ where: { jobId: { in: pausedIds } }, orderBy: [{ jobId: 'asc' }, { n: 'asc' }], select: { jobId: true, why: true, countedFrom: true, at: true, pricedUntil: true, seconds: true, bookedAt: true } });
+  // Read the booking marks before the event snapshot. A pause booked meanwhile is either in that snapshot or
+  // still treated as unbooked for this read, so its amount can never be understated.
+  const [events, bots] = await Promise.all([eventsFor(all, personId), prisma.bot.findMany({ where: { id: { in: [...new Set(all.map((header) => header.botId))] } }, select: { id: true, name: true } })]);
+  const names = new Map(bots.map((bot) => [bot.id, bot.name]));
   const computerMoney = await computerMoneyOf([...jobRows.values()].map((job) => ({ id: job.id, given: givenBackJob(job.status, job.endedBy) })));
   // Runs of these tasks whose credit is on hold or was given back and that were let go unconfirmed, or did not work (nobody could confirm them, or later evidence said they failed): said as
   // a hold being released, or released, not as a charge or as "nothing taken", until the books acknowledge the release. A run let go unconfirmed (its own reason is `unclear`) keeps that
@@ -848,7 +901,15 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
     // A job still going has not come out yet; one that never started did nothing
     const over = jobRow !== null && isOver(jobRow.status) && jobRow.startedAt !== null;
     const job: Header['job'] = !over ? null : givenBackJob(jobRow.status, jobRow.endedBy) ? 'returned' : jobRow.status === 'failed' ? 'failed' : jobRow.status === 'stopped' ? 'stopped' : 'worked';
-    return itemOf({ ...header, state, job, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
+    const item = itemOf({ ...header, state, job, stoppedBy: jobRow?.status === 'stopped' ? jobRow.endedBy ?? null : null, refund: job === 'returned' ? { returnedMicros: money?.returnedMicros ?? 0, pendingMicros: money?.pendingMicros ?? 0 } : { returnedMicros: 0, pendingMicros: 0 }, deciding: job === 'failed' ? money?.deciding ?? null : null, unreachable: job === 'returned' && money?.unreachable === true, reached: job === 'returned' && money?.reached === true, heldRuns: new Set(header.actions.filter((action) => held.has(action.run)).map((action) => action.run)), releasedRuns: new Map(header.actions.filter((action) => released.has(action.run)).map((action) => [action.run, released.get(action.run) as number] as const)), letGoRuns: new Set(header.actions.filter((action) => letGo.has(action.run)).map((action) => action.run)) }, forHeader, names.get(header.botId) ?? 'Brick', personId);
+    if (!jobRow) return item;
+    const pauses = pauseRows.filter((pause) => pause.jobId === jobRow.id);
+    if (jobRow.status === 'queued' && jobRow.queuedFor === 'paused' && jobRow.secondsBilled > 0) {
+      // A pause whose time is not written to the books yet would make the amount too small: no amount is said until it is
+      return pausedItem(item, (jobRow.pausedWhy ?? 'person') as PausedWhy, jobRow.pausedAt, pauses.some((pause) => pause.seconds > 0 && !pause.bookedAt));
+    }
+    const parts = isOver(jobRow.status) ? runParts(jobRow, pauses) : undefined;
+    return parts ? { ...item, parts } : item;
   });
   return items.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1)).slice(0, limit);
 }

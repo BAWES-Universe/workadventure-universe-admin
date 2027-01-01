@@ -4405,6 +4405,11 @@ model ComputerJob {
   stepDone       Int       @default(0) @map("step_done")
   stepTotal      Int?      @map("step_total")
   stepLabel      String?   @map("step_label") @db.VarChar(200)
+  /// Whether the step in hand is work that has no browser page to show (commands, installs, long runs), as the runner says with its progress report (game #2170, Watch's "Background activity" panel).
+  /// Null = not said (an older runner, or no step yet): Watch then keeps showing the screen as it always did. Set with every report that carries a label, so a later browser step clears it.
+  stepBackground Boolean?  @map("step_background")
+  /// When the runner last reported a step (a report that carried a label), so Watch can say "Last update at" for the last report, not the last NEW label: every terminal step reads the same, and a repeat adds no line to Activity. Null = none yet, or reported by an older Orbit.
+  stepReportedAt DateTime? @map("step_reported_at")
   // What it waits for: details, signin, upload, pay, submit or answer
   waitingFor     String?   @map("waiting_for") @db.VarChar(10)
   /// The job waited for its person at a step where something of theirs goes out or is paid (details, upload, pay, submit) at least once. Never cleared: Brick's report says "nothing was
@@ -4426,6 +4431,8 @@ model ComputerJob {
   pricedUntil    DateTime? @map("priced_until")
   createdAt      DateTime  @default(now()) @map("created_at")
   startedAt      DateTime? @map("started_at")
+  /// When counting began for the running stretch (the readiness write; cleared at each claim). Unlike `started_at` it holds no wake or browser restore time.
+  countedFrom    DateTime? @map("counted_from")
   endedAt        DateTime? @map("ended_at")
   // When the sweep last tried a job that waits in line, so Bricks that stay blocked go behind the ones not tried yet
   lastTriedAt    DateTime? @map("last_tried_at")
@@ -4598,6 +4605,8 @@ model ComputerJobPause {
   roomKey   String?   @map("room_key") @db.VarChar(255)
   seconds   Int       @default(0)
   startedAt DateTime? @map("started_at")
+  /// The job's `counted_from` at this pause: when the stretch before it began to be counted.
+  countedFrom DateTime? @map("counted_from")
   at        DateTime
   /// A `machine` pause priced only the seconds the machine was proved awake: the moment of that proof. The room and the books price the time over a window that ends here, not at `at`; null = priced to `at`.
   pricedUntil DateTime? @map("priced_until")

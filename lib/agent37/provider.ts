@@ -81,7 +81,7 @@ export interface ProviderOptions {
   /** Where the image stands (its build). Without it the image is taken to be there (tests). */
   image?: () => Promise<ImageState | null>;
   /** For tests: where the saved copy goes and what is saved. */
-  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
+  copies?: { latest: (botId: string) => Promise<SavedCopyInfo | null>; store: (botId: string, archive: ReadableStream<Uint8Array>, askedAt?: Date) => Promise<SavedCopyInfo>; remove?: (botId: string) => Promise<void> };
 }
 
 const creationId = (botId: string) => `brick:${botId}`;
@@ -461,6 +461,9 @@ export class Agent37ComputerProvider implements ComputerProvider {
       await owned();
       await this.untilHealthy(ref, instance.url);
       up = await again(await this.up(ref));
+      // Still waiting for a restart after the one just made (the machine came back on the same boot, or its boot could not be read): Hermes has not read
+      // its config, so the computer is not ready. Asked again by the next job, which restarts it once more.
+      if (up.restart) throw new Error('The computer still needs a restart');
     }
     if (!up.ready) throw new Error(`The computer is not ready${up.reason ? ` (${up.reason})` : ''}`);
     // Last, once the computer is as it should be and before any job has used it: the mark the take-over fence tells the agent's processes by (everything already
@@ -667,13 +670,14 @@ export class Agent37ComputerProvider implements ComputerProvider {
     if (instance.status !== 'running') {
       const existing = await this.copies.latest(botId);
       const sleptAt = instance.slept_at ? instance.slept_at * 1000 : null;
-      if (existing && (instance.status === 'stopped' || (sleptAt !== null && existing.savedAt.getTime() >= sleptAt - FRESH_COPY_MS))) return existing;
+      if (existing && (instance.status === 'stopped' || (sleptAt !== null && (existing.uploadedAt ?? existing.savedAt).getTime() >= sleptAt - FRESH_COPY_MS))) return existing;
       // No copy that is as the machine was left: it is woken once, for this
       await this.wake(ref);
     }
     const url = (await this.client.getInstance(ref)).url || instance.url;
+    const askedAt = new Date();
     const archive = await this.client.archive(url);
-    const saved = await this.copies.store(botId, archive.body as ReadableStream<Uint8Array>);
+    const saved = await this.copies.store(botId, archive.body as ReadableStream<Uint8Array>, askedAt);
     return { bytes: saved.bytes, savedAt: saved.savedAt };
   }
 
@@ -985,12 +989,12 @@ export class Agent37ComputerProvider implements ComputerProvider {
       throw new TurnNotSent(error instanceof Error ? error.message : 'The computer could not be found');
     }
     const response = await this.client.openTurn(url, input, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async reattachTurn(ref: string, responseId: string, signal?: AbortSignal): Promise<AsyncGenerator<TurnEvent>> {
     const response = await this.client.reattachTurn(await this.urlOf(ref), responseId, signal);
-    return readTurn(response.body as ReadableStream<Uint8Array>);
+    return readTurn(response.body as ReadableStream<Uint8Array>, this.client.redact);
   }
 
   async cancelTurn(ref: string, responseId: string): Promise<void> {

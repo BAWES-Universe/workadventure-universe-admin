@@ -14,7 +14,9 @@ import { derivedKey } from '@/lib/encryption';
  * It is one file per Brick, in the same bucket as artifacts but under its own name and ENCRYPTED, so what is in it is never readable
  * from the bucket's address, whoever learns the name. The key comes from the server's own encryption key and is only for this use.
  * A copy is replaced only when a new one arrived whole: the folder's tar.gz is read to its end and checked as a gzip (a stream that
- * was cut short fails the check), written under a staging name, and copied over the saved one only after that check passed.
+ * was cut short fails the check), written under a staging name, and put in place only after that check passed. Each save has a name of its
+ * own, which begins with when its archive was asked for: the saved copy is the newest name, so a save that is slow, or a copy that lands
+ * late at the bucket, never takes the place of a newer one (and no save has to wait for another). The names it replaces are then deleted.
  *
  * File layout: "UBC1", a 12-byte nonce, the encrypted tar.gz, a 16-byte tag.
  */
@@ -29,15 +31,22 @@ const PURPOSE = 'universe-computer-saved-copy';
 /** The longest a save may run. A row of a save that began longer ago than this is stale: its server is gone. */
 export const SAVE_WINDOW_MS = 2 * 60 * 60_000;
 
-export const savedCopyKey = (botId: string) => `computer-saves/${botId}.ubc`;
-/** Where a copy is written first: it takes the place of the saved one only after the check of the whole stream has passed. */
+/** The one name every copy of a Brick had before each had its own: still the saved copy of a Brick that has no other. */
+export const legacyCopyKey = (botId: string) => `computer-saves/${botId}.ubc`;
+const copyPrefix = (botId: string) => `computer-saves/${botId}.v`;
+/** A save's own name. The time is padded, so the names sort by when their archives were asked for. */
+const copyKey = (botId: string, askedAt: Date) => `${copyPrefix(botId)}${String(askedAt.getTime()).padStart(15, '0')}.${randomUUID()}.ubc`;
+/** Where a copy is written first: it is put under its own name only after the check of the whole stream has passed. */
 /** Each save stages its own object, so two saves of one Brick never read or delete each other's bytes. */
 const stagingKey = (botId: string, attempt: string) => `computer-saves/${botId}.${attempt}.ubc.new`;
 
 export interface SavedCopyInfo {
   /** The size of the folder's tar.gz. */
   bytes: number;
+  /** The archive request time used for ordering. Legacy objects have only their storage time. */
   savedAt: Date;
+  /** When the upload completed, for checking whether the copy was fresh at sleep. */
+  uploadedAt?: Date;
 }
 
 /** Encrypts what passes through and puts the tag at the end. Counts nothing: the size is read back from the bucket. */
@@ -174,15 +183,43 @@ export async function storeSealed(finalKey: string, stagingKey: string, archive:
   return { bytes, sha256: hash.digest('hex') };
 }
 
+/** The names of a Brick's published copies, oldest first. */
+async function publishedCopies(botId: string, signal?: AbortSignal): Promise<string[]> {
+  const prefix = copyPrefix(botId);
+  const objects = await listSealed(prefix, Number.MAX_SAFE_INTEGER, undefined, signal);
+  return objects.map(({ key }) => key).filter((key) => /^\d{15}\.[\w-]+\.ubc$/.test(key.slice(prefix.length))).sort();
+}
+
+/**
+ * The time on the database's clock that `at`, a time on this server's clock, stands for. Names are compared across servers, so they are all
+ * told by one clock: a server whose own runs ahead would otherwise beat every save made after it.
+ */
+async function onTheDatabaseClock(at: Date): Promise<Date> {
+  const [{ ms }] = await prisma.$queryRaw<Array<{ ms: number }>>`SELECT (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS ms`;
+  return new Date(Math.round(at.getTime() + (ms - Date.now())));
+}
+
+/**
+ * Takes away every published copy but the newest. A delete the bucket will not do is left to the next save, or to the Brick's purge. The one older name is never
+ * deleted here: a server from before each save had its own name may write a newer copy there at any moment, and the bucket cannot be told to delete only what
+ * was looked at. An older copy left under it is not read (`latestSavedCopy`), and goes with the Brick (`deleteSavedCopy`).
+ */
+async function dropOlderCopies(botId: string): Promise<void> {
+  const { s3, bucket } = artifactBucket();
+  for (const key of (await publishedCopies(botId)).slice(0, -1)) {
+    await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), bounded()).catch(() => undefined);
+  }
+}
+
 /**
  * Stores the folder's tar.gz (as Agent37 streams it). Throws when the stream was not a whole gzip or the upload did not finish:
  * the previous copy is then still the saved one.
  */
-export async function storeSavedCopy(botId: string, archive: ReadableStream<Uint8Array>): Promise<SavedCopyInfo> {
+export async function storeSavedCopy(botId: string, archive: ReadableStream<Uint8Array>, /** When the archive was asked for: of two saves of one Brick, the one asked later holds the newer files */ askedAt: Date = new Date()): Promise<SavedCopyInfo> {
   // Written down first, and kept until the copy has been checked against the purge marker: a purge looks at these before it calls the saved
   // files gone, so a copy that lands after the purge deleted (or a server that stops right after it landed) is still found and deleted
   const expiresAt = new Date(Date.now() + SAVE_WINDOW_MS);
-  const write = await prisma.savedCopyWrite.create({ data: { botId, expiresAt }, select: { id: true } });
+  const write = await prisma.savedCopyWrite.create({ data: { botId, startedAt: askedAt, expiresAt }, select: { id: true } });
   let settled = false;
   try {
     // Purge marker and this row are each written before the other is read, so a save and a purge can never both miss each other: a Brick
@@ -192,15 +229,18 @@ export async function storeSavedCopy(botId: string, archive: ReadableStream<Uint
       throw new Error('The Brick was deleted while its files were being saved');
     }
     // Published only while this save is still the live one: inside its window, with its row still there (a purge that settled it deleted it)
-    await storeSealed(savedCopyKey(botId), stagingKey(botId, randomUUID()), archive, () => (settled = true), async () => Date.now() < expiresAt.getTime() && (await prisma.savedCopyWrite.count({ where: { id: write.id } })) === 1);
+    // Release the reader build first. See docs/SAVED-COPY-RELEASE.md for the checked build and rollback steps.
+    const key = copyKey(botId, await onTheDatabaseClock(askedAt));
+    await storeSealed(key, stagingKey(botId, randomUUID()), archive, () => (settled = true), async () => Date.now() < expiresAt.getTime() && (await prisma.savedCopyWrite.count({ where: { id: write.id } })) === 1);
     // A Brick purged while this save was running: the purge wrote its marker before it deleted anything in the bucket, so a marker seen now (after
     // the copy) means the delete either already ran and missed this copy, or will run after it and take it. Either way this copy must not stay
     if ((await prisma.brickPurge.count({ where: { botId } })) > 0) {
       const { s3, bucket } = artifactBucket();
-      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: savedCopyKey(botId) }), bounded());
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), bounded());
       settled = true;
       throw new Error('The Brick was deleted while its files were being saved');
     }
+    await dropOlderCopies(botId).catch(() => undefined);
     const copy = await savedCopyOf(botId);
     if (!copy) throw new Error('The saved copy cannot be found after it was stored');
     settled = true;
@@ -313,12 +353,12 @@ export async function deleteSealed(keys: string[]): Promise<void> {
  * The objects under a prefix with the time each was last written, up to `max`, in key order, starting after `startAfter` when it is given (the rest is looked at by a later pass). Used to find objects that no
  * row points at (a writer that stopped after a purge took its row).
  */
-export async function listSealed(prefix: string, max: number, startAfter?: string): Promise<Array<{ key: string; modifiedAt: Date }>> {
+export async function listSealed(prefix: string, max: number, startAfter?: string, signal?: AbortSignal): Promise<Array<{ key: string; modifiedAt: Date }>> {
   const { s3, bucket } = artifactBucket();
   const found: Array<{ key: string; modifiedAt: Date }> = [];
   let token: string | undefined;
   do {
-    const page = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token, ...(token ? {} : { StartAfter: startAfter }) }));
+    const page = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token, ...(token ? {} : { StartAfter: startAfter }) }), signal ? { abortSignal: signal } : undefined);
     for (const object of page.Contents ?? []) {
       if (object.Key && object.LastModified) found.push({ key: object.Key, modifiedAt: object.LastModified });
     }
@@ -327,17 +367,59 @@ export async function listSealed(prefix: string, max: number, startAfter?: strin
   return found.slice(0, max);
 }
 
+/** Keep the object name with its metadata, so browsing opens the same save the computer reports.
+ * Compare archives by when they were requested. A legacy object only has its upload time. */
+export async function latestSavedCopy(botId: string, signal?: AbortSignal): Promise<{ key: string; info: SavedCopyInfo & { version?: string } } | null> {
+  const legacy = legacyCopyKey(botId);
+  // A newer save can remove the listed key between listing and reading it. List again in that case.
+  for (let look = 0; look < 2; look++) {
+    const [keys, prior] = await Promise.all([publishedCopies(botId, signal), sealedInfo(legacy, signal)]);
+    const key = keys.pop();
+    if (!key) return prior ? { key: legacy, info: prior } : null;
+    const requested = Number(key.slice(copyPrefix(botId).length).split('.')[0]);
+    if (prior && prior.savedAt.getTime() > requested) return { key: legacy, info: prior };
+    const info = await sealedInfo(key, signal);
+    if (info) return { key, info: { ...info, savedAt: new Date(requested), uploadedAt: info.savedAt } };
+  }
+  return null;
+}
+
+/**
+ * Offline rollback only, with readers, writers and purges drained. Select the same copy as Files and copy the
+ * sealed object intact. Keep every generation until the normal retention or purge process removes it.
+ */
+export async function restoreLegacySavedCopies(): Promise<number> {
+  if (await prisma.savedCopyWrite.count({ where: { expiresAt: { gt: new Date() } } })) throw new Error('A saved copy is still being written');
+  const { s3, bucket } = artifactBucket();
+  let after: string | undefined;
+  let previous: string | undefined;
+  let copied = 0;
+  for (;;) {
+    const page = await listSealed('computer-saves/', 1000, after);
+    if (!page.length) return copied;
+    for (const { key } of page) {
+      const botId = /^computer-saves\/([\w-]+)\.v\d{15}\.[\w-]+\.ubc$/.exec(key)?.[1];
+      if (!botId || botId === previous) continue;
+      previous = botId;
+      if (await prisma.brickPurge.count({ where: { botId } })) continue;
+      const latest = await latestSavedCopy(botId);
+      if (!latest) throw new Error('A listed save could not be found during rollback');
+      const target = legacyCopyKey(botId);
+      if (latest.key === target) continue;
+      const result = await s3.send(new CopyObjectCommand({ Bucket: bucket, Key: target, CopySource: `${bucket}/${latest.key}`, CopySourceIfMatch: latest.info.version }), bounded());
+      const restored = await sealedInfo(target);
+      if (!restored || restored.bytes !== latest.info.bytes || (result.CopyObjectResult?.ETag && result.CopyObjectResult.ETag !== restored.version)) {
+        throw new Error('The stored copy could not be verified after rollback');
+      }
+      copied++;
+    }
+    after = page[page.length - 1].key;
+  }
+}
+
 /** What is saved for this Brick, or null when nothing is. */
 export async function savedCopyOf(botId: string): Promise<SavedCopyInfo | null> {
-  const { s3, bucket } = artifactBucket();
-  try {
-    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: savedCopyKey(botId) }));
-    return { bytes: Math.max(0, (head.ContentLength ?? 0) - COPY_OVERHEAD), savedAt: head.LastModified ?? new Date() };
-  } catch (error) {
-    const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
-    if (status === 404 || (error as { name?: string }).name === 'NotFound') return null;
-    throw error;
-  }
+  return (await latestSavedCopy(botId))?.info ?? null;
 }
 
 /**
@@ -357,6 +439,6 @@ export async function deleteSavedCopy(botId: string): Promise<void> {
     }
     token = page.IsTruncated ? page.NextContinuationToken : undefined;
   } while (token);
-  // The saved copy itself, by its name, in case the list was not complete (a bucket that lists late): deleting a missing object is not an error
-  await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: savedCopyKey(botId) }), bounded());
+  // The older name of the saved copy too, in case the list was not complete (a bucket that lists late): deleting a missing object is not an error
+  await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: legacyCopyKey(botId) }), bounded());
 }
