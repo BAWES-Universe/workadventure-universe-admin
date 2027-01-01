@@ -3,7 +3,7 @@
 // The sheets of the Grants page (spec v3 sections 2, 2a, 7a and 11): Universe AI replies, a default for Instant Apps or computers,
 // an exception, and "Give credit". Each shows the three-part preview before anything is saved, and each save is one request.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/choice';
@@ -11,6 +11,7 @@ import { useToast } from '@/components/ui/toast';
 import { FormSheet } from '../../components/form-sheet';
 import {
   CATEGORY_NAME,
+  CATEGORY_NAME_AR,
   MONEY_CATEGORIES,
   aiPreviewRows,
   dollarsText,
@@ -35,7 +36,7 @@ const inDays = (days: number) => new Date(Date.now() + days * 86_400_000);
 
 // ---- Universe AI replies ----
 
-export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose: Done; onSaved: Done; ai: { signedIn: number; guest: number; windowHours: number } }) {
+export function AiSheet({ open, onClose, onSaved, ai, note, ar = false }: { open: boolean; onClose: Done; onSaved: Done; ai: { signedIn: number; guest: number; windowHours: number }; note?: ReactNode; /** The Limits page in Arabic. */ ar?: boolean }) {
   const { addToast } = useToast();
   const [signedIn, setSignedIn] = useState(String(ai.signedIn));
   const [guest, setGuest] = useState(String(ai.guest));
@@ -53,16 +54,16 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
     const result = await sendJson('/api/admin/bot-limits', 'PATCH', { fairUsage: { signedIn: signedInN, guest: guestN } });
     setSaving(false);
     if (!result.ok) {
-      addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
+      addToast({ description: ar ? 'تعذّر الحفظ.' : result.error ?? 'That didn’t save.', variant: 'error' });
       return;
     }
-    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    addToast({ description: ar ? 'تم الحفظ' : 'Saved', variant: 'success', duration: 2000 });
     onSaved();
   }
 
   return (
-    <FormSheet open={open} onOpenChange={(next) => !next && onClose()} title="Universe AI replies" description="Text and spoken answers share one reply allowance. A Brick on its maker’s own key doesn’t use it.">
-      <form
+    <FormSheet open={open} onOpenChange={(next) => !next && onClose()} title={ar ? 'ردود ذكاء Universe' : 'Universe AI replies'} description={ar ? 'تشترك الإجابات المكتوبة والمنطوقة في حصة ردود واحدة. لا يستهلكها Brick يعمل بمفتاح صاحبه.' : 'Text and spoken answers share one reply allowance. A Brick on its maker’s own key doesn’t use it.'}>
+      <form dir={ar ? 'rtl' : undefined}
         className="grid gap-5"
         onSubmit={(event) => {
           event.preventDefault();
@@ -70,19 +71,19 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
         }}
       >
         <div className="grid grid-cols-2 gap-3">
-          <Group label="Signed-in people">
-            <Input className="h-11" inputMode="numeric" aria-label="Replies for signed-in people" value={signedIn} onChange={(event) => setSignedIn(event.target.value)} />
+          <Group label={ar ? 'الأعضاء المسجلون' : 'Signed-in people'}>
+            <Input className="h-11" inputMode="numeric" aria-label={ar ? 'ردود الأعضاء المسجلين' : 'Replies for signed-in people'} value={signedIn} onChange={(event) => setSignedIn(event.target.value)} />
           </Group>
-          <Group label="Guests">
-            <Input className="h-11" inputMode="numeric" aria-label="Replies for guests" value={guest} onChange={(event) => setGuest(event.target.value)} />
+          <Group label={ar ? 'الضيوف' : 'Guests'}>
+            <Input className="h-11" inputMode="numeric" aria-label={ar ? 'ردود الضيوف' : 'Replies for guests'} value={guest} onChange={(event) => setGuest(event.target.value)} />
           </Group>
         </div>
-        <Group label="Window, in hours">
-          <Input className="h-11" inputMode="numeric" aria-label="Window in hours" value={ai.windowHours} readOnly disabled />
-          <p className="text-sm text-muted-foreground">It starts at someone’s first reply and resets that many hours later. People see the exact reset time.</p>
+        <Group label={ar ? 'مدة الفترة بالساعات' : 'Window, in hours'}>
+          <Input className="h-11" inputMode="numeric" aria-label={ar ? 'مدة الفترة بالساعات' : 'Window in hours'} value={ai.windowHours} readOnly disabled />
+          <p className="text-sm text-muted-foreground">{ar ? 'تبدأ عند أول رد للشخص وتتجدد بعد هذا العدد من الساعات. يرى الأشخاص وقت التجدد بالضبط.' : 'It starts at someone’s first reply and resets that many hours later. People see the exact reset time.'}</p>
         </Group>
         <div className="grid gap-0 overflow-hidden rounded-xl bg-foreground/[.04]" data-testid="grants-preview">
-          {aiPreviewRows(valid ? signedInN : ai.signedIn, valid ? guestN : ai.guest, ai.windowHours).map(([label, text]) => (
+          {aiPreviewRows(valid ? signedInN : ai.signedIn, valid ? guestN : ai.guest, ai.windowHours, ar).map(([label, text]) => (
             <div key={label} className="grid gap-0.5 border-b border-foreground/[.06] px-3.5 py-2.5 last:border-b-0">
               <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{label}</span>
               <span className="text-sm">
@@ -91,6 +92,7 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
             </div>
           ))}
         </div>
+        {note}
         <SheetButtons go="Save" disabled={!valid} saving={saving} onCancel={onClose} />
       </form>
     </FormSheet>
@@ -101,7 +103,7 @@ export function AiSheet({ open, onClose, onSaved, ai }: { open: boolean; onClose
 
 type StartsOn = 'next' | 'now';
 
-export function DefaultSheet({ category, view, onClose, onSaved }: { category: MoneyCategory | null; view: MoneyDefaultView | null; onClose: Done; onSaved: Done }) {
+export function DefaultSheet({ category, view, onClose, onSaved, note, ar = false }: { category: MoneyCategory | null; view: MoneyDefaultView | null; onClose: Done; onSaved: Done; note?: ReactNode; /** The Limits page in Arabic. */ ar?: boolean }) {
   const { addToast } = useToast();
   const [amount, setAmount] = useState('');
   const [interval, setInterval] = useState<Interval>('once');
@@ -125,7 +127,7 @@ export function DefaultSheet({ category, view, onClose, onSaved }: { category: M
   const request: PreviewRequest | null = category && recipients ? { what: 'default', category, amountMicros: interval === 'none' ? null : micros, interval, recipients, ...(interval === 'monthly' ? { startsOn } : {}) } : null;
   // A default with no amount yet asks for no preview: it says "Type an amount" instead
   const { preview, loading } = usePreview(category && request && (interval === 'none' || micros !== null) ? request : null);
-  const name = category ? CATEGORY_NAME[category] : '';
+  const name = category ? (ar ? CATEGORY_NAME_AR : CATEGORY_NAME)[category] : '';
 
   async function save() {
     if (!category || !request || !recipients) return;
@@ -136,10 +138,10 @@ export function DefaultSheet({ category, view, onClose, onSaved }: { category: M
     const result = await sendJson(`/api/admin/grants/defaults/${category}`, 'PUT', body);
     setSaving(false);
     if (!result.ok) {
-      addToast({ description: result.error ?? 'That didn’t save.', variant: 'error' });
+      addToast({ description: ar ? 'تعذّر الحفظ.' : result.error ?? 'That didn’t save.', variant: 'error' });
       return;
     }
-    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    addToast({ description: ar ? 'تم الحفظ' : 'Saved', variant: 'success', duration: 2000 });
     onSaved();
   }
 
@@ -147,64 +149,73 @@ export function DefaultSheet({ category, view, onClose, onSaved }: { category: M
     <FormSheet
       open={!!category}
       onOpenChange={(next) => !next && onClose()}
-      title={`${name} for everyone`}
-      description={category === 'instant_apps' ? 'For apps that work without connecting anything. Apps people connect themselves stay free.' : 'For a Brick’s computer jobs: the computer, the AI it uses there, and paid apps inside the job.'}
+      title={ar ? `${name} للجميع` : `${name} for everyone`}
+      description={
+        category === 'instant_apps'
+          ? ar ? 'للتطبيقات التي تعمل دون ربط أي شيء. تبقى التطبيقات التي يربطها الأشخاص بأنفسهم مجانية.' : 'For apps that work without connecting anything. Apps people connect themselves stay free.'
+          : ar ? 'لمهام كمبيوتر Brick: الكمبيوتر والذكاء الاصطناعي المستخدم فيه والتطبيقات المدفوعة داخل المهمة.' : 'For a Brick’s computer jobs: the computer, the AI it uses there, and paid apps inside the job.'
+      }
     >
       {category && request !== undefined && (
-        <form
+        <form dir={ar ? 'rtl' : undefined}
           className="grid gap-5"
           onSubmit={(event) => {
             event.preventDefault();
             if (ready) save();
           }}
         >
-          <Group label="How much, in US dollars">
-            <Input className="h-11" inputMode="decimal" placeholder="For example 2" aria-label="Amount" value={amount} onChange={(event) => setAmount(event.target.value)} data-testid="grants-amount" />
-            {amount.trim() !== '' && micros === null && <p className="text-sm text-muted-foreground">Type an amount in dollars, like 2 or 2.50.</p>}
+          <Group label={ar ? 'المبلغ بالدولار الأمريكي' : 'How much, in US dollars'}>
+            <Input className="h-11" inputMode="decimal" placeholder={ar ? 'مثلًا 2' : 'For example 2'} aria-label={ar ? 'المبلغ' : 'Amount'} value={amount} onChange={(event) => setAmount(event.target.value)} data-testid="grants-amount" />
+            {amount.trim() !== '' && micros === null && <p className="text-sm text-muted-foreground">{ar ? 'اكتب مبلغًا بالدولار، مثل 2 أو 2.50.' : 'Type an amount in dollars, like 2 or 2.50.'}</p>}
           </Group>
-          <Group label="How often">
+          <Group label={ar ? 'التكرار' : 'How often'}>
             <Segmented<Interval>
-              aria-label="How often"
+              aria-label={ar ? 'التكرار' : 'How often'}
               value={interval}
               onChange={setInterval}
               options={[
-                ...(category === 'computers' ? [] : [{ value: 'once' as Interval, label: 'Once' }]),
-                { value: 'monthly', label: 'Every month' },
-                { value: 'none', label: 'None' },
+                ...(category === 'computers' ? [] : [{ value: 'once' as Interval, label: ar ? 'مرة واحدة' : 'Once' }]),
+                { value: 'monthly', label: ar ? 'كل شهر' : 'Every month' },
+                { value: 'none', label: ar ? 'لا شيء' : 'None' },
               ]}
             />
             <p className="text-sm text-muted-foreground">
-              {interval === 'once' ? 'Given once. When it’s used up, people can ask for more, use their own apps, or later pay.' : interval === 'monthly' ? 'Renews on the 1st. What’s left doesn’t carry over.' : 'No credit from the default. Exceptions and gifts still work.'}
+              {interval === 'once'
+                ? ar ? 'يُمنح مرة واحدة. عند نفاده يمكن للأشخاص طلب المزيد أو استخدام تطبيقاتهم، أو الدفع لاحقًا.' : 'Given once. When it’s used up, people can ask for more, use their own apps, or later pay.'
+                : interval === 'monthly'
+                  ? ar ? 'يتجدد في أول الشهر. لا يُرحّل المتبقي.' : 'Renews on the 1st. What’s left doesn’t carry over.'
+                  : ar ? 'لا رصيد من الافتراضي. تبقى الاستثناءات والهدايا سارية.' : 'No credit from the default. Exceptions and gifts still work.'}
             </p>
           </Group>
           {interval === 'once' && (
-            <Group label="Give credit to">
+            <Group label={ar ? 'لمن يُمنح الرصيد' : 'Give credit to'}>
               <Segmented<'all' | 'new_from'>
-                aria-label="Give credit to"
+                aria-label={ar ? 'لمن يُمنح الرصيد' : 'Give credit to'}
                 value={whom}
                 onChange={setWhom}
                 options={[
-                  { value: 'all', label: 'All signed-in members' },
-                  { value: 'new_from', label: 'New people from a date' },
+                  { value: 'all', label: ar ? 'جميع الأعضاء المسجلين' : 'All signed-in members' },
+                  { value: 'new_from', label: ar ? 'الأشخاص الجدد من تاريخ' : 'New people from a date' },
                 ]}
               />
-              {whom === 'new_from' && <Input type="date" className="h-11" aria-label="From" value={from} onChange={(event) => setFrom(event.target.value)} />}
+              {whom === 'new_from' && <Input type="date" className="h-11" aria-label={ar ? 'من' : 'From'} value={from} onChange={(event) => setFrom(event.target.value)} />}
             </Group>
           )}
           {interval === 'monthly' && (
-            <Group label="Starts">
+            <Group label={ar ? 'يبدأ' : 'Starts'}>
               <Segmented<StartsOn>
-                aria-label="Starts"
+                aria-label={ar ? 'يبدأ' : 'Starts'}
                 value={startsOn}
                 onChange={setStartsOn}
                 options={[
-                  { value: 'next', label: 'On the 1st' },
-                  { value: 'now', label: 'Now' },
+                  { value: 'next', label: ar ? 'في أول الشهر' : 'On the 1st' },
+                  { value: 'now', label: ar ? 'الآن' : 'Now' },
                 ]}
               />
             </Group>
           )}
-          {request && <Preview request={request} preview={preview} loading={loading} />}
+          {request && <Preview request={request} preview={preview} loading={loading} ar={ar} />}
+          {note}
           <SheetButtons go="Save" disabled={!ready} saving={saving} onCancel={onClose} />
         </form>
       )}
@@ -228,7 +239,7 @@ const settingOf = (draft: SettingDraft): ExceptionSetting | null => {
   return micros === null ? null : { mode: 'own', amountMicros: micros, interval: draft.interval };
 };
 
-export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: boolean; editing: ExceptionView | null; onClose: Done; onSaved: Done }) {
+export function ExceptionSheet({ open, editing, forPerson, onClose, onSaved }: { open: boolean; editing: ExceptionView | null; /** A new one starts with this person already picked. */ forPerson?: PersonView; onClose: Done; onSaved: Done }) {
   const { addToast } = useToast();
   const [audience, setAudience] = useState<RecipientDraft>(emptyDraft('people'));
   const [settings, setSettings] = useState<Record<MoneyCategory, SettingDraft>>({ instant_apps: sameDraft(), computers: sameDraft() });
@@ -240,7 +251,7 @@ export function ExceptionSheet({ open, editing, onClose, onSaved }: { open: bool
       setAudience(draftOfAudience(editing.audience));
       setSettings({ instant_apps: draftOfSetting(editing.instant_apps), computers: draftOfSetting(editing.computers) });
     } else {
-      setAudience(emptyDraft('people'));
+      setAudience({ ...emptyDraft('people'), ...(forPerson ? { people: [forPerson] } : {}) });
       setSettings({ instant_apps: sameDraft(), computers: sameDraft() });
     }
   });

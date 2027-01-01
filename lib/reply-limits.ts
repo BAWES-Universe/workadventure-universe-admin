@@ -6,6 +6,8 @@ import { textReserve } from '@/lib/voice-limit-values';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { runningExtra } from '@/lib/meter-grants';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { recordLimitStop } from '@/lib/limit-stops';
+import { readExtraFor, extraFor } from '@/lib/limit-extras';
 import { activeMember } from '@/lib/brick-members';
 import { takesMyKey, answersNow } from '@/lib/brick-own-key';
 
@@ -110,8 +112,24 @@ export interface ReplySlot {
   ownKey?: boolean;
   usage: Prisma.BotsAiUsageWhereInput;
   pending: PendingNotes;
+  /** The signed-in person whose own Universe AI replies these are, so a slot found full is on record as their limit turning them away. */
+  personId: string | null;
   /** What to write down when the slot is found full, as when the first check finds a limit reached. */
   hit: { botId: string; kind: LimitKind; talkedUserId: string; windowEndsAt: Date };
+}
+
+/**
+ * Whether a signed-in person's window has room for a reply now, read inside the caller's own save, so it counts what that save
+ * is giving them. The same sum the check below makes; no window is started.
+ */
+export async function replyRoomNow(db: Prisma.TransactionClient, personId: string, limits: { signedIn: number; windowHours: number }, now: Date): Promise<boolean> {
+  const extra = await runningExtra(personId, now, db);
+  if (extra?.noLimit) return true;
+  const total = (await repliesPerWindowFor(personId, limits.signedIn, now, db)) * (extra?.multiplier ?? 1) + (await readExtraFor(personId, 'replies', now, db));
+  const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${personId}` }, select: { startedAt: true } });
+  if (!window || window.startedAt.getTime() + limits.windowHours * HOUR <= now.getTime()) return total > 0;
+  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.startedAt } } });
+  return used < total;
 }
 
 /** An ask for more replies is over once they are answered again, whether their window reset or their number was raised. */
@@ -177,12 +195,14 @@ export async function checkReplyAllowance(
       // given in and count like any other, not as if the window had only just opened
       await windowStart(`ua:${personKey}`, limits.windowHours, now);
     } else {
+      // Extra replies given for the People page's "Give extra": more in each window while it runs
+      const more = guest || !person.personId ? 0 : await extraFor(person.personId, 'replies', now);
       checks.push({
         kind: guest ? 'guest' : 'universe-ai',
         key: `ua:${personKey}`,
         hours: limits.windowHours,
         // The replies kept for text grow with the window: they are taken off the window the person really has, after its multiple
-        limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1)),
+        limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1) + more),
         // Every Universe AI reply this person got, from any bot: a reply no personal key paid for
         where: (since) => ({ ...personRows, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
         pending: { personKey, notOwnKey: true },
@@ -215,7 +235,7 @@ export async function checkReplyAllowance(
     const used = await prisma.botsAiUsage.count({ where: check.where(since) });
     if (used < check.limit) {
       const endsAt = new Date(since.getTime() + check.hours * HOUR);
-      collect?.push({ kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}), usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
+      collect?.push({ personId: check.kind === 'universe-ai' ? person.personId : null, kind: check.kind, limit: check.limit, resetsAt: endsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}), usage: check.where(since), pending: check.pending, hit: { botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: endsAt } });
       continue;
     }
     const resetsAt = new Date(since.getTime() + check.hours * HOUR);
@@ -225,6 +245,8 @@ export async function checkReplyAllowance(
         .createMany({ data: [{ botId: bot.id, kind: check.kind, talkedUserId: userId, windowEndsAt: resetsAt }], skipDuplicates: true })
         .catch((error) => console.error('Error remembering a reached reply limit:', error));
     }
+    // The People page lists who ran out of their Universe AI replies
+    if (!greeting && check.kind === 'universe-ai' && person.personId) await recordLimitStop({ product: 'replies', personId: person.personId, botId: bot.id, reason: 'person' }, now);
     return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}) };
   }
   // A caller that counts again under its own lock (`collect`) closes the ask itself, once the reply is really theirs

@@ -1,5 +1,7 @@
 'use client';
 
+import { useAdminLanguage } from '../../use-admin-language';
+
 // The parts the Grants sheets share (spec v3 sections 2, 7a and 11): a labelled group, the three-part preview, the "Give credit to…"
 // recipients picker and the save helpers. Built only from Orbit's own parts. Nothing here knows an amount: they all come from a super admin.
 
@@ -27,8 +29,9 @@ export const Words = ({ parts }: { parts: Seg[] }) => (
 );
 
 /** The preview before saving: who gets what, the most credit issued, what it can cost us. Three numbers, never one. */
-export function Preview({ request, preview, loading }: { request: PreviewRequest; preview: PreviewView | null; loading: boolean }) {
-  const rows = preview?.problem ? [['Who gets what', [preview.problem]] as [string, Seg[]]] : previewRows(request, preview?.numbers ?? null);
+export function Preview({ request, preview, loading, ar = false }: { request: PreviewRequest; preview: PreviewView | null; loading: boolean; ar?: boolean }) {
+  // The server's own line is English, so an Arabic page says only that it couldn't work it out
+  const rows = preview?.problem ? [[ar ? 'من يحصل على ماذا' : 'Who gets what', [ar ? 'تعذّر حساب المعاينة.' : preview.problem]] as [string, Seg[]]] : previewRows(request, preview?.numbers ?? null, ar);
   return (
     <div className="grid gap-0 overflow-hidden rounded-xl bg-foreground/[.04]" data-testid="grants-preview" aria-busy={loading}>
       {rows.map(([label, text], index) => (
@@ -62,14 +65,15 @@ export function Clash({ clash, choice, onChoose }: { clash: ClashView; choice: '
 }
 
 export function SheetButtons({ go, disabled, saving, onCancel }: { go: string; disabled?: boolean; saving?: boolean; onCancel: () => void }) {
+  const { ar } = useAdminLanguage();
   return (
     <div className="flex justify-end gap-2">
       <Button type="button" variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
-        Cancel
+        {ar ? 'إلغاء' : 'Cancel'}
       </Button>
       <Button type="submit" className="h-11 px-5" disabled={disabled || saving} data-testid="grants-save">
         {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />}
-        {go}
+        {ar && go === 'Save' ? 'حفظ' : go}
       </Button>
     </div>
   );

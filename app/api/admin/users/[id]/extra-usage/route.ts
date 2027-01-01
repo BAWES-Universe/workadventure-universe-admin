@@ -3,7 +3,7 @@ import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { GrantKeyUsed, GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant } from '@/lib/meter-grants';
-import { answerRequests } from '@/lib/meter-requests';
+import { answerRequests, lockRequests } from '@/lib/meter-requests';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { wakeWaitingItems } from '@/lib/brick-items';
@@ -26,6 +26,15 @@ async function asSuperAdmin(request: NextRequest) {
 }
 
 const refuse = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
+
+// The grant has committed. Waiting items can still run at their next due time if the immediate wake fails.
+async function wakeAfterGrant(id: string) {
+  try {
+    await wakeWaitingItems(id);
+  } catch {
+    console.error('[ExtraUsage] Could not wake waiting items after saving extra usage.');
+  }
+}
 
 const endsAtOf = (value: unknown, now: Date): Date | null => {
   if (typeof value !== 'string') return null;
@@ -113,6 +122,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // The ask is answered in this same transaction, so a grant that is saved has always answered what it was for, and a retry has nothing
         // left to answer. A new grant answers every ask made up to now (one made while it was being recorded waits for this lock); a replay
         // answers only what was asked before that grant began, never a newer ask.
+        // The clock is read once both kinds of ask are held off, so one saved while this waited for them is answered too
+        await lockRequests(tx, id, 'computer');
+        await lockRequests(tx, id, 'replies');
         const answeredAt = new Date();
         const askedUntil = result.recorded ? answeredAt : result.grant.startsAt;
         await answerRequests(id, key, answeredAt, askedUntil, 'computer', tx);
@@ -132,7 +144,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: outcome.status === 404 ? 'Person not found' : 'endsAt must be a date in the future, within a year' }, { status: outcome.status });
     }
     const { recorded } = outcome;
-    await wakeWaitingItems(id);
+    await wakeAfterGrant(id);
     return NextResponse.json({ recorded, usage: await personUsage(id, new Date(), admin.id) }, { status: recorded ? 201 : 200 });
   } catch (error) {
     // Something is saved under this key, with other figures than these (changed since, most likely): not a refusal, so the sheet
@@ -194,7 +206,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     } else {
       return NextResponse.json({ error: 'action must be change, end or billed' }, { status: 400 });
     }
-    if (body.action === 'change') await wakeWaitingItems(id);
+    if (body.action === 'change') await wakeAfterGrant(id);
     return NextResponse.json({ usage: await personUsage(id, new Date(), viewer.id) });
   } catch (error) {
     if (error instanceof GrantRefused) return NextResponse.json({ error: error.message }, { status: 400 });

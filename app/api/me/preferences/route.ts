@@ -79,19 +79,35 @@ export async function PUT(request: NextRequest) {
   try {
     const jsonValue = value as Prisma.InputJsonValue;
     const shown = { key: true, value: true, updatedAt: true } as const;
-    let changed = false;
     if (key === LANGUAGE_KEY) {
-      const had = (await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: { key: true } })).length > 0;
-      if (had) {
-        // The database compares and writes in one step, and nothing writes after it: of two saves at once neither is taken for
-        // "as it was" when it is not, and neither puts its value back over the other's
-        const wrote = (await prisma.userPreference.updateMany({ where: { userId: user.id, key, NOT: { value: { equals: jsonValue } } }, data: { value: jsonValue } })).count > 0;
-        if (wrote) void showOwnersScreens(user.id);
-        const [now] = await prisma.userPreference.findMany({ where: { userId: user.id, key }, select: shown });
-        if (now) return respond(request, now);
+      // null means "not created yet". Older games omit the revision and keep their existing contract.
+      const expected = 'languageRevision' in body ? body.languageRevision : undefined;
+      if (expected !== undefined && expected !== null && (typeof expected !== 'string' || !Number.isFinite(Date.parse(expected))
+        || new Date(expected).toISOString() !== expected)) {
+        return respond(request, { error: 'invalid_language_revision' }, 400);
       }
-      // A first save (or the row went away meanwhile)
-      changed = true;
+      const where = { userId: user.id, key };
+      const read = async () => (await prisma.userPreference.findMany({ where, select: shown }))[0];
+      const conflict = (row: { updatedAt: Date } | undefined) =>
+        respond(request, { error: 'language_conflict', languageRevision: row?.updatedAt.toISOString() ?? null }, 409);
+      // A legacy save has no precondition. If another write wins, retry from that revision instead of
+      // letting an unconditional upsert reuse a timestamp or move it backwards.
+      for (;;) {
+        const before = await read();
+        if (expected !== undefined && (before?.updatedAt.toISOString() ?? null) !== expected) return conflict(before);
+        // Repeating the same choice also supersedes older saves, even within the same millisecond.
+        const updatedAt = new Date(Math.max(Date.now(), (before?.updatedAt.getTime() ?? 0) + 1));
+        const data = { value: jsonValue, updatedAt };
+        const write = before
+          ? await prisma.userPreference.updateMany({ where: { ...where, updatedAt: before.updatedAt }, data })
+          : await prisma.userPreference.createMany({ data: { ...where, ...data }, skipDuplicates: true });
+        if (!write.count) {
+          if (expected !== undefined) return conflict(await read());
+          continue;
+        }
+        if (before?.value !== value) void showOwnersScreens(user.id);
+        return respond(request, { key, value, updatedAt });
+      }
     }
     const saved = await prisma.userPreference.upsert({
       where: { userId_key: { userId: user.id, key } },
@@ -99,8 +115,6 @@ export async function PUT(request: NextRequest) {
       update: { value: jsonValue },
       select: shown,
     });
-    // An awake computer shows the new language now, not only at its next job. Not waited for: the save is done
-    if (changed) void showOwnersScreens(user.id);
     return respond(request, saved);
   } catch (error) {
     console.error('[Preferences] Write failed:', error);
