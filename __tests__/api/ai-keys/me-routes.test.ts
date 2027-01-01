@@ -120,7 +120,9 @@ describe('GET /api/me/ai-keys', () => {
     const response = await list();
     expect(provider.findMany.mock.calls[0][0].where).toEqual({ ownerId: 'user-a' });
     // Failed replies are not counted as replies, though the tokens they used on the key are (both are in the figures below).
-    expect(usage.groupBy.mock.calls[0][0]).toMatchObject({ by: ['providerId', 'error'], where: { providerId: { in: ['key-1'] } } });
+    // Nor is the check of a message sent mid-reply: it is grouped apart here, and left out of each Brick's count
+    expect(usage.groupBy.mock.calls[0][0]).toMatchObject({ by: ['providerId', 'error', 'midReplyCheck'], where: { providerId: { in: ['key-1'] } } });
+    expect(usage.groupBy.mock.calls[1][0]).toMatchObject({ where: { error: false, midReplyCheck: false } });
     const body = await response.json();
     expect(body.keys).toEqual([{
       id: 'key-1', name: 'My DeepSeek', kind: 'deepseek', kindLabel: 'DeepSeek', model: 'deepseek-v4-flash', modelCount: null, modelsFine: 1, caps: {}, address: null,

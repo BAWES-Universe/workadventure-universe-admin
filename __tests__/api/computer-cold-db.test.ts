@@ -1830,8 +1830,12 @@ run('cold storage for a Brick’s computer, in a real database', () => {
         let claimedAtEnd: Date | null = null;
         provider.restoreInto = async (ref, source) => {
           claimedAtStart = (await row(brick.botId)).packClaimedAt;
-          await new Promise((resolve) => setTimeout(resolve, 200));
-          claimedAtEnd = (await row(brick.botId)).packClaimedAt;
+          // Waits for the next "still alive", however slow the database is: a loaded runner can outlast a fixed pause
+          const until = Date.now() + 3_000;
+          do {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            claimedAtEnd = (await row(brick.botId)).packClaimedAt;
+          } while (claimedAtEnd?.getTime() === claimedAtStart?.getTime() && Date.now() < until);
           return original(ref, source);
         };
         await bringBackFromCold(brick.botId, provider, NOW);
