@@ -9,6 +9,34 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.14: in this order
+
+No server has to stop first. There is no new migration and no new server setting.
+
+1. Take a database backup.
+2. Deploy Orbit. Check that the site answers and that no old Orbit container is still running.
+3. Then deploy the game.
+
+Going back to the Orbit before this one is safe: nothing in the database changed.
+
+## Cutover for 0.5.12: in this order
+
+No server has to stop first. The 9 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261226170000_universe_emojis`, `20261230190000_artifact_name_off_carried_over`, `20261230210000_version_previews`, `20261230211000_file_previews`, `20261230212000_bot_files_owner_index`, `20261230213000_file_origin_copies`, `20261231100000_brick_device_longer_keys`, `20261231101000_file_origin_deleted_files` and `20261231105000_own_cover_moves_with_page`. Read each one's note under "The list" for what it locks and what to do after a lock timeout.
+
+1. Take a database backup.
+2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again. Do not save roles until the old container has stopped (see `universe_emojis`).
+3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
+4. Only then deploy the game. To take the release back, take the game back first.
+5. On the preview host, install the name lookup file for the moving-preview service if that service is installed there: see "Owner installation" in `docs/artifact-clips.md`. Without the service there is nothing to do.
+
+Going back to the Orbit before this one, after this one has served:
+
+- It refuses to make a page "Just you" when the page has an uploaded cover (`own_cover_moves_with_page`): the change fails and nothing is lost. Keep this Orbit serving for that.
+- It cannot restore a file from Deleted files that this Orbit put there. The entry stays; restore it once this Orbit serves again. Do not empty Deleted files to go back.
+- It reads the old per-page "Show my name" value, so a name turned off here can show on an older page until this Orbit serves again.
+
+No new server setting is required. Leave `BRICK_DEVICE_GATEWAY_TOKEN`, `BRICK_DEVICE_TEST_ACCOUNTS`, `BRICK_DEVICE_HOST` and `BRICK_DEVICE_SEALED_KEYS` unset in production.
+
 ## Cutover for 0.5.11: in this order
 
 No server has to stop first. The 25 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have, from `20261217120000_discover_collections` to `20261230130000_task_call_counted_once`; they are not one unbroken run of numbers in "The list". They add tables, columns, indexes and triggers. Two also change what was there: `20261223110000_brick_member_key` remakes `bots_ai_usage.provider_id` so that removing an AI key keeps its usage rows, and `20261227150000_brick_report_cases` replaces a unique index on report problems. Read each one's note under "The list" for what it locks.
@@ -716,11 +744,16 @@ the statements it sends keep working against the new columns, which are all null
 306. `20261231101000_file_origin_deleted_files`
 307. `20261231102000_discover_reason_causes`
 308. `20261231103000_library_follows`
-309. `20261231110000_discover_maker_pages_always_on`
-310. `20261231110000_discover_refusal_kinds`
-311. `20261231120000_discover_categories_and_tags`
-312. `20261231132000_profile_pin_order`
+309. `20261231105000_own_cover_moves_with_page`
+310. `20261231110000_discover_maker_pages_always_on`
+311. `20261231110000_discover_refusal_kinds`
+312. `20261231120000_discover_categories_and_tags`
+313. `20261231132000_profile_pin_order`
+314. `20261231200000_draw_previews_again`
+315. `20270101080000_picture_heavy_games_again`
 <!-- migrations:end -->
+
+**Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. If the new Orbit does not come up within that time, run the same `UPDATE` once more when it does, at least three minutes after the last old Orbit stopped: a job that one left half done only then counts as tried.
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
 
@@ -731,6 +764,8 @@ the statements it sends keep working against the new columns, which are all null
 **A Discover refusal says which kind (`20261231110000_discover_refusal_kinds`).** It widens the four constraints that hold a refusal or hold reason by four codes; no row changes. It waits at most five seconds for its lock, with the same `migrate resolve` step as above if it fails. After a rollback an older Orbit shows no reason line for a version refused with one of the new codes until it is checked again.
 
 **Discover categories and tags (`20261231120000_discover_categories_and_tags`).** It adds five columns to `discover_items`, all with defaults or empty, so no row is rewritten, and adds eighteen categories beside Games and Other. No existing item moves: each gets a second category and tags at its next publish. It waits at most five seconds for its lock, with the same `migrate resolve` step as above if it fails. An older Orbit still serving during the deploy, or after a rollback, lists the new categories by name and leaves the new columns as they are.
+
+**An uploaded cover moves with its page (`20261231105000_own_cover_moves_with_page`).** It replaces one trigger function and touches no row. A writer that changes a page's file without naming its pictures is now refused when they include the owner's uploaded cover, so an older Orbit cannot throw the upload away; its change fails and is rolled back whole.
 
 **Pictures of versions and previews of files (`20261230210000_version_previews` to `20261230213000_file_origin_copies`).** The first adds the picture columns to `artifact_versions` and `library_item_versions` and creates `preview_jobs`; its triggers queue a picture for every new version, whichever Orbit saves it, and list a version's pictures for removal with its file. The second adds `from_encrypted_chat` to `bot_files`, false for every row there. `20261230212000_bot_files_owner_index` builds its index concurrently, in a migration of its own. If that build is interrupted it leaves an invalid index behind: run `DROP INDEX CONCURRENTLY IF EXISTS "bot_files_owner_id_idx";`, then `npx prisma migrate resolve --rolled-back 20261230212000_bot_files_owner_index`, and deploy again. The last one passes the mark on to every copy of a file its owner has; it replaces the trigger of the second and changes no row that has no marked copy. The three that alter tables wait at most five seconds for their lock and fail rather than hold up writes; the deploy can then be run again after the same `migrate resolve`, with that migration's name. An older Orbit still serving during the deploy, or after a rollback, keeps working: the new columns have defaults, the triggers do the rest, and nothing needs to be undone.
 
