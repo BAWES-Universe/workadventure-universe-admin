@@ -1,5 +1,4 @@
 import { prisma } from './db';
-import { writeWithAddress } from './email-owner';
 import { validateAccessToken } from './oidc';
 import { sessionStore } from './session-store';
 
@@ -53,19 +52,24 @@ export async function exchangeOidcAccessToken(accessToken: string): Promise<Sess
     ? userInfo.name
     : typeof userInfo.preferred_username === 'string' ? userInfo.preferred_username : null;
 
-  const existing = await prisma.user.findUnique({ where: { uuid: subject } });
-  const user = await writeWithAddress(email, existing?.id, async (db, held) => {
-    if (email) {
-      const emailOwner = await db.user.findUnique({ where: { email } });
-      // Other capitals are asked about only for an address new to this account: one it already holds keeps signing in as before
-      if ((emailOwner && emailOwner.id !== existing?.id) || (held && existing?.email !== email)) {
-        throw new SessionExchangeError(409, 'Identity conflict: email belongs to another subject');
-      }
+  let user = await prisma.user.findUnique({ where: { uuid: subject } });
+  if (email) {
+    const emailOwner = await prisma.user.findUnique({ where: { email } });
+    if (emailOwner && emailOwner.id !== user?.id) {
+      throw new SessionExchangeError(409, 'Identity conflict: email belongs to another subject');
     }
-    return existing
-      ? db.user.update({ where: { id: existing.id }, data: { email: email ?? existing.email, isGuest: false } })
-      : db.user.create({ data: { uuid: subject, email, name: suggestedName, isGuest: false } });
-  });
+  }
+
+  if (user) {
+    user = await prisma.user.update({
+      where: { id: user.id },
+      data: { email: email ?? user.email, isGuest: false },
+    });
+  } else {
+    user = await prisma.user.create({
+      data: { uuid: subject, email, name: suggestedName, isGuest: false },
+    });
+  }
 
   const created = await sessionStore.createSession({
     userId: user.id,

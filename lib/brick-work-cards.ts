@@ -8,7 +8,6 @@ import { getServerLimitsOrThrow } from './bot-limits';
 import { UNIVERSE_AI_REF } from './universe-ai';
 import { windowStart } from './reply-limits';
 import { goalsRoom, MAX_TRIES } from './brick-items';
-import { countedSince } from './usage-window';
 import { askForMore, openRequestFor } from './meter-requests';
 import { cancelWorkActions, sweepWorkActions } from './bot-actions';
 import { privatePeers, privateStarter, workOwner } from './brick-work-access';
@@ -189,16 +188,13 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     if (!isDeepStrictEqual(row.toRoute, route)) return 'scope';
     return route.source === 'own-key' ? null : admitRound(tx, row, now);
   }
-  let letInAt = now;
   if (route.source !== 'own-key') {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'brick-runs:' + row.ownerId}))`;
     const settings = await roomSettings(tx);
     // As for a goal or task: the calls this job already made never hold its next try back from the share
     const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
-    // Behind work still on its way the job waits its turn; only usage that is really used up ends it
-    if (!room.ok) return room.busy ? 'wait' : 'usage';
-    const since = await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
-    if (since > letInAt) letInAt = since;
+    if (!room.ok) return 'usage';
+    await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
     // A job starting shows the share has room again, so an ask for more of it is over, as a chat reply ends one for replies.
     // A job let in before proves nothing: its own calls were left out of the share just now
     if (!Object.keys(row.admitted as Prisma.JsonObject).length) {
@@ -206,8 +202,7 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     }
   }
   // `held` names the run the place below is kept for, so that run can hand it back after the job closed
-  // `at:<try>` is when this try was let in: its calls count in that window
-  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, [`at:${row.attempts}`]: letInAt.toISOString(), held: row.claim, reported: 0 };
+  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim, reported: 0 };
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { toRoute: route, admitted, heldUntil: row.leaseUntil } });
   return null;
 }
@@ -221,13 +216,12 @@ async function admitRound(tx: Tx, row: Card, now: Date) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'brick-runs:' + row.ownerId}))`;
   const settings = await roomSettings(tx);
   const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
-  // A job under way finishes: only usage that is really spent stops it, not what is still on its way
-  if (!room.ok && room.whole && !room.busy) return 'usage';
+  if (!room.ok && room.whole) return 'usage';
   const since = await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
   // The calls of this try already counted: the place is held until there is one more
   const reported = await tx.botsAiUsage.count({ where: {
     brickRunId: row.id, botId: row.toId, talkedPersonId: row.ownerId, channel: 'task', reportKey: { startsWith: `w${row.attempts}-` },
-    keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(since),
+    keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since },
   } });
   const admitted = { ...(row.admitted as Prisma.JsonObject), held: row.claim, reported };
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { admitted, heldUntil: row.leaseUntil } });
@@ -274,11 +268,6 @@ async function step(tx: Tx, input: Step) {
           // Waiting for a place in the shared AI can outlast the run, so the clock is read again before the call is allowed
           const reason = await admit(tx, row, input.route, now) ?? (row.leaseUntil <= new Date() ? 'dead_run' : null);
           if (reason === null) return accepted;
-          if (reason === 'wait') {
-            // Back in the queue with nothing said, and this is not one of its tries. The bot server ends a refused run quietly
-            await tx.brickWorkCard.update({ where: { id: row.id }, data: { ...release, status: 'queued', resumedAfter: row.resumedAfter + 1, heldUntil: null } });
-            return denied;
-          }
           await close(tx, row, reason, now);
           return denied;
         }
@@ -469,11 +458,11 @@ export async function workCardCommand(input: WorkCommand) {
 
 /**
  * What is used up for this person now, as a job asked for again would find it, or null when there is room. `tasks`: only the
- * share goals and tasks may use, so they can still chat. `replies`: all of it. Work still on its way is not usage used up.
+ * share goals and tasks may use, so they can still chat. `replies`: all of it.
  */
 async function usedUpNow(ownerId: string, now: Date) {
   const room = await goalsRoom(ownerId, now, prisma, await roomSettings(prisma));
-  if (room.ok || room.busy) return null;
+  if (room.ok) return null;
   const limit = room.whole ? 'replies' as const : 'tasks' as const;
   // A person with none has no time it is back, and more usage is a multiple of their number: asking cannot help
   if (room.noUsage) return { limit, canAsk: false, asked: false };
