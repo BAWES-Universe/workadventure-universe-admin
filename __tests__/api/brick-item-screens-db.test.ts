@@ -165,6 +165,11 @@ run('goals and tasks screens, in a real database', () => {
     // What the check last said is still the message it sent, not the one about the failure
     expect((await prisma.brickItemRun.findUniqueOrThrow({ where: { id: page.runs[1].runId } })).deliveredEventId).toBeNull();
     expect((await did(req(`/api/bricks/${eli.brickId}/did?before=soon`), idParams(eli.brickId))).status).toBe(400);
+    // One watch's own runs (what its watch shows): another item's are not among them
+    const own = await (await did(req(`/api/bricks/${eli.brickId}/did?item=${watch.id}`), idParams(eli.brickId))).json();
+    expect(own.runs).toHaveLength(3);
+    const none = await (await did(req(`/api/bricks/${eli.brickId}/did?item=no-such-item`), idParams(eli.brickId))).json();
+    expect(none).toEqual({ runs: [], next: null });
   });
 
   it('claims no message when the bot server names none, refuses a wrong name, and keeps the words of a message whose run was dropped', async () => {

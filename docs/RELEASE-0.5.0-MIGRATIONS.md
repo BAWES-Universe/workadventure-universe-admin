@@ -718,7 +718,11 @@ the statements it sends keep working against the new columns, which are all null
 308. `20261231103000_library_follows`
 309. `20261231110000_discover_maker_pages_always_on`
 310. `20261231132000_profile_pin_order`
+311. `20270106091200_app_wakes`
+312. `20270106091300_brick_wake_pace`
 <!-- migrations:end -->
+
+`20270106091200_app_wakes` (an App can wake a Brick) only adds five tables and one nullable column on `brick_item_runs`; nothing existing changes.
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
 
