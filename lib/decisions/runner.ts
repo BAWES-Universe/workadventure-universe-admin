@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { isUndecidedReason, type CantVerifyReason } from '@/lib/discover-reasons';
 import { listChecking, listOnDiscover, recheckListing } from '@/lib/discover';
 import { decisionEngine, discoverGate, selfTest } from '@/lib/decisions';
 import { pendingCollections, recheckCollections, type RecheckCursor } from './collections';
@@ -81,11 +82,11 @@ export async function consumeFailures(after?: string, engine: DecisionEngine = d
             where: { id: job.subjectRef.slice(2) },
             select: { id: true, state: true, reasonCode: true, epoch: true, versionNumber: true, shownTitle: true },
           });
-          if (row?.state === 'cant_verify' && row.reasonCode === 'coverage_missing'
+          if (row?.state === 'cant_verify' && isUndecidedReason(row.reasonCode)
               && listingFingerprint(row.id, row.epoch, row.versionNumber, row.shownTitle) === job.fingerprint) return row;
         }
       });
-      if (changed) await recheckListing(changed.id, undefined, { epoch: changed.epoch, reason: 'coverage_missing' });
+      if (changed) await recheckListing(changed.id, undefined, { epoch: changed.epoch, reason: changed.reasonCode as CantVerifyReason });
     });
   }
   return jobs.length === PAGE ? jobs[PAGE - 1].id : undefined;

@@ -732,11 +732,19 @@ the statements it sends keep working against the new columns, which are all null
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
 306. `20261231101000_file_origin_deleted_files`
-307. `20261231105000_own_cover_moves_with_page`
-308. `20261231200000_draw_previews_again`
+307. `20261231102000_discover_reason_causes`
+308. `20261231103000_library_follows`
+309. `20261231105000_own_cover_moves_with_page`
+310. `20261231110000_discover_maker_pages_always_on`
+311. `20261231132000_profile_pin_order`
+312. `20261231200000_draw_previews_again`
 <!-- migrations:end -->
 
+**The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
+
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
+
+**Discover reasons and a Library that follows Publish (`20261231102000_discover_reason_causes`, `20261231103000_library_follows`).** The first widens the list of reasons on `discover_listings` and sends the versions refused only for the check's own doubt to be asked again; the second adds two nullable columns to `library_items`, so no row is rewritten. Both wait at most five seconds for their lock and fail rather than hold up writes: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the new columns empty.
 
 **An uploaded cover moves with its page (`20261231105000_own_cover_moves_with_page`).** It replaces one trigger function and touches no row. A writer that changes a page's file without naming its pictures is now refused when they include the owner's uploaded cover, so an older Orbit cannot throw the upload away; its change fails and is rolled back whole.
 
