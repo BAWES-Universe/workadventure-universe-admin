@@ -15,12 +15,14 @@ export async function POST(request: NextRequest) {
     const settings = await getEmailSettings();
     if (!canSend(settings)) return badRequest('Save the key and the sending address first.');
     if (!user.email) return badRequest('Your account has no email address.');
+    const ar = request.headers?.get('accept-language')?.toLowerCase().startsWith('ar');
+    const text = ar ? 'رسائل الدعوة تعمل.' : 'Invitation emails work.';
     const sent = await sendEmail(settings.apiKey, {
       from: settings.from,
       to: user.email,
-      subject: 'Universe test email',
-      html: '<p>Invitation emails work.</p>',
-      text: 'Invitation emails work.',
+      subject: ar ? 'رسالة تجريبية من Universe' : 'Universe test email',
+      html: ar ? `<p dir="rtl">${text}</p>` : `<p>${text}</p>`,
+      text,
       key: `test/${randomUUID()}`,
     });
     if (!sent.ok) return NextResponse.json({ error: `Not sent: ${sent.reason}` }, { status: 502 });

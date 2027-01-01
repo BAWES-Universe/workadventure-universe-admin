@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
@@ -347,6 +349,7 @@ function Accepted({ invitation, notGiven }: { invitation: InvitationDetail; notG
 
 /** Answered before (or withdrawn): says so plainly; never Accept or Decline. */
 function Answered({ invitation }: { invitation: InvitationDetail }) {
+  const ar = useArabic();
   const { world } = invitation;
   const text =
     invitation.status === 'accepted'
@@ -354,8 +357,8 @@ function Answered({ invitation }: { invitation: InvitationDetail }) {
       : invitation.status === 'rejected'
         ? 'You already declined this invitation.'
         : invitation.status === 'expired'
-          ? 'This invitation has expired. Ask for a new one.'
-          : 'This invitation was withdrawn.';
+          ? (ar ? 'انتهت صلاحية هذه الدعوة. اطلب دعوة جديدة.' : 'This invitation has expired. Ask for a new one.')
+          : (ar ? 'سُحبت هذه الدعوة.' : 'This invitation was withdrawn.');
   return (
     <section className="space-y-3 rounded-[18px] border bg-card p-5" data-testid="invitation-answered">
       <p className="text-[15px] font-semibold">{text}</p>

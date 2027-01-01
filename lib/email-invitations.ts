@@ -123,16 +123,16 @@ async function showToAccount(invitation: EmailInvitation): Promise<void> {
 }
 
 /** In the app for whoever has the address, and by email. Sent again, someone who already has it in the app is not told twice. */
-async function showAndDeliver(invitation: EmailInvitation, token: string, settings: Ready): Promise<void> {
+async function showAndDeliver(invitation: EmailInvitation, token: string, settings: Ready, arabic: boolean): Promise<void> {
   // Showing it in the app never stands in the way of the email
   await showToAccount(invitation).catch((error) => console.error('[EmailInvitation] Not shown in the app:', error));
-  await deliverOrMark(invitation, token, settings);
+  await deliverOrMark(invitation, token, settings, arabic);
 }
 
 /** The answer has already gone, so anything that stops the email is written on the row, where the inviter sees it. */
-async function deliverOrMark(invitation: EmailInvitation, token: string, settings: Ready): Promise<void> {
+async function deliverOrMark(invitation: EmailInvitation, token: string, settings: Ready, arabic: boolean): Promise<void> {
   try {
-    await deliver(invitation, token, settings);
+    await deliver(invitation, token, settings, arabic);
   } catch (error) {
     console.error('[EmailInvitation] Not delivered:', error);
     await prisma.emailInvitation.updateMany({
@@ -143,7 +143,7 @@ async function deliverOrMark(invitation: EmailInvitation, token: string, setting
 }
 
 /** Sends the email for a row that already holds this token's hash. A failure is kept on the row, never thrown. */
-async function deliver(invitation: EmailInvitation, token: string, settings: Ready): Promise<void> {
+async function deliver(invitation: EmailInvitation, token: string, settings: Ready, arabic: boolean): Promise<void> {
   // An address that asked not to be emailed gets nothing, and the row looks like any sent one: the inviter is not told
   const optedOut = await prisma.emailOptOut.findUnique({ where: { emailHash: emailHash(invitation.email) } });
   let messageId: string | null = null;
@@ -161,6 +161,7 @@ async function deliver(invitation: EmailInvitation, token: string, settings: Rea
       from: settings.from,
       to: invitation.email,
       ...invitationEmail({
+        arabic,
         inviter: inviter.name,
         universe: universe.name,
         message: invitation.message,
@@ -196,6 +197,7 @@ export async function createEmailInvitation(
     message: string | null;
   },
   settings: Ready,
+  arabic = false,
 ): Promise<EmailInvitation> {
   const token = newToken();
   const invitation = await prisma.$transaction(async (tx) => {
@@ -219,7 +221,7 @@ export async function createEmailInvitation(
       },
     });
   });
-  await afterAnswer(() => showAndDeliver(invitation, token, settings));
+  await afterAnswer(() => showAndDeliver(invitation, token, settings, arabic));
   return invitation;
 }
 
@@ -229,6 +231,7 @@ export async function sendAgain(
   inviterId: string,
   settings: Ready,
   worlds: { worldIds: string[] },
+  arabic = false,
 ): Promise<boolean> {
   const token = newToken();
   const next = await prisma.$transaction(async (tx) => {
@@ -248,7 +251,7 @@ export async function sendAgain(
     return changed.count === 1 ? tx.emailInvitation.findUniqueOrThrow({ where: { id: invitation.id } }) : null;
   });
   if (!next) return false;
-  await afterAnswer(() => showAndDeliver(next, token, settings));
+  await afterAnswer(() => showAndDeliver(next, token, settings, arabic));
   return true;
 }
 

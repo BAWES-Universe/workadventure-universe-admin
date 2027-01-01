@@ -52,7 +52,7 @@ export async function POST(request: NextRequest, { params }: Params) {
     if (refusal) return NextResponse.json({ error: refusal.error }, { status: refusal.status });
     const settings = await getEmailSettings();
     if (!canSend(settings)) return badRequest('Invitations by email aren’t set up yet.');
-    if (!(await sendAgain(invitation, context.user.id, settings, worlds))) return badRequest('This invitation has been answered');
+    if (!(await sendAgain(invitation, context.user.id, settings, worlds, request.headers?.get('accept-language')?.toLowerCase().startsWith('ar')))) return badRequest('This invitation has been answered');
     return NextResponse.json({ success: true });
   } catch (error) {
     if (error instanceof LimitReached) return NextResponse.json({ error: LIMIT_WORDS[error.limit] }, { status: 429 });

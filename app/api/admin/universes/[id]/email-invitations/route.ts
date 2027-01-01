@@ -43,6 +43,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const invitation = await createEmailInvitation(
       { universeId: id, email: data.email, inviterId: user.id, roleIds, worlds: data.worlds, message: data.message || null },
       settings,
+      request.headers?.get('accept-language')?.toLowerCase().startsWith('ar'),
     );
     return NextResponse.json({ invitation: { id: invitation.id, expiresAt: invitation.expiresAt } }, { status: 201 });
   } catch (error) {

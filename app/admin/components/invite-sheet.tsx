@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Mail, Search } from 'lucide-react';
 import { authenticatedFetch } from '@/lib/client-auth';
@@ -89,7 +91,7 @@ function PersonRow({ person, note, onPick }: { person: Candidate; note: string; 
       <button
         type="button"
         onClick={onPick}
-        className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-1 py-1.5 text-left transition-colors hover:bg-foreground/[.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-1 py-1.5 text-start transition-colors hover:bg-foreground/[.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <WokaAvatar layers={person.woka ?? []} name={person.name} size={40} tinted round />
         <span className="min-w-0 flex-1">
@@ -131,6 +133,7 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
   giving?: boolean;
 }) {
   const { addToast } = useToast();
+  const ar = useArabic();
   const [chosenUniverse, setChosenUniverse] = useState(universeId);
   const [picked, setPicked] = useState<InvitePerson | null>(null);
   const [query, setQuery] = useState('');
@@ -247,13 +250,13 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
       });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
-        throw new Error(typeof body.error === 'string' ? body.error : 'Couldn’t send the invite. Try again.');
+        throw new Error(typeof body.error === 'string' ? body.error : (ar ? 'تعذّر إرسال الدعوة. حاول مرة أخرى.' : 'Couldn’t send the invite. Try again.'));
       }
-      addToast({ description: `Invitation sent to ${picked.name}.`, variant: 'success' });
+      addToast({ description: (ar ? `أُرسلت دعوة إلى ${picked.name}.` : `Invitation sent to ${picked.name}.`), variant: 'success' });
       onOpenChange(false);
       onSent?.();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Couldn’t send the invite. Try again.');
+      setError(cause instanceof Error ? cause.message : (ar ? 'تعذّر إرسال الدعوة. حاول مرة أخرى.' : 'Couldn’t send the invite. Try again.'));
       setSending(false);
     }
   }
@@ -261,7 +264,7 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
   const first = picked?.name.trim().split(/\s+/)[0] ?? '';
   // What the sheet is about follows where they stand: the button on the card said the same
   const givingTitle = chosenStatus === 'invited' ? `${first}’s invitation` : chosenStatus === 'member' ? (membership.status === 'ready' && !membership.value.canGive ? `${first}’s membership` : `${first}’s roles`) : `Give ${first} membership`;
-  const title = picked ? (giving ? givingTitle : `Invite ${picked.email ?? first} to ${universeName}`) : `Invite to ${universeName}`;
+  const title = picked ? (giving ? givingTitle : (ar ? `دعوة ${picked.email ?? first} إلى ${universeName}` : `Invite ${picked.email ?? first} to ${universeName}`)) : (ar ? `دعوة إلى ${universeName}` : `Invite to ${universeName}`);
 
   async function cancelInvite(invitation: SentInvitation) {
     setCancelling(true);
@@ -286,17 +289,17 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
   const hasRoles = givable.builtIn.length + givable.custom.length > 0;
 
   return (
-    <FormSheet open={open} onOpenChange={onOpenChange} title={title}>
+    <FormSheet arabic={ar} open={open} onOpenChange={onOpenChange} title={title}>
       {!picked ? (
         <>
           <label className="flex min-h-14 items-center gap-3 rounded-2xl border border-foreground/15 bg-background px-4 text-muted-foreground focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring">
             <Search aria-hidden="true" className="h-5 w-5 shrink-0" />
-            <span className="sr-only">{byEmail ? 'Search by name or email address' : 'Search by name'}</span>
+            <span className="sr-only">{byEmail ? (ar ? 'البحث بالاسم أو البريد الإلكتروني' : 'Search by name or email address') : (ar ? 'البحث بالاسم' : 'Search by name')}</span>
             <input
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={byEmail ? 'Name or email address' : 'Search by name'}
+              placeholder={byEmail ? (ar ? 'الاسم أو البريد الإلكتروني' : 'Name or email address') : (ar ? 'البحث بالاسم' : 'Search by name')}
               className="h-12 min-w-0 flex-1 bg-transparent text-base text-foreground outline-none [&::-webkit-search-cancel-button]:hidden"
             />
           </label>
@@ -313,15 +316,15 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
                   <li>
                     <button
                       type="button"
-                      data-testid="invite-by-email"
+                      data-testid="invite-by-email" dir={ar ? 'rtl' : 'ltr'}
                       onClick={() => {
                         setPicked({ userId: '', name: address, email: address });
                         setError(null);
                       }}
-                      className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-1 py-1.5 text-left transition-colors hover:bg-foreground/[.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-h-14 w-full items-center gap-3 rounded-2xl px-1 py-1.5 text-start transition-colors hover:bg-foreground/[.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <MailCircle />
-                      <strong className="min-w-0 flex-1 break-all text-[15px] font-bold">Invite {address} by email</strong>
+                      <strong className="min-w-0 flex-1 break-all text-[15px] font-bold">{ar ? `دعوة ${address} بالبريد الإلكتروني` : `Invite ${address} by email`}</strong>
                       <ChevronRight aria-hidden="true" className="h-5 w-5 shrink-0 text-muted-foreground" />
                     </button>
                   </li>
@@ -366,12 +369,12 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
           )}
           <p className="text-sm text-muted-foreground">
             {byEmail
-              ? `Invite anyone by name or email address. They don’t need an account yet. Members already in ${universeName} aren’t listed.`
+              ? (ar ? `يمكنك دعوة أي شخص بالاسم أو البريد الإلكتروني حتى دون حساب. لا يظهر الأعضاء الحاليون في ${universeName} هنا.` : `Invite anyone by name or email address. They don’t need an account yet. Members already in ${universeName} aren’t listed.`)
               : `Anyone with an account can be invited, no email needed. Guests appear once they sign up. Members already in ${universeName} aren’t listed.`}
           </p>
           <div className="flex justify-end">
             <Button variant="outline" className="h-11 px-5" onClick={() => onOpenChange(false)}>
-              Cancel
+              {ar ? 'إلغاء' : 'Cancel'}
             </Button>
           </div>
         </>
@@ -381,7 +384,7 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
             {picked.email ? <MailCircle /> : <WokaAvatar layers={picked.woka ?? []} name={picked.name} size={40} tinted round />}
             <span className="min-w-0 flex-1">
               <strong className="block truncate text-[15px] font-bold">{picked.name}</strong>
-              {picked.email && <span className="block text-[13px] text-muted-foreground">By email</span>}
+              {picked.email && <span className="block text-[13px] text-muted-foreground">{ar ? 'عبر البريد الإلكتروني' : 'By email'}</span>}
               {note && <span className="block text-[13px] text-muted-foreground">{note}</span>}
             </span>
             {!given && (
@@ -463,13 +466,13 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
           {!chosenStatus && (
             <>
           <section className="grid gap-2" aria-labelledby="invite-roles">
-            <h3 id="invite-roles" className="text-[15px] font-bold">Roles</h3>
+            <h3 id="invite-roles" className="text-[15px] font-bold">{ar ? 'الأدوار' : 'Roles'}</h3>
             <p className="text-sm text-muted-foreground">
-              {hasRoles ? 'Everyone who joins is a Member. Pick more roles if you want; they add up.' : 'Everyone who joins is a Member.'}
+              {hasRoles ? (ar ? 'كل من ينضم يصبح عضوًا. يمكنك اختيار أدوار إضافية تُجمع صلاحياتها.' : 'Everyone who joins is a Member. Pick more roles if you want; they add up.') : (ar ? 'كل من ينضم يصبح عضوًا.' : 'Everyone who joins is a Member.')}
             </p>
             {givable.builtIn.length > 0 && (
               <div className="grid gap-2" role="group" aria-label="Built in">
-                <span className="text-[13px] font-semibold text-muted-foreground">Built in</span>
+                <span className="text-[13px] font-semibold text-muted-foreground">{ar ? 'الأساسية' : 'Built in'}</span>
                 <div className="flex flex-wrap gap-2">
                   {givable.builtIn.map((role) => (
                     <PickChip key={role.id} picked={roleIds.includes(role.id)} color={role.color} disabled={everyWorldOnly(role.id)} onClick={() => toggleRole(role.id)}>
@@ -481,7 +484,7 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
             )}
             {givable.custom.length > 0 && (
               <div className="grid gap-2" role="group" aria-label="Your roles">
-                <span className="text-[13px] font-semibold text-muted-foreground">Your roles</span>
+                <span className="text-[13px] font-semibold text-muted-foreground">{ar ? 'أدوارك' : 'Your roles'}</span>
                 <div className="flex flex-wrap gap-2">
                   {givable.custom.map((role) => (
                     <PickChip key={role.id} picked={roleIds.includes(role.id)} color={role.color} disabled={everyWorldOnly(role.id)} onClick={() => toggleRole(role.id)}>
@@ -492,19 +495,19 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
               </div>
             )}
             {(adminPicked || [...givable.builtIn, ...givable.custom].some((role) => everyWorldOnly(role.id))) && (
-              <p className="text-[13px] text-muted-foreground">Administrator works in every world</p>
+              <p className="text-[13px] text-muted-foreground">{ar ? 'تسري صلاحيات المسؤول في كل عالم' : 'Administrator works in every world'}</p>
             )}
           </section>
 
           <section className="grid gap-2" aria-labelledby="invite-where">
-            <h3 id="invite-where" className="text-[15px] font-bold">Works in</h3>
+            <h3 id="invite-where" className="text-[15px] font-bold">{ar ? 'نطاق الصلاحيات' : 'Works in'}</h3>
             <Segmented
               aria-labelledby="invite-where"
               value={shownAll ? 'all' : 'some'}
               onChange={(value) => setAll(value === 'all')}
               options={[
-                { value: 'all', label: 'All worlds', disabled: !allowed.all },
-                { value: 'some', label: 'Some worlds', disabled: adminPicked },
+                { value: 'all', label: (ar ? 'كل العوالم' : 'All worlds'), disabled: !allowed.all },
+                { value: 'some', label: (ar ? 'بعض العوالم' : 'Some worlds'), disabled: adminPicked },
               ]}
               className="justify-self-start"
             />
@@ -515,34 +518,34 @@ export default function InviteSheet({ open, onOpenChange, universeId, universes,
                     {world.name}
                   </PickChip>
                 ))}
-                {allowed.ids.length === 0 && me.status === 'ready' && <p className="text-sm text-muted-foreground">Needs Invite and remove people in a world.</p>}
+                {allowed.ids.length === 0 && me.status === 'ready' && <p className="text-sm text-muted-foreground">{ar ? 'يتطلب صلاحية دعوة الأشخاص وإزالتهم في عالم.' : 'Needs Invite and remove people in a world.'}</p>}
               </div>
             )}
           </section>
 
           <label className="grid gap-1.5">
-            <span className="text-[15px] font-bold">Message <span className="font-normal text-muted-foreground">· optional</span></span>
+            <span className="text-[15px] font-bold">{ar ? 'الرسالة ' : 'Message '}<span className="font-normal text-muted-foreground">{ar ? '· اختياري' : '· optional'}</span></span>
             <Textarea
               rows={1}
               value={message}
               maxLength={500}
               onChange={(event) => setMessage(event.target.value)}
-              placeholder="Say why you’re inviting them"
+              placeholder={ar ? 'اكتب سبب دعوتك' : 'Say why you’re inviting them'}
               className="rounded-2xl"
             />
           </label>
           <p className="text-sm text-muted-foreground">
             {picked.email
-              ? `They get an email, and join ${universeName} once they sign in with this address and accept.${byEmail ? ` It expires in ${byEmail.expiryDays} days.` : ''}`
+              ? (ar ? `ستصله رسالة بالبريد الإلكتروني وينضم إلى ${universeName} بعد تسجيل الدخول بهذا العنوان وقبول الدعوة.${byEmail ? ` مدة صلاحية الدعوة بالأيام: ${byEmail.expiryDays}.` : ""}` : `They get an email, and join ${universeName} once they sign in with this address and accept.${byEmail ? ` It expires in ${byEmail.expiryDays} days.` : ''}`)
               : `They get it in Orbit and in the game, and join ${universeName} once they accept.`}
           </p>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <div className="flex justify-end gap-2">
             <Button variant="outline" className="h-11 px-5" onClick={() => onOpenChange(false)}>
-              Cancel
+              {ar ? 'إلغاء' : 'Cancel'}
             </Button>
             <Button className="h-11 px-5" disabled={!ready} onClick={send}>
-              {sending ? 'Sending…' : 'Send invite'}
+              {sending ? (ar ? 'جارٍ الإرسال…' : 'Sending…') : (ar ? 'إرسال الدعوة' : 'Send invite')}
             </Button>
           </div>
             </>

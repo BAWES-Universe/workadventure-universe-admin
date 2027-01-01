@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 
@@ -17,6 +19,7 @@ export default function EmailAction({ title, text, button, done, endpoint, child
   children?: ReactNode;
   body?: () => unknown;
 }) {
+  const ar = useArabic();
   const [state, setState] = useState<'ready' | 'busy' | 'done' | 'failed' | 'bad'>('ready');
 
   async function press() {
@@ -34,18 +37,18 @@ export default function EmailAction({ title, text, button, done, endpoint, child
   }
 
   return (
-    <main className="dark flex min-h-dvh items-start justify-center bg-background p-4 text-foreground sm:items-center">
+    <main dir={ar ? 'rtl' : 'ltr'} className="dark flex min-h-dvh items-start justify-center bg-background p-4 text-foreground sm:items-center">
       <section className="grid w-full max-w-md gap-4 rounded-[18px] border bg-card p-6">
         <h1 className="text-xl font-bold">{title}</h1>
         {state === 'done' ? (
           <p role="status" className="text-[15px]">{done}</p>
         ) : state === 'bad' ? (
-          <p role="alert" className="text-[15px]">This link doesn’t work. Open it again from the email.</p>
+          <p role="alert" className="text-[15px]">{ar ? 'هذا الرابط لا يعمل. افتحه من رسالة البريد الإلكتروني مرة أخرى.' : 'This link doesn’t work. Open it again from the email.'}</p>
         ) : (
           <>
             <p className="text-[15px] text-muted-foreground">{text}</p>
             {children}
-            {state === 'failed' && <p role="alert" className="text-sm text-destructive">That didn’t work. Try again.</p>}
+            {state === 'failed' && <p role="alert" className="text-sm text-destructive">{ar ? 'لم تنجح العملية. حاول مرة أخرى.' : 'That didn’t work. Try again.'}</p>}
             <Button className="h-11" disabled={state === 'busy'} onClick={() => void press()}>
               {button}
             </Button>

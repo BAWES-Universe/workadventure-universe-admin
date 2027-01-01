@@ -1,7 +1,8 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { bannedSql, discoverListingSql, notHeldSql, type ListOptions } from '@/lib/discover';
-import { hasMakerTables, makerFields, publicCredit, type DiscoverCard, type Target } from '@/lib/discover-browse';
+import { hasMakerTables, type DiscoverCard, type Target } from '@/lib/discover-browse';
+import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { notFound } from '@/lib/discover-http';
 
 // A save is private and can outlive a listing. Respect the direct opener's rules
@@ -33,9 +34,9 @@ function accessible(kind: Target['kind'], userId: string, now: Date, subjectId?:
   const details = page
     ? Prisma.sql`
     CASE WHEN ${mineOrLegacy} THEN a."title" ELSE COALESCE(a."published_title", a."title") END AS title,
-    a."kind" AS "artifactKind", a."maker_bot_id" AS "botId"`
+    a."kind" AS "artifactKind", a."maker_name" AS brick, ${namesOnPages(Prisma.sql`a."owner_id"`)} AS named`
     : Prisma.sql`
-    v."name" AS title, NULL::text AS "artifactKind", NULL::text AS "botId"`;
+    v."name" AS title, NULL::text AS "artifactKind", NULL::text AS brick, TRUE AS named`;
   const stars = page ? Prisma.sql`"artifact_stars" s ON s."artifact_id" = a."id"` : Prisma.sql`"brick_template_stars" s ON s."template_id" = t."id"`;
   const source =
     subjectId !== undefined
@@ -80,7 +81,7 @@ export async function setDiscoverStar(target: Target, userId: string, starred: b
 export async function discoverStarred(options: Pick<ListOptions, 'limit' | 'after'>, userId: string) {
   const now = new Date();
   const limit = Math.max(1, Math.min(options.limit ?? 24, 100)); // listOnDiscover
-  const profile = makerFields(Prisma.sql`s."makerId"`, await hasMakerTables());
+  const profile = personFields(Prisma.sql`s."makerId"`, Prisma.sql`s.named`, await hasMakerTables());
   const after = options.after ? Prisma.sql`WHERE (s."listedAt", s.cursor) < (${options.after.listedAt}, ${options.after.listingId})` : Prisma.empty;
   const cards = await prisma.$queryRaw<DiscoverCard[]>(Prisma.sql`
     WITH saves AS (
@@ -89,7 +90,7 @@ export async function discoverStarred(options: Pick<ListOptions, 'limit' | 'afte
       ${accessible('brick_template', userId, now)}
     )
     SELECT s.kind, s."subjectId", s.version, s."listedAt", s.title, s."artifactKind",
-      CASE WHEN s.kind = 'brick_template' THEN s.title ELSE ${publicCredit(Prisma.sql`s."botId"`, Prisma.sql`s."makerId"`, now)} END AS "brickName",
+      CASE WHEN s.kind = 'brick_template' THEN s.title ELSE s.brick END AS "brickName",
       ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
       COALESCE(listed.id, '') AS "listingId", listed."shelfId", TRUE AS starred
     FROM saves s

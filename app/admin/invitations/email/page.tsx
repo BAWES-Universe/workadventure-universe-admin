@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { authenticatedFetch } from '@/lib/client-auth';
@@ -25,6 +27,7 @@ function webAddress(value: unknown): string | null {
  * the usual invitation page. The link's token arrives after the #, so it is not part of the page's address on a server.
  */
 export default function OpenEmailInvitationPage() {
+  const ar = useArabic();
   const router = useRouter();
   const [load, setLoad] = useState<State>({ state: 'opening' });
   const [attempt, setAttempt] = useState(0);
@@ -77,16 +80,16 @@ export default function OpenEmailInvitationPage() {
     setAttempt((value) => value + 1);
   }, []);
 
-  if (load.state === 'opening') return <LoadingRows label="the invitation" rows={3} />;
-  if (load.state === 'error') return <LoadError label="this invitation" retry={retry} />;
+  if (load.state === 'opening') return <LoadingRows arabic={ar} label={ar ? 'الدعوة' : 'the invitation'} rows={3} />;
+  if (load.state === 'error') return <LoadError arabic={ar} label={ar ? 'هذه الدعوة' : 'this invitation'} retry={retry} />;
 
   if (load.state === 'unverified' && load.confirmUrl) {
     return (
       <EmptyCard
         kind="world"
-        title="Confirm your address first"
-        text={`Sign in again as ${load.email}. With Google, that’s all it takes. Otherwise we’ll email you a link to open. Then press View invitation in the invitation email again.`}
-        button={{ href: load.confirmUrl, label: 'Confirm my address' }}
+        title={ar ? 'أكّد بريدك الإلكتروني أولًا' : 'Confirm your address first'}
+        text={(ar ? `سجّل الدخول مجددًا باستخدام ${load.email}. يكفي تسجيل الدخول عبر Google، وإلا فسنرسل لك رابطًا لفتحه. ثم اضغط على «عرض الدعوة» في رسالة الدعوة مرة أخرى.` : `Sign in again as ${load.email}. With Google, that’s all it takes. Otherwise we’ll email you a link to open. Then press View invitation in the invitation email again.`)}
+        button={{ href: load.confirmUrl, label: (ar ? 'تأكيد بريدي الإلكتروني' : 'Confirm my address') }}
         testId="email-invitation-unverified"
       />
     );
@@ -95,19 +98,19 @@ export default function OpenEmailInvitationPage() {
   const card =
     load.state === 'other_address'
       ? {
-          title: 'This invitation is for another address',
-          text: `It was sent to ${load.email}${load.signedInAs ? `, and you’re signed in as ${load.signedInAs}` : ''}. Log out of Universe, sign in or sign up with ${load.email}, then press View invitation in the email again.`,
+          title: (ar ? 'هذه الدعوة لعنوان آخر' : 'This invitation is for another address'),
+          text: (ar ? `أُرسلت إلى ${load.email}${load.signedInAs ? `، وأنت مسجل الدخول باستخدام ${load.signedInAs}` : ""}. سجّل الخروج من Universe ثم سجّل الدخول أو أنشئ حسابًا باستخدام ${load.email} واضغط على «عرض الدعوة» في الرسالة مجددًا.` : `It was sent to ${load.email}${load.signedInAs ? `, and you’re signed in as ${load.signedInAs}` : ''}. Log out of Universe, sign in or sign up with ${load.email}, then press View invitation in the email again.`),
         }
       : load.state === 'unverified'
         ? {
-            title: 'Confirm your address first',
-            text: `Universe hasn’t confirmed that ${load.email} is yours. Log out, sign in with Google using that address or confirm it from the sign-up email, then press View invitation again.`,
+            title: ar ? 'أكّد بريدك الإلكتروني أولًا' : 'Confirm your address first',
+            text: (ar ? `لم يتأكد Universe من ملكيتك للبريد ${load.email}. سجّل الخروج ثم سجّل الدخول عبر Google بهذا العنوان أو أكّده من رسالة التسجيل، واضغط على «عرض الدعوة» مرة أخرى.` : `Universe hasn’t confirmed that ${load.email} is yours. Log out, sign in with Google using that address or confirm it from the sign-up email, then press View invitation again.`),
           }
       : load.state === 'expired'
-        ? { title: 'This invitation has expired', text: 'Ask the person who invited you to send it again.' }
+        ? { title: (ar ? 'انتهت صلاحية هذه الدعوة' : 'This invitation has expired'), text: (ar ? 'اطلب ممن دعاك إرسالها مرة أخرى.' : 'Ask the person who invited you to send it again.') }
         : load.state === 'gone'
-          ? { title: 'This link no longer works', text: 'The invitation was withdrawn, answered or sent again. Use the newest email.' }
-          : { title: 'Open the link from your email', text: 'Press View invitation in the invitation email.' };
+          ? { title: (ar ? 'لم يعد هذا الرابط يعمل' : 'This link no longer works'), text: (ar ? 'سُحبت الدعوة أو تم الرد عليها أو أُعيد إرسالها. استخدم أحدث رسالة.' : 'The invitation was withdrawn, answered or sent again. Use the newest email.') }
+          : { title: (ar ? 'افتح الرابط من بريدك الإلكتروني' : 'Open the link from your email'), text: (ar ? 'اضغط على «عرض الدعوة» في رسالة الدعوة.' : 'Press View invitation in the invitation email.') };
 
-  return <EmptyCard kind="world" title={card.title} text={card.text} href="/admin" action="Go to Orbit" testId={`email-invitation-${load.state}`} />;
+  return <EmptyCard kind="world" title={card.title} text={card.text} href="/admin" action={ar ? 'الانتقال إلى Orbit' : 'Go to Orbit'} testId={`email-invitation-${load.state}`} />;
 }

@@ -756,8 +756,10 @@ shared list (`lib/cors.ts`): Orbit's own origin, the game's origin and any in `C
 
 - Query: `path` (required), the room's path `/@/universe/world/room`.
 - Headers: `Authorization: Bearer {sessionId}` for a signed-in person. Without it the caller is a guest.
-- `200` `{ "status": "open", "room": { "id", "name" }, "world": { "name" }, "universe": { "name" }, "pictureUrl": string | null }`
-  when they may enter the room (public, or theirs, or a world they belong to, and not banned from it).
+- `200` `{ "status": "open", "room": { "id", "name" }, "world": { "name" }, "universe": { "name" }, "pictureUrl": string | null, "mapUrl": string | null }`
+  when they may enter the room (public, or theirs, or a world they belong to, and not banned from it). `mapUrl` is the
+  file the room opens (its saved `.wam`, or its plain map while never opened), for the game to draw a picture from when
+  there is no `pictureUrl`. Asking never creates or moves a room file.
 - `200` `{ "status": "unavailable" }` (signed in) or `{ "status": "sign_in" }` (guest) when they may not, or there is no
   such room. The two are not told apart.
 - `400` not a room path, `401` the session has run out, `403` an origin outside that list,

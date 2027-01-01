@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useState } from 'react';
 import { Mail } from 'lucide-react';
 import { authenticatedFetch } from '@/lib/client-auth';
@@ -25,7 +27,7 @@ export interface EmailInvitation {
 
 const shortDate = (value: string) => new Date(value).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 
-/** The rows of Pending invitations that went to an address: Send again and Cancel invite. */
+/** The rows of Pending invitations that went to an address: {ar ? 'إعادة الإرسال' : 'Send again'} and {ar ? 'إلغاء الدعوة' : 'Cancel invite'}. */
 export default function EmailInvitationRows({ universeId, invitations, rolesById, worldNames, onChange }: {
   universeId: string;
   invitations: EmailInvitation[];
@@ -34,20 +36,21 @@ export default function EmailInvitationRows({ universeId, invitations, rolesById
   /** Reload the list: something was sent or taken back. */
   onChange: () => void;
 }) {
+  const ar = useArabic();
   const { addToast } = useToast();
   const [busy, setBusy] = useState<string | null>(null);
 
   async function act(invitation: EmailInvitation, method: 'POST' | 'DELETE') {
     if (busy) return;
     setBusy(invitation.id);
-    const failed = method === 'POST' ? 'Couldn’t send it again. Try again.' : 'Couldn’t cancel the invite.';
+    const failed = method === 'POST' ? (ar ? 'تعذّر إعادة الإرسال. حاول مرة أخرى.' : 'Couldn’t send it again. Try again.') : (ar ? 'تعذّر إلغاء الدعوة.' : 'Couldn’t cancel the invite.');
     try {
       const response = await authenticatedFetch(`/api/admin/universes/${universeId}/email-invitations/${invitation.id}`, { method });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(typeof body.error === 'string' ? body.error : failed);
       }
-      if (method === 'POST') addToast({ description: `Invitation sent again to ${invitation.email}.`, variant: 'success' });
+      if (method === 'POST') addToast({ description: (ar ? `أُعيد إرسال الدعوة إلى ${invitation.email}.` : `Invitation sent again to ${invitation.email}.`), variant: 'success' });
       onChange();
     } catch (cause) {
       addToast({ description: cause instanceof Error ? cause.message : failed, variant: 'error' });
@@ -74,10 +77,10 @@ export default function EmailInvitationRows({ universeId, invitations, rolesById
         title={invitation.email}
         context={
           <>
-            <StatLine items={[`Invited by ${invitation.invitedBy.name || 'someone'}`, dayWord(new Date(invitation.sentAt))]} />
-            <StatLine items={['By email', invitation.expired ? `expired ${shortDate(invitation.expiresAt)}` : `expires ${shortDate(invitation.expiresAt)}`]} />
+            <StatLine items={[ar ? `دعوة من ${invitation.invitedBy.name || 'شخص ما'}` : `Invited by ${invitation.invitedBy.name || 'someone'}`, ar ? new Date(invitation.sentAt).toLocaleDateString('ar-SA-u-ca-gregory') : dayWord(new Date(invitation.sentAt))]} />
+            <StatLine items={[(ar ? 'عبر البريد الإلكتروني' : 'By email'), ar ? `${invitation.expired ? 'انتهت في' : 'تنتهي في'} ${new Date(invitation.expiresAt).toLocaleDateString('ar-SA-u-ca-gregory')}` : invitation.expired ? `expired ${shortDate(invitation.expiresAt)}` : `expires ${shortDate(invitation.expiresAt)}`]} />
             {invitation.deliveryFailed && (
-              <span className="text-sm text-destructive">The email couldn’t be delivered. Check the address or send it again.</span>
+              <span className="text-sm text-destructive">{ar ? 'تعذّر تسليم الرسالة. تحقّق من العنوان أو أعد إرسالها.' : 'The email couldn’t be delivered. Check the address or send it again.'}</span>
             )}
           </>
         }
@@ -86,10 +89,10 @@ export default function EmailInvitationRows({ universeId, invitations, rolesById
           invitation.canCancel ? (
             <span className="flex flex-wrap justify-end gap-2">
               <Button variant="outline" className="h-11 px-4" disabled={busy !== null} onClick={() => void act(invitation, 'POST')}>
-                Send again
+                {ar ? 'إعادة الإرسال' : 'Send again'}
               </Button>
               <Button variant="outline" className="h-11 px-4" disabled={busy !== null} onClick={() => void act(invitation, 'DELETE')}>
-                Cancel invite
+                {ar ? 'إلغاء الدعوة' : 'Cancel invite'}
               </Button>
             </span>
           ) : undefined
