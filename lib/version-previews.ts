@@ -179,7 +179,7 @@ export async function renderStill(service: string, subject: Subject, retry: bool
   return { made: { card: await encoded(face, 'card'), link: await encoded(link, 'link') }, blank };
 }
 
-async function work(job: PreviewJob, files: ArtifactFiles) {
+async function work(job: PreviewJob, files: ArtifactFiles): Promise<boolean | 'down'> {
   const subject = await load(job.target);
   if (!subject) {
     // Taken down or run out, maybe only for now: no job is left behind, so one that comes back is found by the next scan
@@ -218,6 +218,7 @@ async function work(job: PreviewJob, files: ArtifactFiles) {
   }
   const service = serviceAddress();
   if (!service) return false;
+  if (!(await serviceUp(service))) return 'down';
   const result = await renderStill(service, subject, job.tries > 1, files);
   if (!result) return false;
   await persist(job, subject, files, result.made, result.blank);
@@ -228,17 +229,16 @@ async function drain(kind: 'still' | 'clip') {
   for (let i = 0; i < 10; i++) {
     const job = await claimPreview(kind);
     if (!job) break;
-    const service = kind === 'still' && serviceAddress();
-    if (service && !(await serviceUp(service))) {
-      await postponePreview(job);
-      break;
-    }
-    let success = false;
+    let success: boolean | 'down' = false;
     try {
       success = await work(job, artifactFiles);
     } catch (error) {
       // Which page it was stays out of the log
       console.warn(`[Previews] ${job.kind} failed, try ${job.tries}:`, error instanceof Error ? error.message : 'unknown');
+    }
+    if (success === 'down') {
+      await postponePreview(job);
+      break;
     }
     await finishPreview(job, success);
   }

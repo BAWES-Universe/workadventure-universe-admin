@@ -259,10 +259,8 @@ run('pictures and origins, in a real database', () => {
     });
     const target = item.versions[0].id;
     expect(await still(target)).toMatchObject({ state: 'waiting' });
-    await working(target, async (service) => {
-      service.up = true;
-      await until(async () => !(await still(target)));
-    });
+    // Nothing to draw, so its job goes also while the picture service is down
+    await working(target, () => until(async () => !(await still(target))));
     expect(await still(target)).toBeNull();
     await backfillPreviews();
     expect(await still(target)).toBeNull();
