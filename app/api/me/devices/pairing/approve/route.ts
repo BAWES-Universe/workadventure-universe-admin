@@ -2,7 +2,7 @@ import type { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { answer, answerOf, failed, linker, signInAgain, signedInLately } from '@/lib/brick-device/http';
 import { approvePairing } from '@/lib/brick-device/pairing';
-import { DEFAULT_DEVICE_NAME, MAX_SEATS, NAME_MAX, SPEECH_CONSENT } from '@/lib/brick-device/values';
+import { DEFAULT_DEVICE_NAME, MAX_SEATS, NAME_MAX, ACT_CONSENT, SPEECH_CONSENT } from '@/lib/brick-device/values';
 
 export const runtime = 'nodejs';
 
@@ -10,8 +10,9 @@ const bodySchema = z.object({
   secret: z.string().max(100),
   botIds: z.array(z.string().min(1).max(64)).min(1).max(MAX_SEATS),
   name: z.string().trim().max(NAME_MAX),
-  // Sent by the screen that says the device can talk; without it the link is made and cannot talk
-  speech: z.literal(SPEECH_CONSENT).optional(),
+  // What the screen said: that the device can talk, or that it can also do things. Without it the link is made and cannot talk.
+  // A screen opened before the second warning sends the first, and its link only talks
+  speech: z.union([z.literal(SPEECH_CONSENT), z.literal(ACT_CONSENT)]).optional(),
 });
 
 /**

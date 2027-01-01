@@ -837,6 +837,25 @@ run('linking a device to a person’s Bricks, in a real database', () => {
       expect(await prisma.brickDeviceTurn.count({ where: { deviceId: one.deviceId } })).toBe(0);
     });
 
+    it('says from the link’s own record whether it may act: talk only until it is linked again under the new warning', async () => {
+      const owner = await person('zeina');
+      const own = await brick(owner.id);
+      const handed = async (token: string, seat: string) => {
+        const turn = await redeemTicket(await ticketFor(token, seat, spoken()));
+        if (!turn) throw new Error('no turn');
+        return turn;
+      };
+      const old = await link(owner, [own]);
+      const before = await handed(old.linked.token, old.linked.seats[0].seat);
+      expect(before).toMatchObject({ canAct: false, linkNumber: await linkNumber(old.deviceId) });
+      expect(await disconnectDevice(owner.id, old.deviceId)).toEqual({ ok: true });
+      const again = await link(owner, [own], old.who, 2);
+      expect(again.deviceId).toBe(old.deviceId);
+      const after = await handed(again.linked.token, again.linked.seats[0].seat);
+      expect(after.canAct).toBe(true);
+      expect(after.linkNumber).toBeGreaterThan(before.linkNumber);
+    });
+
     it('nothing more is live after a disconnect', async () => {
       const { owner, deviceId, seat, token } = await talking('tala');
       const turn = spoken();
