@@ -89,13 +89,11 @@ export const dedupeKeyFor = (slot: DecisionSlotId, mode: JobMode, subjectRef: st
 
 export const backoffMs = (attempts: number): number => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempts - 1));
 
-/** What a check reads: the Discover check the text, the Picture check the pictures. Sound and video are not checked (decided 31 Dec 2026). */
-export function requiredFor(slot: DecisionSlotId): Modality[] {
-  return slot === 'picture-check' ? ['image'] : ['text'];
+/** What must be covered for an automatic pass: the Discover check reads the text (and any audio or video the version has); the Picture check reads the pictures. */
+export function requiredFor(slot: DecisionSlotId, contains: Modality[]): Modality[] {
+  if (slot === 'picture-check') return ['image'];
+  return ['text', ...contains.filter((modality): modality is 'audio' | 'video' => modality === 'audio' || modality === 'video')];
 }
-
-/** A doubt about a Discover page passes it, unless it may hold a password or a key, or was never searched for one (see outcome.ts). */
-const doubtPasses = (slot: DecisionSlotId, subject: DecisionSubject | null) => slot === 'discover-check' && !!subject && subject.unread !== 'secret' && !subject.unscanned;
 
 const sumKnown = (a: number | null, b: number | null): number | null => (a === null || b === null ? null : a + b);
 
@@ -286,10 +284,10 @@ export function createEngine(deps: EngineDeps) {
     textTruncated: subject.textTruncated || subject.text.length > MAX_TEXT_CHARS,
     media: subject.media.slice(0, MAX_MEDIA_ITEMS),
     mediaTruncated: subject.media.length > MAX_MEDIA_ITEMS,
-    required: requiredFor(job.slot),
+    required: requiredFor(job.slot, subject.contains),
     policyVersion: revision.policyVersion,
     shelves: subject.shelves,
-    ...(subject.shelfNames ? { shelfNames: subject.shelfNames.map(({ id, slug, labelEn, labelAr }) => ({ id, slug, labelEn, labelAr })) } : {}),
+    ...(subject.shelfNames ? { shelfNames: subject.shelfNames.map(({ id, labelEn, labelAr }) => ({ id, labelEn, labelAr })) } : {}),
   });
 
   /** One row in the decision log. A failure to write it is logged by code and never stops the decision. */
@@ -453,7 +451,7 @@ export function createEngine(deps: EngineDeps) {
       asOfNow = await withDeadline(() => gate.recheck(job.subjectRef, job.mode), gateMs);
     } catch (error) {
       // The answer is not thrown away if a route was already paid for: it is kept on the job and only the check-in is retried
-      const settled = primary ? decideVerdict({ held: subject?.held ?? false, primary, fallback, doubtPasses: doubtPasses(job.slot, subject) }) : (kept as Verdict);
+      const settled = primary ? decideVerdict({ held: subject?.held ?? false, primary, fallback }) : (kept as Verdict);
       const code = error instanceof AdapterError ? error.code : 'gate_unavailable';
       if (settled.kind === 'wait') return retryLater(revision.id, code, true, fallback ?? primary, primary ? addUsage(primary.usage, fallback?.usage ?? null) : null, fallback !== null);
       // The paid answer is logged now, when the verdict is first settled, so its cost is on record whatever happens to the hand-over
@@ -473,7 +471,7 @@ export function createEngine(deps: EngineDeps) {
       if (job.mode === 'live') {
         if (!(await move({ status: 'waiting', revisionId: null, verdict: null }))) return { kind: 'dropped', jobId: job.id };
         // The replaced route's own finding stays on the log (its kind and severity as a code), so an audit can see what it found
-        const found: Verdict | null = kept ?? (primary ? decideVerdict({ held, primary, fallback, doubtPasses: doubtPasses(job.slot, subject) }) : null);
+        const found: Verdict | null = kept ?? (primary ? decideVerdict({ held, primary, fallback }) : null);
         const foundCode = found ? `revision_replaced.${found.kind}${found.severity ? `.${found.severity}` : ''}` : 'revision_replaced';
         await record(job, revision.id, { verdict: 'stale', reasonCode: foundCode, result: deciding });
         return { kind: 'stale', jobId: job.id, reasonCode: 'revision_replaced' };
@@ -482,7 +480,7 @@ export function createEngine(deps: EngineDeps) {
     }
 
     // A settled verdict from an earlier pass (only the hand-over was left) is used as it is, except that a hold that appeared since wins
-    const decided: Verdict = kept ?? decideVerdict({ held, primary: primary as NormalizedResult, fallback, doubtPasses: doubtPasses(job.slot, subject) });
+    const decided: Verdict = kept ?? decideVerdict({ held, primary: primary as NormalizedResult, fallback });
     const verdict: Verdict = held && decided.kind === 'eligible' ? heldVerdict() : decided;
     const usage = primary ? addUsage(primary.usage, fallback?.usage ?? null) : null;
     const usedFallback = fallback !== null;

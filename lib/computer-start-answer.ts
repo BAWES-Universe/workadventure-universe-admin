@@ -29,22 +29,6 @@ export function issuedOfKey(startKey: string): Date | null {
   return Number.isNaN(issued.getTime()) ? null : issued;
 }
 
-/** The header with what the sender's clock (the one its keys are timed on) read as it sent the start. */
-export const START_SENT_AT_HEADER = 'x-computer-sent-at';
-/** Taken off the moment worked out below: the way from the sender to here. */
-const SENT_MARGIN_MS = 5_000;
-
-/**
- * When the person asked, on ORBIT's clock (#1114). The key's time is on the sender's clock, which may be minutes off; the sender says what that clock read as it sent, and how far that is from the moment the start
- * arrived here is how far off it is. Null when either is missing: then no job is taken to have ended before they asked.
- */
-export function askedOnOurClock(issued: Date | null, sentAt: string | null, began: Date): Date | null {
-  if (!issued || !sentAt || !/^\d{1,15}$/.test(sentAt)) return null;
-  // Never read as sent before the message it sends: a clock that reads behind would put the ask later than it was
-  const sent = Math.max(Number(sentAt), issued.getTime());
-  return new Date(issued.getTime() - (sent - began.getTime()) - SENT_MARGIN_MS);
-}
-
 /** The answer of a start as the bot server reads it (every refusal is HTTP 200 `{ ok: false, reason }`). One place, so a refusal kept on its attempt is the same body when it is given again. */
 export function startAnswerBody(started: Started): Record<string, unknown> {
   // `continued`: the job carries on in the conversation of the job the header named ("try again"); absent, it is a fresh job (none was named)

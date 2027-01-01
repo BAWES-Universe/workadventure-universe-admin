@@ -3,7 +3,6 @@ import { Prisma, type DiscoverCollectionEntry } from '@prisma/client';
 import { canOpen, linkFollowsLatest, seesPublishedOnly } from '@/lib/artifacts';
 import { discoverListingSql, type ItemRef } from '@/lib/discover';
 import { namesOnPages, pageOwners, personFields, shownPeople } from '@/lib/discover-credit';
-import { withNumbers, type Numbers } from '@/lib/discover-counts';
 import type { Tx, Viewer } from '@/lib/discover-gallery';
 
 export type Ref = { kind: ItemRef['kind']; subjectId: string };
@@ -31,14 +30,12 @@ export function entry(item: Selection, reviewReplacement = false) {
   return { ...(item.pictures ? {pictures:item.pictures} : {}), ...(item.line ? {line:item.line} : {}), kind, subjectId, version, title, listingId, epoch, artifactKind, makerName, makerHandle, brickName, reviewReplacement, unavailable: false };
 }
 
-/** The public numbers and a signed-in viewer's own stars go with a list, so the game asks nothing more for each card. */
-export async function withStars<T extends { kind: string; subjectId: string }>(tx: Tx, viewer: Viewer, items: T[]): Promise<(T & Partial<Numbers> & { starred?: boolean })[]> {
+/** A signed-in viewer's own stars go with a list, so the game asks nothing more for each card. A guest gets none. */
+export async function withStars<T extends { kind: string; subjectId: string }>(tx: Tx, viewer: Viewer, items: T[]): Promise<(T & { starred?: boolean })[]> {
   const { signedIn, identifier } = viewer.person;
-  if (!items.length) return items;
-  const users = signedIn && identifier
-    ? await tx.user.findMany({ where: { isGuest: false, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true } })
-    : [];
-  if (users.length !== 1) return withNumbers(items, null, tx);
+  if (!signedIn || !identifier || !items.length) return items;
+  const users = await tx.user.findMany({ where: { isGuest: false, OR: [{ uuid: identifier }, { email: identifier }] }, select: { id: true } });
+  if (users.length !== 1) return items;
   const userId = users[0].id;
   const ids = (kind: Ref['kind']) => items.filter(item => item.kind === kind).map(item => item.subjectId);
   const named = (kind: string, subjectId: string) => kind + ':' + subjectId;
@@ -50,7 +47,7 @@ export async function withStars<T extends { kind: string; subjectId: string }>(t
     ...pages.map(star => named('artifact', star.artifactId)),
     ...templates.map(star => named('brick_template', star.templateId)),
   ]);
-  return (await withNumbers(items, userId, tx)).map(item => ({ ...item, starred: starred.has(named(item.kind, item.subjectId)) }));
+  return items.map(item => ({ ...item, starred: starred.has(named(item.kind, item.subjectId)) }));
 }
 
 export function missing(item: Choice, reviewReplacement: boolean) {
