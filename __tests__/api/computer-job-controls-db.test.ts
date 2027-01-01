@@ -41,7 +41,7 @@ import { recordPoolCutoff } from '@/lib/computer-faults';
 import * as profile from '@/lib/computer-browser-profile';
 import { checkSpend, proposeRule } from '@/lib/spend-rules';
 import { bookMissingPauses, cancelJob, moveJobFirst, pauseEventId, pauseJob, resumeJob } from '@/lib/computer-job-controls';
-import { activityFor } from '@/lib/task-receipts';
+import { activityFor, closeReceipt, openReceipt } from '@/lib/task-receipts';
 import { jobActivityIdOf } from '@/lib/task-receipts-values';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -122,6 +122,7 @@ run('computer job controls: pause, resume, do this next, cancel one job (piece 1
   });
   afterAll(async () => {
     await wipe();
+    await prisma.taskReceipt.deleteMany({ where: { personId: { in: people } } });
     await clearGiveBackLimits();
     setComputerProviderForTests(null);
     process.env.COMPUTER_PROVIDER = env;
@@ -993,6 +994,42 @@ run('computer job controls: pause, resume, do this next, cancel one job (piece 1
       });
       expect(item.lines).toContainEqual({ label: 'Computer, 11 minutes', amountMicros: 11 * PER_MINUTE });
       expect(item.parts).toBeUndefined();
+    });
+
+    it('keeps the stored receipt and its run ownership while a computer job is paused', async () => {
+      const { sara, jobId } = await running('u-receipt');
+      const runId = 'run-' + jobId;
+      const first = await openReceipt({ botId: sara.brickId, personId: sara.id, taskKey: jobId, runId, title: 'Original task', category: 'computer' }, NOW);
+      const sibling = { botId: sara.brickId, personId: sara.id, taskKey: 'second-' + jobId };
+      await openReceipt({ ...sibling, runId, title: 'Second task' }, minutes(1));
+      await closeReceipt({ ...sibling, state: 'done' }, minutes(2));
+      await meterModule.recordMeterEvent({ eventId: 'thought-' + jobId, kind: 'model_call', pool: 'chat', occurredAt: minutes(3), personKey: `person:${sara.id}`, personId: sara.id, botId: sara.brickId, brick: true, payerKind: 'universe', payerPersonId: null, route: 'universe-ai', jobId: null, quantity: 1, unit: 'call', costMicros: 0, basis: 'measured', sourceRef: null, detail: { runId } });
+      const start = (await jobOf(jobId)).countedFrom ?? NOW;
+      await pauseJob(sara.brickId, sara.id, jobId, new Date(start.getTime() + 5 * 60_000));
+      const rows = await activityFor(sara.id);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({ id: first.id, title: 'Original task', outcome: 'paused', spentMicros: 5 * PER_MINUTE });
+      expect(rows.map((row) => row.lines.filter((line) => line.label.includes('own thinking')).length)).toEqual([1, 0]);
+    });
+
+    it('includes the time of a pause booked as the receipt is read', async () => {
+      const { sara, jobId } = await running('u-booked');
+      recordMeterEvent.mockImplementationOnce(async () => {
+        throw new Error('the books did not answer');
+      });
+      const start = (await jobOf(jobId)).countedFrom ?? NOW;
+      await pauseJob(sara.brickId, sara.id, jobId, new Date(start.getTime() + 5 * 60_000));
+      const original = prisma.computerJobPause.findMany.bind(prisma.computerJobPause);
+      const read = jest.spyOn(prisma.computerJobPause, 'findMany');
+      read.mockImplementationOnce((args) => (async () => {
+        expect(await bookMissingPauses(minutes(7), 10)).toBe(1);
+        return original(args);
+      })() as ReturnType<typeof original>);
+      try {
+        expect((await activityFor(sara.id))[0]).toMatchObject({ outcome: 'paused', spentMicros: 5 * PER_MINUTE });
+      } finally {
+        read.mockRestore();
+      }
     });
 
     it('after it carries on and finishes it is one receipt that says both parts; the time between is in neither', async () => {

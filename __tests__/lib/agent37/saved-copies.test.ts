@@ -1,4 +1,8 @@
 import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { Readable } from 'node:stream';
 
@@ -103,7 +107,7 @@ jest.mock('@aws-sdk/lib-storage', () => ({
   },
 }));
 
-import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, legacyCopyKey, latestSavedCopy, savedCopyOf, sealedInfo, storeSavedCopy } from '@/lib/agent37/saved-copies';
+import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, legacyCopyKey, latestSavedCopy, restoreLegacySavedCopies, savedCopyOf, sealedInfo, storeSavedCopy } from '@/lib/agent37/saved-copies';
 
 /** The names of a Brick's published copies, oldest first, and the newest of them. */
 const published = (botId: string) => [...stored.keys()].filter((key) => key.startsWith(`computer-saves/${botId}.v`)).sort();
@@ -132,6 +136,26 @@ beforeEach(() => {
   whileDeleting = null;
   copyTimesOut = false;
   failGet = false;
+});
+
+it('prepares the first release image with the legacy destination and the two-name reader, and rejects unexpected source', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'saved-copy-build-'));
+  const file = 'lib/agent37/saved-copies.ts';
+  const prepare = () => execFileSync(process.execPath, [resolve('scripts/prepare-saved-copy-readers.mjs')], { cwd, stdio: 'pipe' });
+  try {
+    mkdirSync(join(cwd, 'lib/agent37'), { recursive: true });
+    const original = readFileSync(file, 'utf8');
+    writeFileSync(join(cwd, file), original);
+    prepare();
+    const prepared = readFileSync(join(cwd, file), 'utf8');
+    expect(prepared).toContain('const key = legacyCopyKey(botId);');
+    expect(prepared).toContain('export async function latestSavedCopy(');
+    expect(prepared).not.toContain('const key = copyKey(botId,');
+    expect(prepare).toThrow();
+    expect(readFileSync(file, 'utf8')).toBe(original);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 describe('opening a stored copy', () => {
@@ -383,6 +407,7 @@ describe('the saved copy of a Brick computer’s files', () => {
     const copy = await latestSavedCopy('bot-1', signal);
     expect(copy?.key).toBe(key);
     expect(copy?.info.savedAt).toEqual(at(1));
+    expect(copy?.info.uploadedAt).toEqual(at(9));
     expect(listSignals).toEqual([signal]);
     expect(headSignals).toEqual([signal, signal]);
     expect(await savedCopyOf('bot-1')).toEqual(copy?.info);
@@ -406,6 +431,34 @@ describe('the saved copy of a Brick computer’s files', () => {
     stored.set(legacyCopyKey(botId), Buffer.alloc(COPY_OVERHEAD + bytes));
     writtenAt.set(legacyCopyKey(botId), when);
   };
+
+  it('restores the newest generation for older readers, leaving newer legacy saves, staged files and other objects alone', async () => {
+    await storeSavedCopy('bot-1', webStream(archive), at(1));
+    await storeSavedCopy('bot-2', webStream(archive), at(1));
+    await storeSavedCopy('bot-3', webStream(archive), at(1));
+    saveUnderTheOldName('bot-2', 7, at(3));
+    stored.set('computer-saves/bot-1.v000000000000001.old.ubc', Buffer.alloc(10));
+    stored.set('computer-saves/bot-4.staged.ubc.new', Buffer.alloc(10));
+    expect(await restoreLegacySavedCopies()).toBe(2);
+    for (const id of ['bot-1', 'bot-3']) {
+      expect(openSavedCopy(stored.get(legacyCopyKey(id))!)).toEqual(archive);
+      expect(stored.has(saved(id))).toBe(true);
+    }
+    expect(stored.get(legacyCopyKey('bot-2'))!.length).toBe(COPY_OVERHEAD + 7);
+    expect(stored.has(legacyCopyKey('bot-4'))).toBe(false);
+    expect(stored.has('computer-saves/bot-4.staged.ubc.new')).toBe(true);
+  });
+
+  it('stops rollback if copying failed and never restores a removed Brick', async () => {
+    await storeSavedCopy('bot-1', webStream(archive), at(1));
+    failCopy = true;
+    await expect(restoreLegacySavedCopies()).rejects.toThrow('bucket could not copy');
+    expect(stored.has(saved('bot-1'))).toBe(true);
+    failCopy = false;
+    purged = true;
+    expect(await restoreLegacySavedCopies()).toBe(0);
+    expect(stored.has(legacyCopyKey('bot-1'))).toBe(false);
+  });
 
   it('keeps a copy an older server saved while this save was running, and reads it as the saved one', async () => {
     let release: () => void = () => undefined;

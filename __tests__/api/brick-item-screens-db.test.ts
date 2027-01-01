@@ -99,6 +99,23 @@ run('goals and tasks screens, in a real database', () => {
     expect((await listAll(req('/api/bricks/items'))).status).toBe(401);
   });
 
+  it.each([480, 720])('keeps watch hours when slowing to %i minutes and refuses to discard them for a full day', async (minutes) => {
+    const owner = await person(`window-${minutes}`);
+    const cadence = { type: 'every' as const, minutes: 60, from: '21:00', to: '06:00' };
+    const item = await set(owner, { kind: 'watch', condition: 'Changed', cadence });
+    const marks = { heldSince: new Date(Date.now() - HOUR), nextDueAt: new Date(Date.now() + HOUR) };
+    await prisma.brickItem.update({ where: { id: item.id }, data: marks });
+    signedInAs(owner.id);
+    const press = (gap: number) => tap(req('/api/bricks/items', {
+      method: 'PATCH', body: { action: 'slowHeld', waitId: marks.heldSince.toISOString(), minutes: gap },
+    }), itemParams(owner.brickId, item.id));
+    expect((await press(minutes)).status).toBe(200);
+    expect((await press(1440)).status).toBe(409);
+    expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({
+      ...marks, cadence: { ...cadence, minutes },
+    });
+  });
+
   it('slows a current repeating check once without moving its wait or its delivery', async () => {
     const personA = await person('watch-owner');
     const personB = await person('watch-other');
@@ -124,6 +141,8 @@ run('goals and tasks screens, in a real database', () => {
     expect((await press({ minutes: 1440 })).status).toBe(409);
     await prisma.brickItem.update({ where: { id: item.id }, data: { heldNoUsage: false, heldSince: null } });
     expect((await press({ minutes: 1440 })).status).toBe(409);
+    await prisma.brickItem.update({ where: { id: item.id }, data: { heldSince } });
+    expect((await press({ minutes: 1440 })).status).toBe(200);
   });
 
   it('leaves out the goals and tasks of a Brick that waits deleted, and gives them back, still paused, with Undo', async () => {

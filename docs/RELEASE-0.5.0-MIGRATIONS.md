@@ -739,6 +739,7 @@ the statements it sends keep working against the new columns, which are all null
 314. `20270105100700_brick_deleted_keeps_switch`
 315. `20270105100800_computer_job_step_background`
 316. `20270105100900_computer_job_counted_from`
+317. `20270106090300_goal_computer_time`
 <!-- migrations:end -->
 
 **`20270105100900_computer_job_counted_from`** Adds a nullable starting time to computer jobs for reporting paused usage. No rate, allowance or admission rule changes.

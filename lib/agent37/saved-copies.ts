@@ -43,7 +43,10 @@ const stagingKey = (botId: string, attempt: string) => `computer-saves/${botId}.
 export interface SavedCopyInfo {
   /** The size of the folder's tar.gz. */
   bytes: number;
+  /** The archive request time used for ordering. Legacy objects have only their storage time. */
   savedAt: Date;
+  /** When the upload completed, for checking whether the copy was fresh at sleep. */
+  uploadedAt?: Date;
 }
 
 /** Encrypts what passes through and puts the tag at the end. Counts nothing: the size is read back from the bucket. */
@@ -226,6 +229,7 @@ export async function storeSavedCopy(botId: string, archive: ReadableStream<Uint
       throw new Error('The Brick was deleted while its files were being saved');
     }
     // Published only while this save is still the live one: inside its window, with its row still there (a purge that settled it deleted it)
+    // Release the reader build first. See docs/SAVED-COPY-RELEASE.md for the checked build and rollback steps.
     const key = copyKey(botId, await onTheDatabaseClock(askedAt));
     await storeSealed(key, stagingKey(botId, randomUUID()), archive, () => (settled = true), async () => Date.now() < expiresAt.getTime() && (await prisma.savedCopyWrite.count({ where: { id: write.id } })) === 1);
     // A Brick purged while this save was running: the purge wrote its marker before it deleted anything in the bucket, so a marker seen now (after
@@ -375,9 +379,42 @@ export async function latestSavedCopy(botId: string, signal?: AbortSignal): Prom
     const requested = Number(key.slice(copyPrefix(botId).length).split('.')[0]);
     if (prior && prior.savedAt.getTime() > requested) return { key: legacy, info: prior };
     const info = await sealedInfo(key, signal);
-    if (info) return { key, info: { ...info, savedAt: new Date(requested) } };
+    if (info) return { key, info: { ...info, savedAt: new Date(requested), uploadedAt: info.savedAt } };
   }
   return null;
+}
+
+/**
+ * Offline rollback only, with readers, writers and purges drained. Select the same copy as Files and copy the
+ * sealed object intact. Keep every generation until the normal retention or purge process removes it.
+ */
+export async function restoreLegacySavedCopies(): Promise<number> {
+  if (await prisma.savedCopyWrite.count({ where: { expiresAt: { gt: new Date() } } })) throw new Error('A saved copy is still being written');
+  const { s3, bucket } = artifactBucket();
+  let after: string | undefined;
+  let previous: string | undefined;
+  let copied = 0;
+  for (;;) {
+    const page = await listSealed('computer-saves/', 1000, after);
+    if (!page.length) return copied;
+    for (const { key } of page) {
+      const botId = /^computer-saves\/([\w-]+)\.v\d{15}\.[\w-]+\.ubc$/.exec(key)?.[1];
+      if (!botId || botId === previous) continue;
+      previous = botId;
+      if (await prisma.brickPurge.count({ where: { botId } })) continue;
+      const latest = await latestSavedCopy(botId);
+      if (!latest) throw new Error('A listed save could not be found during rollback');
+      const target = legacyCopyKey(botId);
+      if (latest.key === target) continue;
+      const result = await s3.send(new CopyObjectCommand({ Bucket: bucket, Key: target, CopySource: `${bucket}/${latest.key}`, CopySourceIfMatch: latest.info.version }), bounded());
+      const restored = await sealedInfo(target);
+      if (!restored || restored.bytes !== latest.info.bytes || (result.CopyObjectResult?.ETag && result.CopyObjectResult.ETag !== restored.version)) {
+        throw new Error('The stored copy could not be verified after rollback');
+      }
+      copied++;
+    }
+    after = page[page.length - 1].key;
+  }
 }
 
 /** What is saved for this Brick, or null when nothing is. */

@@ -548,6 +548,19 @@ describe('the Agent37 provider', () => {
       expect(store).not.toHaveBeenCalled();
     });
 
+    it('uses upload completion for freshness when a long save started well before sleep', async () => {
+      const w = world();
+      const store = jest.fn();
+      const latest = { bytes: 99, savedAt: new Date(Date.now() - 20 * 60_000), uploadedAt: new Date() };
+      const p = provider(w, { copies: { latest: async () => latest, store } });
+      await p.create('bot-1');
+      await p.rest('m1');
+      w.calls.length = 0;
+      expect((await p.saveFiles('m1')).bytes).toBe(99);
+      expect(w.calls.some((call) => call.startsWith('start') || call.startsWith('archive'))).toBe(false);
+      expect(store).not.toHaveBeenCalled();
+    });
+
     it('does not wake a stopped machine that has a copy, even when the wallet is low', async () => {
       const w = world({ balanceUsd: 0 });
       w.instances.set('s1', { id: 's1', status: 'stopped', url: 'https://s1.agent37.app', metadata: { creation_id: 'brick:bot-9' } });
