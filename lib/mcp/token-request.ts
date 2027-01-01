@@ -1,5 +1,6 @@
 /**
- * One POST to an app's token endpoint. The client's secret goes in the form body first, as most apps take it. Some take it
+ * One POST to an app's token endpoint. A client saved as taking its secret only in a Basic header arrives with that header already
+ * (`addClientAuth`, lib/mcp/oauth-token.ts) and is asked once. With nothing saved, the secret goes in the form body first, as most apps take it. Some take it
  * only in a Basic header (RFC 6749 2.3.1), which is also what a client is registered as when the app lists no method
  * (RFC 7591 2), so a refusal of the client is asked once more that way. The secret is never sent twice in one request.
  *
@@ -10,13 +11,13 @@
 export async function postToTokenEndpoint(
   url: string,
   form: URLSearchParams,
-  init: Pick<RequestInit, 'signal' | 'redirect'>,
+  init: Pick<RequestInit, 'signal' | 'redirect'> & { headers?: Record<string, string> },
 ): Promise<Response> {
   const send = (headers: Record<string, string>, body: URLSearchParams) =>
     fetch(url, {
       ...init,
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', ...headers },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', ...init.headers, ...headers },
       body: body.toString(),
     });
 

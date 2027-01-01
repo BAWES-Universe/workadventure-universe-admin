@@ -37,14 +37,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if (!verdict) return json(request, { allowed: false, reason: 'gone' }, 404);
     return json(request, {
       allowed: verdict.allowed,
-      ...(body.data.tapCheck && verdict.allowed ? { tapChecked: true } : {}),
       ...(verdict.allowed ? {} : { reason: verdict.reason }),
       viaConnection: verdict.viaConnection,
       ...(verdict.allowed && verdict.readyMade ? { readyMade: true } : {}),
       ...(verdict.allowed && verdict.paidBy ? { paidBy: verdict.paidBy } : {}),
       ...(verdict.allowed && verdict.shared ? { shared: verdict.shared } : {}),
-      // An App shared on a map Brick, used by someone who is not its owner: an Ask card goes to the owner
-      ...(verdict.allowed && verdict.askOwner ? { askOwner: verdict.askOwner } : {}),
       // Once a day, on the ask that made the owner's note: the bot server says it in the owner's own chat with the Brick (game #2006)
       ...(verdict.ownerNote ? { ownerNote: verdict.ownerNote } : {}),
       ...(!verdict.allowed && verdict.resetsAt ? { resetsAt: verdict.resetsAt.toISOString() } : {}),

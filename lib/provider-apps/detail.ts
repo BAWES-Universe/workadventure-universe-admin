@@ -4,7 +4,9 @@ import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { MAX_ACTION_ROWS } from '@/lib/app-actions/grant';
 import { asksFirstApp, withAskFirst, withoutProvider } from '@/lib/app-actions/sort';
 import type { Heading } from '@/lib/mcp-tool-policy';
-import { logoPath, type DirectoryApp } from '@/lib/provider-apps/directory';
+import { logoPath, mineFor, type DirectoryApp } from '@/lib/provider-apps/directory';
+import { hasOwnSignIn, ownSignInWords } from '@/lib/app-own-sign-in-read';
+import { confirmIfPending } from '@/lib/app-connections';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 import { forgetAfterRefresh } from '@/lib/provider-apps/refresh';
 import type { Connect } from '@/lib/provider-apps/values';
@@ -94,6 +96,13 @@ export interface DirectoryDetail extends DirectoryApp {
   guideUrl: string | null;
 }
 
+/** An older ready-made sign-in the person finished late counts before the page offers them the App's own sign-in. */
+async function readyMadeSettled(ownerId: string, key: string): Promise<void> {
+  if (!(await hasOwnSignIn(key))) return;
+  const pending = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key, providerConfirmedAt: null } });
+  if (pending) await confirmIfPending(pending);
+}
+
 /** The App's page for a person, or null when it is not listed or is turned off. */
 export async function directoryDetail(ownerId: string, key: string, options: { all?: boolean } = {}): Promise<DirectoryDetail | null> {
   const app = await resolveApp(key);
@@ -107,7 +116,7 @@ export async function directoryDetail(ownerId: string, key: string, options: { a
   // saved before the App became one is sorted again in the background; the page never shows it looser meanwhile)
   const strict = asksFirstApp(app.groups);
   const headingOf = (row: { slug: string; heading: string }) => (strict && (HEADINGS as readonly string[]).includes(row.heading) ? withAskFirst(row.heading as Heading, row.slug, app.groups) : row.heading);
-  const [grouped, sample, connection, ask, detail] = await Promise.all([
+  const [grouped, sample, mine, detail] = await Promise.all([
     !read
       ? Promise.resolve([])
       : strict
@@ -118,10 +127,11 @@ export async function directoryDetail(ownerId: string, key: string, options: { a
           })
         : prisma.appAction.groupBy({ by: ['heading'], where: { toolkit: key }, _count: { _all: true } }),
     read ? prisma.appAction.findMany({ where: { toolkit: key }, orderBy: [{ position: 'asc' }], take: SAMPLE, select: { slug: true, title: true, heading: true } }) : Promise.resolve([]),
-    prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key }, select: { id: true } }),
-    prisma.appSetupAsk.findUnique({ where: { appKey_personId: { appKey: key, personId: ownerId } }, select: { id: true } }),
+    readyMadeSettled(ownerId, key).then(() => mineFor(ownerId, [key])),
     app.connect === 'key' ? providerDetail(key) : Promise.resolve(null),
   ]);
+  // With its own sign-in on, the App is one tap whatever the ready-made way asks for: no key fields, no setup to ask for
+  const ownSignIn = ownSignInWords(mine.own.get(key));
   // "See all": the first MAX_ACTION_ROWS in the provider's order (one more is read to know whether it was cut); only from the list already kept
   const every = options.all && read ? await prisma.appAction.findMany({ where: { toolkit: key }, orderBy: [{ position: 'asc' }], take: MAX_ACTION_ROWS + 1, select: { slug: true, title: true, heading: true } }) : [];
   const counts: Record<ActionHeading, number> = { looksUp: 0, makesNew: 0, changesThings: 0, deletesOrSends: 0 };
@@ -132,11 +142,12 @@ export async function directoryDetail(ownerId: string, key: string, options: { a
     blurb: app.blurb,
     description: app.blurb,
     groups: app.groups,
-    connect: app.connect as Connect,
+    connect: ownSignIn ? 'signIn' : (app.connect as Connect),
     logo: app.logoUrl ? logoPath(key) : null,
     actions: app.actionsCount,
-    connectionId: connection?.id ?? null,
-    asked: !!ask,
+    connectionId: mine.connections.get(key) ?? null,
+    asked: mine.asked.has(key),
+    ...(ownSignIn ? { ownSignIn } : {}),
     actionsByHeading: read ? counts : null,
     sampleActions: read ? sample.filter((row) => (HEADINGS as readonly string[]).includes(row.heading)).map((row) => ({ name: row.title, heading: headingOf(row) as ActionHeading })) : [],
     ...(options.all
@@ -145,7 +156,7 @@ export async function directoryDetail(ownerId: string, key: string, options: { a
           cut: every.length > MAX_ACTION_ROWS,
         }
       : {}),
-    keyFields: app.connect === 'key' ? (detail ? detail.keyFields.map((field: KeyField) => ({ ...field, label: withoutProvider(field.label) || field.name, hint: field.hint ? withoutProvider(field.hint) || null : null })) : null) : null,
-    guideUrl: app.connect === 'key' ? (detail?.guideUrl ?? null) : null,
+    keyFields: app.connect === 'key' && !ownSignIn ? (detail ? detail.keyFields.map((field: KeyField) => ({ ...field, label: withoutProvider(field.label) || field.name, hint: field.hint ? withoutProvider(field.hint) || null : null })) : null) : null,
+    guideUrl: app.connect === 'key' && !ownSignIn ? (detail?.guideUrl ?? null) : null,
   };
 }

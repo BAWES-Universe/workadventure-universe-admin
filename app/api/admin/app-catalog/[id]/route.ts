@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { catalogPatchSchema, changeCatalogEntry, removeCatalogEntry } from '@/lib/app-catalog';
+import { removeApp } from '@/lib/added-apps/admin';
 
 export const runtime = 'nodejs';
 
@@ -29,7 +30,8 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
   if (!user || !isSuperAdmin(user.email)) return refused();
   const { id } = await params;
   try {
-    return (await removeCatalogEntry(id)) ? new NextResponse(null, { status: 204 }) : NextResponse.json({ error: 'App not found' }, { status: 404 });
+    // An App Universe pays for goes with its connections (lib/added-apps): there is nothing of anyone's own in them
+    return (await removeApp(id)) || (await removeCatalogEntry(id)) ? new NextResponse(null, { status: 204 }) : NextResponse.json({ error: 'App not found' }, { status: 404 });
   } catch (error) {
     console.error('[AppCatalog] Could not remove:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

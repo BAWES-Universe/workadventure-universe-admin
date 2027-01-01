@@ -1,3 +1,4 @@
+import { prisma } from '@/lib/db';
 import { encryptApiKey } from '@/lib/encryption';
 import { NOT_AN_MCP_SERVER, testMcpConnection } from '@/lib/mcp/test-connection';
 
@@ -45,4 +46,13 @@ export async function checkLink(input: { serverUrl: string; authType: string; au
   const hadKey = !!input.authConfig || Object.keys(input.headers ?? {}).length > 0;
   const code = linkCheckCode(result, hadKey);
   return { code, message: LINK_CHECK_WORDS[code] };
+}
+
+/**
+ * A person's own key for an App a super admin added (lib/added-apps), tried at that App's address before it is saved. null when the App
+ * takes it, or is not one that takes a key (connecting it says what is wrong).
+ */
+export async function checkListedKey(key: string, secret: string): Promise<{ code: LinkCheckCode; message: string } | null> {
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key, enabled: true, access: 'own_key' }, select: { serverUrl: true, authType: true } });
+  return entry ? checkLink({ serverUrl: entry.serverUrl, authType: entry.authType, authConfig: secret }) : null;
 }

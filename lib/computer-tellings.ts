@@ -34,9 +34,9 @@ export async function tellIn(tx: Prisma.TransactionClient, jobId: string, kind: 
 export async function grantsPrintIn(db: Pick<Prisma.TransactionClient, 'botMcpServer'>, botId: string): Promise<string> {
   const rows = await db.botMcpServer.findMany({
     where: { botId, enabled: true },
-    select: { id: true, connectionId: true, lookUpSetting: true, makeSetting: true, changeSetting: true, deleteSendSetting: true, payDeleteSetting: true },
+    select: { id: true, connectionId: true, lookUpSetting: true, makeSetting: true, changeSetting: true, deleteSendSetting: true },
   });
-  const lines = rows.map((row) => [row.id, row.connectionId ?? '', row.lookUpSetting, row.makeSetting, row.changeSetting, row.deleteSendSetting, ...(row.payDeleteSetting ? [row.payDeleteSetting] : [])].join('|')).sort();
+  const lines = rows.map((row) => [row.id, row.connectionId ?? '', row.lookUpSetting, row.makeSetting, row.changeSetting, row.deleteSendSetting].join('|')).sort();
   return createHash('sha256').update(lines.join('\n')).digest('hex');
 }
 

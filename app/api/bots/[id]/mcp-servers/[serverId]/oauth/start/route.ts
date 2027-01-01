@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { startOAuth } from '@/lib/mcp/oauth-start';
-import { beginConnectionSignIn, effectiveServer, newSignInGeneration } from '@/lib/app-connections';
+import { beginConnectionSignIn, effectiveServer, newSignInGeneration, SETUP_MOVED } from '@/lib/app-connections';
 import { getSessionUser } from '@/lib/auth-session';
 import { managesConnection } from '@/lib/app-team-access';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
+import { withSetupAsItIsNow } from '@/lib/app-own-sign-in';
 import { decryptApiKey } from '@/lib/encryption';
 import { corsHeaders } from '@/lib/cors';
 
@@ -66,9 +67,6 @@ export async function GET(
     if (server.connection?.kind === 'direct') {
       return NextResponse.json({ error: 'Server not found' }, { status: 404, headers: corsHeaders(request) });
     }
-    // A Brick's grant on a person's connection signs in through the connection: its link and way in are the connection's
-    const effective = effectiveServer(server);
-
     // Gate: admin token, or someone who can manage this bot's MCP servers
     if (!isAdminToken) {
       const actorUser = await prisma.user.findUnique({
@@ -80,7 +78,7 @@ export async function GET(
       }
       // An app lent by someone else, or a universe's own, signs in only through whoever manages the app itself: a bot's manager
       // starting it would reset the sign-in that person may be in the middle of
-      if (server.connection && server.connection.mapBotId !== botId && !(await managesConnection(userId!, server.connection))) {
+      if (server.connection && !(await managesConnection(userId!, server.connection))) {
         return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
       }
     } else if (server.connection) {
@@ -88,6 +86,10 @@ export async function GET(
       // callback checks), so this one could never finish, and starting it would replace the sign-in its owner may be in the middle of
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
+
+    // A Brick's grant on a person's connection signs in through the connection: its link and way in are the connection's, and an App's own
+    // sign-in may have moved since that connection was made (lib/app-own-sign-in.ts)
+    const effective = effectiveServer(server.connection ? { ...server, connection: await withSetupAsItIsNow(server.connection) } : server);
 
     if (effective.authType !== 'oauth') {
       return NextResponse.json(
@@ -128,6 +130,8 @@ export async function GET(
       );
     }
 
+    const ticket = server.connectionId ? await beginConnectionSignIn(server.connectionId, effective.authConfig) : { generation: await newSignInGeneration({ serverId }) };
+    if (!ticket) return NextResponse.json({ error: SETUP_MOVED }, { status: 409, headers: corsHeaders(request) });
     const started = startOAuth({
       request,
       oauthConfig,
@@ -136,7 +140,8 @@ export async function GET(
       state: {
         botId,
         serverId,
-        ...(server.connectionId ? { connectionId: server.connectionId, ...(await beginConnectionSignIn(server.connectionId)) } : { generation: await newSignInGeneration({ serverId }) }),
+        ...(server.connectionId ? { connectionId: server.connectionId } : {}),
+        ...ticket,
         // Who is connecting it, remembered on the connection: the person told if its sign-in expires (game #1819)
         ...(userId ? { personId: userId } : {}),
       },

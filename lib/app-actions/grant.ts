@@ -5,7 +5,6 @@ import type { Heading, Setting } from '@/lib/mcp-tool-policy';
 import { ensureAppActions, noteUnknownAction } from '@/lib/app-actions/catalog';
 import { asksFirstApp, effectiveSetting, movesMoneyOrPosts, nameRule, stricterHeading, withAskFirst } from '@/lib/app-actions/sort';
 import { GITHUB_ACTIONS_KEY, ownActionList, startsOn } from '@/lib/github/actions';
-import { paysOrDeletes, tapSetting, type PayDeleteSetting } from '@/lib/app-actions/tap';
 
 /**
  * A Brick's grant of a ready-made App holds the App's actions as its tool rows (`BotMcpTool`), not the provider's four meta tools:
@@ -409,8 +408,6 @@ export interface ActionVerdict {
   title: string;
   heading: Heading;
   setting: Setting;
-  /** It pays or deletes for good (lib/app-actions/tap.ts): Tap or Never. */
-  tap?: true;
 }
 
 export interface ActionJudge {
@@ -435,7 +432,7 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
   const load = () =>
     prisma.botMcpServer.findUnique({
       where: { id: grant.id },
-      select: { ...SETTINGS_SELECT, payDeleteSetting: true, toolsCut: true, tools: { select: { name: true, title: true, description: true, heading: true, setting: true, settingByPerson: true } } },
+      select: { ...SETTINGS_SELECT, toolsCut: true, tools: { select: { name: true, title: true, heading: true, setting: true, settingByPerson: true } } },
     });
   let server = await load();
   if (!server) return null;
@@ -455,19 +452,9 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     changesThings: server.changeSetting as Setting,
     deletesOrSends: server.deleteSendSetting as Setting,
   };
-  const payDelete = server.payDeleteSetting as PayDeleteSetting | null;
-  const tags = await prisma.appAction.findMany({ where: { toolkit, source: 'tag', heading: { in: ['deletesOrSends', 'looksUp'] } }, select: { slug: true, heading: true } });
-  const tagged = (heading: Heading) => new Set(tags.filter((row) => row.heading === heading).map((row) => slugKey(row.slug)));
-  const destructive = tagged('deletesOrSends');
-  const readOnly = tagged('looksUp');
-  /** An action that pays or deletes for good: under Deletes or sends, on a tap or never, whatever it was judged so far. */
-  const judged = <T extends { heading: Heading; setting: Setting }>(name: string, description: string | null, verdict: T, own: Setting | null = null): T & { tap?: true } =>
-    paysOrDeletes({ name, description: verdict.heading === 'looksUp' ? null : description, destructive: destructive.has(slugKey(name)), readOnly: readOnly.has(slugKey(name)), app: grant.connection!.providerToolkit })
-      ? { ...verdict, heading: 'deletesOrSends', setting: tapSetting(own, payDelete, verdict.setting), tap: true }
-      : verdict;
   // One action per name however it is spelled (case, dashes, spaces): when two rows or two entries of the list are the same action
   // (a sync that has not run yet), the strictest of them judges it, so a person's Off is never lost to another spelling
-  const rows = new Map<string, { title: string; heading: Heading; setting: Setting; tap?: true }>();
+  const rows = new Map<string, { title: string; heading: Heading; setting: Setting }>();
   for (const tool of server.tools) {
     if (!tool.heading) continue;
     const stored = tool.heading as Heading;
@@ -483,19 +470,19 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
     const own = universe ? heldChoice(toolkit, tool.name, heading, settings, groups, inherited) : tool.settingByPerson ? (tool.setting as Setting | null) : null;
     // A heading the rule made stricter than the stored one: never looser than that heading's setting, whatever was chosen under the old one
     const setting = heading === stored ? effectiveSetting(own, heading, settings) : stricterSetting(effectiveSetting(own, heading, settings), settings[heading])!;
-    const verdict = judged(tool.name, tool.description, { title: tool.title ?? tool.name, heading, setting }, tool.settingByPerson ? (tool.setting as Setting | null) : null);
+    const verdict = { title: tool.title ?? tool.name, heading, setting };
     const key = slugKey(tool.name);
     const before = rows.get(key);
-    rows.set(key, before ? { ...verdict, ...before, heading: stricterHeading(before.heading, verdict.heading), setting: stricterSetting(before.setting, verdict.setting)! } : verdict);
+    rows.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, heading), setting: stricterSetting(before.setting, verdict.setting)! } : verdict);
   }
   // Past the rows: the App's own list, read only when the grant holds part of it
-  const listed = new Map<string, { title: string; description: string | null; heading: Heading }>();
+  const listed = new Map<string, { title: string; heading: Heading }>();
   if (server.toolsCut) {
-    for (const row of await prisma.appAction.findMany({ where: { toolkit }, select: { slug: true, title: true, description: true, heading: true }, orderBy: [{ position: 'asc' }, { slug: 'asc' }] })) {
+    for (const row of await prisma.appAction.findMany({ where: { toolkit }, select: { slug: true, title: true, heading: true }, orderBy: [{ position: 'asc' }, { slug: 'asc' }] })) {
       const key = slugKey(row.slug);
       const before = listed.get(key);
       const heading = withAskFirst(row.heading as Heading, row.slug, groups);
-      listed.set(key, before ? { ...before, heading: stricterHeading(before.heading, heading) } : { title: row.title, description: row.description, heading });
+      listed.set(key, before ? { title: before.title, heading: stricterHeading(before.heading, heading) } : { title: row.title, heading });
     }
   }
   let noted = false;
@@ -510,12 +497,12 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
       const row = rows.get(key);
       if (row) return { slug, ...row };
       const known = listed.get(key);
-      if (known) return judged(slug, known.description, { slug, title: known.title, heading: known.heading, setting: heldChoice(toolkit, slug, known.heading, settings, groups) ?? settings[known.heading] });
+      if (known) return { slug, title: known.title, heading: known.heading, setting: heldChoice(toolkit, slug, known.heading, settings, groups) ?? settings[known.heading] };
       // Universe's own list knows it even when the saved list does not have it yet (a release's new action, before its list is saved)
       const ownAction = ownActionList(toolkit)?.find((action) => slugKey(action.slug) === key);
       if (ownAction) {
         const heading = withAskFirst(ownAction.heading, ownAction.slug, groups);
-        return judged(slug, null, { slug, title: ownAction.title, heading, setting: heldChoice(toolkit, ownAction.slug, heading, settings, groups) ?? settings[heading] });
+        return { slug, title: ownAction.title, heading, setting: heldChoice(toolkit, ownAction.slug, heading, settings, groups) ?? settings[heading] };
       }
       if (!noted) {
         noted = true;
@@ -523,7 +510,7 @@ export async function actionJudgeFor(botId: string, connectionId: string): Promi
       }
       // Sorted by its name, and held by the ask-first rule (D2) like any action of the App, so an action with no row is never looser
       const heading = withAskFirst(nameRule(slug) ?? 'deletesOrSends', slug, groups);
-      return judged(slug, null, { slug, title: slug, heading, setting: heldChoice(toolkit, slug, heading, settings, groups) ?? settings[heading] });
+      return { slug, title: slug, heading, setting: heldChoice(toolkit, slug, heading, settings, groups) ?? settings[heading] };
     },
   };
 }

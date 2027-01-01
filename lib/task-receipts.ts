@@ -14,6 +14,8 @@ import {
   jobActivityIdOf,
   outcomeOfActions,
   outcomeOfRuns,
+  paidFromCredit,
+  withUses,
   readActions,
   receiptLines,
   receiptLink,
@@ -200,6 +202,15 @@ const receiptLock = (tx: Tx, botId: string, taskKey: string) => tx.$executeRaw`S
 const runRecordsOf = (tx: Tx, task: Task) =>
   tx.instantRun.findMany({ where: { botId: task.botId, personId: task.personId, taskKey: task.taskKey }, select: { id: true, state: true, toolkit: true, reason: true, detail: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
 
+/** What a task came to: its Instant runs, and its paid uses of Apps added in Orbit that went through. */
+const viewOf = async (tx: Tx, task: Task) => {
+  const runs = await runRecordsOf(tx, task);
+  const uses = await tx.addedAppUse.findMany({ where: { botId: task.botId, personId: task.personId, taskKey: task.taskKey, state: { in: ['worked', 'charged'] } }, select: { id: true, entryKey: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+  if (uses.length === 0) return outcomeOfRuns(runs);
+  const names = new Map((await tx.appCatalogEntry.findMany({ where: { key: { in: uses.map((use) => use.entryKey) } }, select: { key: true, name: true } })).map((entry) => [entry.key, entry.name]));
+  return withUses(outcomeOfRuns(runs), uses.map((use): ReceiptAction => ({ run: use.id, label: names.get(use.entryKey) ?? use.entryKey, outcome: 'worked' })));
+};
+
 const leaseLapsed = (row: Pick<Row, 'leaseUntil'>, now: Date): boolean => row.leaseUntil !== null && row.leaseUntil.getTime() <= now.getTime();
 const isTerminal = (state: string): boolean => state === 'done' || state === 'refunded';
 const asActions = (actions: readonly ReceiptAction[]): Prisma.InputJsonValue => actions.map((action) => ({ run: action.run, label: action.label, outcome: action.outcome }));
@@ -240,8 +251,7 @@ export async function closeReceipt(
     if (!row || row.personId !== input.personId) return { ok: false, reason: 'not_found' };
     const id = activityIdOf(row.id);
     if (input.generation !== undefined && input.generation < row.generation) return { ok: true, id, state: row.state as ReceiptNow, generation: row.generation, stale: true };
-    const runs = await runRecordsOf(tx, input);
-    const view = outcomeOfRuns(runs);
+    const view = await viewOf(tx, input);
     if (isTerminal(row.state)) {
       // Ended already: the word changes nothing. Only a task whose run records say otherwise is put right: a run that landed after the word,
       // or one still going (then a newer turn is on it)
@@ -383,8 +393,7 @@ export async function settleReceipt(task: Task, now: Date = new Date(), unwatche
     await receiptLock(tx, task.botId, task.taskKey);
     const row = await tx.taskReceipt.findUnique({ where: { botId_taskKey: { botId: task.botId, taskKey: task.taskKey } } });
     if (!row || row.personId !== task.personId) return null;
-    const runs = await runRecordsOf(tx, task);
-    const view = outcomeOfRuns(runs);
+    const view = await viewOf(tx, task);
     const lapsed = leaseLapsed(row, now);
     if (view.open) {
       if (row.state === 'checking') return 'checking';
@@ -833,7 +842,7 @@ export async function activityFor(personId: string, limit: number = ACTIVITY_LIS
           (event.costMicros === null || event.costMicros > 0),
       ) ||
       // An App's charge is something taken however the computer ended: a Gmail that went out and was charged is never hidden behind a refunded computer. A price not known yet is not "nothing"
-      forHeader.some((event) => event.kind === 'app_use' && event.route === 'instant' && (instantTaken(event) === null || (instantTaken(event) ?? 0) > 0)) ||
+      forHeader.some((event) => paidFromCredit(event) && (instantTaken(event) === null || (instantTaken(event) ?? 0) > 0)) ||
       // A cost owed back and not acknowledged by the books is still on the person: it is not refunded until they say so
       (money?.pendingMicros ?? 0) > 0;
     // A receipt already stored as refunded does not hold either while something is still on the person: until it is given back it reads as done

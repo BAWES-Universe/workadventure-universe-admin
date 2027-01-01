@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { sweepInstant } from '@/lib/instant/sweep';
+import { sweepAddedUses } from '@/lib/added-apps/link';
 
 export const runtime = 'nodejs';
 
@@ -14,6 +15,8 @@ export const runtime = 'nodejs';
 export async function POST(request: NextRequest) {
   try {
     requireServiceToken(request);
+    // Uses of Apps added with Universe's key that were cut off are charged or given back too (lib/added-apps). Never in the way of the rest
+    await sweepAddedUses().catch((error) => Sentry.captureException(error, { tags: { area: 'added-apps' } }));
     return NextResponse.json(await sweepInstant());
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized: Invalid service token') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

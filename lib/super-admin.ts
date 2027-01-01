@@ -32,3 +32,11 @@ export function isSuperAdmin(email: string | null): boolean {
   return superAdminEmails.includes(normalizedEmail);
 }
 
+
+/** Every super admin's email, lower case. */
+export function superAdminEmails(): string[] {
+  return (process.env.SUPER_ADMINS ?? '')
+    .split(',')
+    .map((email) => email.trim().toLowerCase())
+    .filter((email) => email.length > 0);
+}

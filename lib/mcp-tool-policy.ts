@@ -1,13 +1,11 @@
 import { ensureKeyAppTools } from '@/lib/app-direct/policy';
-import { ensureAppActionTools, hasDuplicateActions, holdsAppActions, isAppActionsConnection, lockGrant } from '@/lib/app-actions/grant';
-import { changedLine, onlyReworded, owedCard, owesCard, visitorsUse, type Reopen } from '@/lib/tool-reopen';
-import { appSaysOf, keepOtherRows, TAP_CONNECTION_SELECT, viewOf, type ToolView } from '@/lib/app-actions/tap-facts';
-import { paysOrDeletes, type PayDeleteSetting, type Row } from '@/lib/app-actions/tap';
+import { ensureAppActionTools, hasDuplicateActions, holdsAppActions, lockGrant } from '@/lib/app-actions/grant';
 import { keepMovedTool, settleOwnAppTools, universeSortsTools } from '@/lib/app-own-tools';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { BotSettingsError } from '@/lib/bot-access-settings';
+import { offeredName, readActions } from '@/lib/added-apps/values';
 
 /**
  * What a bot may do with each tool of an MCP server (#738). Tools sit under four headings by what they do; each
@@ -72,9 +70,6 @@ export const catalogSchema = z
             title: z.string().max(1000).nullish(),
             description: z.string().max(100_000).nullish(),
             fingerprint: z.string().min(1).max(128),
-            /** What it does, apart from its wording (bot server `doesOf`), and its inputs' names. */
-            does: z.string().min(1).max(128).optional(),
-            inputs: z.array(z.object({ name: z.string().min(1).max(120), label: z.string().min(1).max(120) }).strict()).max(100).optional(),
             suggestedHeading: headingSchema.nullish(),
             suggestionSource: z.enum(SUGGESTION_SOURCES).nullish(),
           })
@@ -109,10 +104,6 @@ export const confirmSchema = z
     toolIds: z.array(z.string().min(1).max(100)).min(1).max(MAX_TOOLS_PER_SERVER).optional(),
     /** The policy revision the page showed: if the tools moved since, nothing is confirmed. */
     policyRevision: z.number().int().min(0).optional(),
-    /** A first choice on a list nobody checked: keep what it did (keptAsBefore), in the same write. */
-    asBefore: z.literal(true).optional(),
-    /** The other way (closeTools): the App's actions wait again, for the people who manage the Brick only. */
-    managersOnly: z.literal(true).optional(),
   })
   .strict();
 
@@ -122,8 +113,6 @@ export const serverSettingsSchema = z
     makesNew: settingSchema.optional(),
     changesThings: settingSchema.optional(),
     deletesOrSends: settingSchema.optional(),
-    /** "Pay or delete for good": Tap (`asksFirst`) or Never (`off`). There is no Right away. */
-    payDelete: z.enum(['asksFirst', 'off']).optional(),
   })
   .strict()
   .refine((body) => Object.keys(body).length > 0, { message: 'Nothing to change' });
@@ -163,31 +152,17 @@ export interface ToolJson {
   confirmedBy: { name: string | null } | null;
   confirmedAt: string | null;
   movedBy: { name: string | null } | null;
-  /** The tool's own choice over its heading's (Right away, Asks first or Off). Null follows the heading. A tap tool always has one. */
+  /** An App action's own choice over its heading's (Right away, Asks first or Off). Null follows the heading; always null on a bot's own server. */
   setting: Setting | null;
-  /** It pays or deletes for good (lib/app-actions/tap.ts): it only ever runs on a tap. */
-  tap?: true;
-  /** Which of the App page's five rows it shows under. */
-  row: Row;
-  /** Voice may not run it Right away (a first choice kept an older list's text as it was): choosing its row or itself lifts this. */
-  notByVoice?: true;
-  does: boolean;
-  /** Unconfirmed, and its owner confirms it by choosing Always (an App with a key on their own Brick). */
-  ownerConfirms?: true;
 }
 
 export interface ServerToolsJson {
-  takesDoes: true;
-  /** A card about closed actions is still owed: the bot server saves the list again so it can make it. */
-  reopenOwed?: true;
   serverId: string;
   kind: ServerKind;
   /** Not checked yet: an old server that works as it did. Not confirmed yet: tools wait. Confirmed: every tool is. */
   state: ToolsState;
   policyRevision: number;
   settings: Record<Heading, Setting>;
-  /** The "Pay or delete for good" row's own choice; null until someone picks one (each such tool then does what it did before, on a tap). */
-  payDelete: PayDeleteSetting | null;
   tools: ToolJson[];
   /** The server has more tools than are listed here (the bot server keeps the first 500). Plain text for people: "Showing the first 500 of N tools". */
   truncated: boolean;
@@ -208,8 +183,6 @@ const TOOL_SELECT = {
   confirmedBy: { select: { name: true } },
   movedBy: { select: { name: true } },
   setting: true,
-  settingByPerson: true,
-  doesFingerprint: true,
 } as const;
 
 type ToolRow = Prisma.BotMcpToolGetPayload<{ select: typeof TOOL_SELECT }>;
@@ -222,40 +195,29 @@ const SERVER_SELECT = {
   makeSetting: true,
   changeSetting: true,
   deleteSendSetting: true,
-  payDeleteSetting: true,
-  voiceHeldRows: true,
   policyRevision: true,
   toolsCut: true,
   toolsSeen: true,
   appActionsVersion: true,
-  connection: { select: TAP_CONNECTION_SELECT },
-  bot: { select: { roomId: true } },
+  connection: { select: { source: true, providerToolkit: true, catalogKey: true } },
 } as const;
 
 type ServerRow = Prisma.BotMcpServerGetPayload<{ select: typeof SERVER_SELECT }>;
 
-const toToolJson = (row: ToolRow, view: ToolView, voiceHeld: readonly string[], ownKeyApp: boolean): ToolJson => ({
+const toToolJson = (row: ToolRow): ToolJson => ({
   id: row.id,
   name: row.name,
   title: row.title,
   description: row.description,
   fingerprint: row.fingerprint,
-  suggestedHeading: view.suggestedHeading,
+  suggestedHeading: row.suggestedHeading as Heading | null,
   suggestionSource: row.suggestionSource as ToolJson['suggestionSource'],
-  heading: view.heading,
+  heading: row.heading as Heading | null,
   state: row.confirmedAt ? 'confirmed' : 'notConfirmedYet',
-  // Whether what it does is kept apart from its wording yet: the bot server saves the list again where it is not
-  does: !!row.doesFingerprint,
   confirmedBy: row.confirmedAt ? { name: row.confirmedBy?.name ?? null } : null,
   confirmedAt: row.confirmedAt ? row.confirmedAt.toISOString() : null,
   movedBy: row.movedBy ? { name: row.movedBy.name } : null,
-  setting: view.setting,
-  ...(view.tap ? { tap: true as const } : {}),
-  row: view.row,
-  // In a row held back from voice (confirmTools asBefore), and nobody chose this one by itself
-  ...(!view.tap && !row.settingByPerson && voiceHeld.includes(view.row) ? { notByVoice: true as const } : {}),
-  // A request of an App with a key that nobody here tried, on the person's own Brick: choosing Always confirms it
-  ...(ownKeyApp && !view.tap && !row.confirmedAt ? { ownerConfirms: true as const } : {}),
+  setting: (row.setting as Setting | null) ?? null,
 });
 
 const kindOf = (server: Pick<ServerRow, 'connection' | 'appActionsVersion'>): ServerKind => (holdsAppActions(server) ? 'appActions' : 'tools');
@@ -288,24 +250,30 @@ async function loadServer(db: Prisma.TransactionClient | typeof prisma, botId: s
 async function describe(db: Prisma.TransactionClient, serverId: string): Promise<ServerToolsJson> {
   const server = await db.botMcpServer.findUniqueOrThrow({ where: { id: serverId }, select: SERVER_SELECT });
   const rows = await db.botMcpTool.findMany({ where: { serverId }, select: TOOL_SELECT, orderBy: [{ name: 'asc' }] });
-  const settings = settingsOf(server);
-  const payDelete = server.payDeleteSetting as PayDeleteSetting | null;
-  const says = await appSaysOf(db, server);
-  const ownKeyApp = server.bot?.roomId === null && server.connection?.kind === 'direct';
-  const tools = rows.map((row) => toToolJson(row, viewOf(row, settings, payDelete, says(row)), server.voiceHeldRows, ownKeyApp));
+  const tools = await paidAsksFirst(db, server, rows.map(toToolJson));
   return {
     serverId,
     kind: kindOf(server),
-    takesDoes: true,
-    ...((await owesCard(db, serverId)) ? { reopenOwed: true as const } : {}),
     state: toolsState(server.legacyText, tools),
     policyRevision: server.policyRevision,
-    settings,
-    payDelete,
+    settings: settingsOf(server),
     tools,
     truncated: server.toolsCut,
     totalSeen: server.toolsCut ? server.toolsSeen : null,
   };
+}
+
+/**
+ * A paid action of an App Universe pays for (lib/added-apps) asks first whatever its heading is set to, unless the heading is Off: it
+ * spends the person's credit, so it is never run just because actions like it may.
+ */
+async function paidAsksFirst(db: Prisma.TransactionClient, server: ServerRow, tools: ToolJson[]): Promise<ToolJson[]> {
+  if (server.connection?.source !== 'universe' || !server.connection.catalogKey) return tools;
+  const key = server.connection.catalogKey;
+  const entry = await db.appCatalogEntry.findUnique({ where: { key }, select: { actions: true } });
+  const paid = new Set(readActions(entry?.actions).flatMap((action) => (action.priceMicros > 0 ? [offeredName(key, action.name)] : [])));
+  const settings = settingsOf(server);
+  return tools.map((tool) => (paid.has(tool.name) ? { ...tool, setting: settings[tool.heading ?? 'deletesOrSends'] === 'off' ? 'off' : 'asksFirst' } : tool));
 }
 
 /** A server and its tools read outside a write: one snapshot, so a grant brought over in between is never half seen. */
@@ -313,8 +281,6 @@ const describeNow = (serverId: string): Promise<ServerToolsJson> =>
   prisma.$transaction((tx) => describe(tx, serverId), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
 const bump = { policyRevision: { increment: 1 } } as const;
-/** An action's own choice that a changed action does not keep: Right away, and an Ask that nobody chose. */
-const ASKS_LESS = { OR: [{ setting: 'rightAway' }, { setting: 'asksFirst', settingByPerson: false }] };
 /**
  * A write that holds a grant may wait for it behind one that is bringing the grant over (which itself may wait for the App's list
  * while a read of the provider saves it): more time than the default five seconds, the same as that write allows.
@@ -354,8 +320,6 @@ export interface CatalogResult extends ServerToolsJson {
   changed: string[];
   /** Tools the server no longer offers. */
   removed: string[];
-  /** Actions visitors used that closed: who to ask to open them again (lib/tool-reopen.ts). */
-  reopen?: Reopen;
 }
 
 /**
@@ -366,7 +330,7 @@ export interface CatalogResult extends ServerToolsJson {
  * list is cut; a bot server that does not say leaves it "not cut".
  */
 export async function syncCatalog(botId: string, serverId: string, body: z.infer<typeof catalogSchema>): Promise<CatalogResult> {
-  const saved = await prisma.$transaction(async (tx): Promise<CatalogResult> => {
+  return prisma.$transaction(async (tx) => {
     // Held first: a grant brought over to App actions at the same moment is either wholly before this list or wholly after it (Universe
     // settling a person's own App on a read, lib/app-own-tools.ts, holds the same grant)
     await lockGrant(tx, serverId);
@@ -376,9 +340,8 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
     if (kindOf(server) === 'appActions') return { ...(await describe(tx, serverId)), added: [], changed: [], removed: [] };
     const existing = await tx.botMcpTool.findMany({
       where: { serverId },
-      select: { id: true, name: true, title: true, description: true, fingerprint: true, doesFingerprint: true, inputNames: true, setting: true, confirmedAt: true, confirmedById: true, heading: true, personHeading: true, movedById: true, suggestedHeading: true, suggestionSource: true },
+      select: { id: true, name: true, fingerprint: true, confirmedAt: true, confirmedById: true, heading: true, personHeading: true, movedById: true, suggestedHeading: true, suggestionSource: true },
     });
-    const forVisitors = !server.legacyText && !!server.bot?.roomId && (await visitorsUse(tx, botId, serverId));
     const byName = new Map(existing.map((tool) => [tool.name, tool]));
     // On the person's own App a tool Universe confirmed (no person) keeps following the bot server's suggestion, so it is sorted again when a
     // suggestion comes later (lib/app-own-tools.ts); one a person confirmed or moved keeps what they decided
@@ -395,25 +358,9 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       };
       const suggestion = { suggestedHeading: tool.suggestedHeading ?? null, suggestionSource: tool.suggestionSource ?? null };
       const before = byName.get(tool.name);
-      const doing = tool.does ? { doesFingerprint: tool.does, inputNames: (tool.inputs ?? []).map((input) => input.name) } : {};
       if (!before) {
-        await tx.botMcpTool.create({ data: { serverId, name: tool.name, fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing } });
+        await tx.botMcpTool.create({ data: { serverId, name: tool.name, fingerprint: tool.fingerprint, ...shown, ...suggestion } });
         added.push(tool.name);
-        continue;
-      }
-      const onlyWords = before.fingerprint !== tool.fingerprint && onlyReworded(before, tool);
-      // A change that closes it, on an action visitors could use: marked until the person who opened it has been shown the card
-      const closes = before.fingerprint !== tool.fingerprint && !onlyWords && forVisitors && !universeSorts && !!before.confirmedById && !!before.heading && before.setting !== 'off' && settingsOf(server)[before.heading as Heading] !== 'off';
-      const mark = closes
-        ? { reopenHeading: before.heading, reopenNote: changedLine(before, tool), reopenById: before.confirmedById }
-        : // Still closed and changed again: still owed. Changed while open, nobody lost it
-          before.confirmedAt
-          ? { reopenHeading: null, reopenNote: null, reopenById: null }
-          : {};
-      if (onlyWords) {
-        // New words for the same thing: what was confirmed and chosen stays. Cards that waited still close, by the revision
-        await tx.botMcpTool.update({ where: { id: before.id }, data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing } });
-        reworded = true;
       } else if (before.fingerprint !== tool.fingerprint && universeSorts && !server.legacyText && (before.movedById || before.confirmedById) && before.heading) {
         // On a person's own App a tool they moved or confirmed sits, once it changed, under the stricter of their own heading and the rule
         // for the new version, confirmed by Universe (lib/app-own-tools.ts). Their own heading is kept apart, so what they decided is never
@@ -421,17 +368,14 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
         const personHeading = (before.personHeading ?? before.heading) as Heading;
         await tx.botMcpTool.update({
           where: { id: before.id },
-          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing, personHeading, movedById: before.movedById ?? before.confirmedById, heading: keepMovedTool(tool.name, personHeading, suggestion.suggestedHeading as Heading | null, settingsOf(server)), confirmedById: null, confirmedAt: new Date() },
+          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, personHeading, movedById: before.movedById ?? before.confirmedById, heading: keepMovedTool(tool.name, personHeading, suggestion.suggestedHeading as Heading | null, settingsOf(server)), confirmedById: null, confirmedAt: new Date() },
         });
-        await tx.botMcpTool.updateMany({ where: { id: before.id, ...ASKS_LESS }, data: { setting: null, settingByPerson: false } });
         reworded = true;
       } else if (before.fingerprint !== tool.fingerprint) {
         await tx.botMcpTool.update({
           where: { id: before.id },
-          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing, ...mark, heading: null, personHeading: null, movedById: null, confirmedById: null, confirmedAt: null },
+          data: { fingerprint: tool.fingerprint, ...shown, ...suggestion, heading: null, personHeading: null, movedById: null, confirmedById: null, confirmedAt: null },
         });
-        // Its own choice was made for the tool as it was: only what asks no less than its heading stays (Off, a person's own Ask)
-        await tx.botMcpTool.updateMany({ where: { id: before.id, ...ASKS_LESS }, data: { setting: null, settingByPerson: false } });
         reworded = true;
         if (before.confirmedAt || before.heading) changed.push(tool.name);
       } else {
@@ -445,8 +389,7 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
         // nobody): its heading is worked out again from their own heading when this write settles (lib/app-own-tools.ts keepMovedTool)
         const keptForPerson = universeSorts && !!before.movedById && !before.confirmedById && !!before.confirmedAt;
         const follows = !before.confirmedAt || keptForPerson || (universeSorts && !before.confirmedById && !before.movedById);
-        // The same fingerprint: what it does is the same too, so a row without that second one gets it now
-        await tx.botMcpTool.update({ where: { id: before.id }, data: { ...shown, ...(follows ? suggestion : {}), ...doing } });
+        await tx.botMcpTool.update({ where: { id: before.id }, data: follows ? { ...shown, ...suggestion } : shown });
       }
     }
 
@@ -471,16 +414,14 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
     await settleOwnAppTools(serverId, tx);
     return { ...(await describe(tx, serverId)), added, changed, removed: removed.map((tool) => tool.name) };
   }, GRANT_WRITE);
-  const reopen = await owedCard(botId, serverId);
-  return reopen ? { ...saved, reopen } : saved;
 }
 
 export const APP_ACTIONS_DONT_MOVE = 'An App’s actions stay under their heading. Give this one its own choice instead';
 
 /**
- * One tool's own choice over its heading's (Right away, Asks first or Off), or null to follow the heading again: an App action, or a tool
- * of a bot's own server (the App page's "Choose one by one"). A tool that pays or deletes for good never takes Right away: it is Tap.
- * The policy revision goes up when it changes, so a card or a remembered approval made under the older choice can be told apart.
+ * An App action's own choice over its heading's (Right away, Asks first or Off), or null to follow the heading again. Only on a
+ * ready-made App's grant (409 on a bot's own server). The policy revision goes up when it changes, so a card or a remembered approval
+ * made under the older choice can be told apart.
  */
 export async function setToolSetting(botId: string, serverId: string, toolId: string, setting: Setting | null): Promise<ServerToolsJson> {
   const before = await loadServer(prisma, botId, serverId);
@@ -490,16 +431,13 @@ export async function setToolSetting(botId: string, serverId: string, toolId: st
   return prisma.$transaction(async (tx) => {
     await lockGrant(tx, serverId);
     const server = await loadServer(tx, botId, serverId);
-    // A ready-made App's grant not brought over to its actions yet still holds the provider's own tools: none of them takes a choice
-    if (kindOf(server) !== 'appActions' && isAppActionsConnection(server.connection)) throw new BotSettingsError(409, 'Only an App’s actions take their own choice');
-    const tool = await tx.botMcpTool.findUnique({ where: { id: toolId }, select: { ...TOOL_SELECT, serverId: true } });
+    if (kindOf(server) !== 'appActions') throw new BotSettingsError(409, 'Only an App’s actions take their own choice');
+    const tool = await tx.botMcpTool.findUnique({ where: { id: toolId }, select: { serverId: true, setting: true, settingByPerson: true } });
     if (!tool || tool.serverId !== serverId) throw new BotSettingsError(404, 'Tool not found');
-    const tap = setting === 'rightAway' && paysOrDeletes({ name: tool.name, description: tool.description, ...(await appSaysOf(tx, server))(tool) });
-    const chosen = tap ? 'asksFirst' : setting;
     // Marked as the person's, even when it is the choice Universe started the action on: from now on it is theirs and never moves
-    const byPerson = chosen !== null;
-    if ((tool.setting ?? null) !== chosen || tool.settingByPerson !== byPerson) {
-      await tx.botMcpTool.update({ where: { id: toolId }, data: { setting: chosen, settingByPerson: byPerson } });
+    const byPerson = setting !== null;
+    if ((tool.setting ?? null) !== setting || tool.settingByPerson !== byPerson) {
+      await tx.botMcpTool.update({ where: { id: toolId }, data: { setting, settingByPerson: byPerson } });
       await tx.botMcpServer.update({ where: { id: serverId }, data: bump });
     }
     return describe(tx, serverId);
@@ -540,19 +478,6 @@ export async function moveTool(botId: string, serverId: string, toolId: string, 
 }
 
 /**
- * What a list nobody checked did, written down as it is checked: everything Right away, a Never on paying or deleting kept, and
- * changing and sending held back from voice, which could not use the list before.
- */
-const keptAsBefore = (server: Pick<ServerRow, 'deleteSendSetting' | 'payDeleteSetting'>) => ({
-  lookUpSetting: 'rightAway',
-  makeSetting: 'rightAway',
-  changeSetting: 'rightAway',
-  deleteSendSetting: 'rightAway',
-  ...(server.deleteSendSetting === 'off' && server.payDeleteSetting === null ? { payDeleteSetting: 'off' } : {}),
-  voiceHeldRows: ['changesThings', 'sendOrPost'],
-});
-
-/**
  * Confirm tools: all of the server's, or the ones listed. Each takes the heading someone chose, or else the one that
  * was suggested. A tool with neither can't be confirmed, and then nothing is. When every tool is confirmed, a server
  * that was Not checked yet is checked. When the caller names the policy revision its page showed and the server's has
@@ -564,7 +489,6 @@ export async function confirmTools(
   personId: string,
   toolIds?: string[],
   seenRevision?: number,
-  asBefore?: boolean,
 ): Promise<ServerToolsJson> {
   return prisma.$transaction(async (tx) => {
     await lockGrant(tx, serverId);
@@ -603,57 +527,25 @@ export async function confirmTools(
       // suggestion changed) has moved the revision, and then nothing is confirmed
       const settled = await tx.botMcpServer.updateMany({
         where: { id: serverId, policyRevision: server.policyRevision },
-        data: { ...bump, ...(checked ? { legacyText: false } : {}), ...(checked && asBefore ? keptAsBefore(server) : {}) },
+        data: { ...bump, ...(checked ? { legacyText: false } : {}) },
       });
       if (settled.count === 0) throw new BotSettingsError(409, TOOL_CHANGED);
-      if (checked && asBefore) await settleOwnAppTools(serverId, tx);
     }
     return describe(tx, serverId);
   }, GRANT_WRITE);
 }
 
-/**
- * "People who manage {Brick}": every confirmed action of a room Brick's App waits again, so visitors no longer use it. Headings and
- * choices stay, so opening it again brings them back.
- */
-export async function closeTools(botId: string, serverId: string, seenRevision?: number): Promise<ServerToolsJson> {
-  return prisma.$transaction(async (tx) => {
-    await lockGrant(tx, serverId);
-    const server = await loadServer(tx, botId, serverId);
-    if (kindOf(server) === 'appActions' || !server.bot?.roomId || server.legacyText) throw new BotSettingsError(409, 'This App can’t be kept to the people who manage the Brick here');
-    if (seenRevision !== undefined && seenRevision !== server.policyRevision) throw new BotSettingsError(409, TOOL_CHANGED);
-    const closed = await tx.botMcpTool.updateMany({ where: { serverId, confirmedAt: { not: null } }, data: { confirmedAt: null, confirmedById: null } });
-    // Nobody is asked to open again what a person has just closed
-    await tx.botMcpTool.updateMany({ where: { serverId, reopenHeading: { not: null } }, data: { reopenHeading: null, reopenNote: null, reopenById: null } });
-    if (closed.count > 0) await tx.botMcpServer.update({ where: { id: serverId }, data: bump });
-    return describe(tx, serverId);
-  }, GRANT_WRITE);
-}
-
-/**
- * Set what a bot does under each heading on one server. Only what is named changes. With `rows` (the App page, which shows Send or post
- * and Pay or delete for good apart) a row's choice moves only its own row's tools. Without it (an older page, which shows one heading
- * for both) it moves them all as before, except that it never turns a Never on paying or deleting back on.
- */
-export async function saveServerSettings(botId: string, serverId: string, body: z.infer<typeof serverSettingsSchema>, options: { rows?: boolean } = {}): Promise<ServerToolsJson> {
+/** Set what a bot does under each heading on one server. Only the headings named change. */
+export async function saveServerSettings(botId: string, serverId: string, body: z.infer<typeof serverSettingsSchema>): Promise<ServerToolsJson> {
   return prisma.$transaction(async (tx) => {
     await lockGrant(tx, serverId);
     const server = await loadServer(tx, botId, serverId);
     const current = settingsOf(server);
-    const payDelete = server.payDeleteSetting as PayDeleteSetting | null;
-    const rows = options.rows === true || body.payDelete !== undefined;
-    const next = { ...current };
-    const data: Record<string, string | string[]> = {};
-    // Choosing a row, even the choice it already has, is the owner deciding about voice too
-    const held = server.voiceHeldRows.filter((row) => !(row === 'changesThings' && body.changesThings !== undefined) && !(row === 'sendOrPost' && body.deletesOrSends !== undefined));
-    if (held.length !== server.voiceHeldRows.length) data.voiceHeldRows = held;
+    const data: Record<string, string> = {};
     for (const heading of HEADINGS) {
       const value = body[heading];
-      if (value !== undefined && value !== current[heading]) data[SETTING_COLUMN[heading]] = next[heading] = value;
+      if (value !== undefined && value !== current[heading]) data[SETTING_COLUMN[heading]] = value;
     }
-    let nextRow = body.payDelete ?? (!rows && body.deletesOrSends === 'off' && payDelete !== null ? 'off' : payDelete);
-    if (rows) nextRow = await keepOtherRows(tx, serverId, { settings: current, payDelete }, { settings: next, payDelete: nextRow }, { payDelete: body.payDelete !== undefined, changesThings: body.changesThings !== undefined });
-    if (nextRow !== null && nextRow !== payDelete) data.payDeleteSetting = nextRow;
     if (Object.keys(data).length > 0) {
       await tx.botMcpServer.update({ where: { id: serverId }, data: { ...data, ...bump } });
       // On a person's own App a tool they moved that Universe keeps for them is placed again by the new settings (an Off stays off)

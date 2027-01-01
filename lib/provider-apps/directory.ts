@@ -5,6 +5,7 @@ import { GROUPS } from '@/lib/provider-apps/groups';
 import { closeNames, likeEscape, queryWords } from '@/lib/provider-apps/search';
 import { effectiveConnect, type Connect } from '@/lib/provider-apps/values';
 import { ensureProviderApps, forgetAfterRefresh } from '@/lib/provider-apps/refresh';
+import { ownSignInKeys, ownSignInWords, ownSignIns, theirConnection, type OwnSignIn } from '@/lib/app-own-sign-in-read';
 
 /**
  * What a person sees of the Apps: one directory of every App on the provider's list (cached in `provider_apps`), searched, grouped and
@@ -31,6 +32,8 @@ export interface DirectoryApp {
   actions: number;
   connectionId: string | null;
   asked: boolean;
+  /** Only while the App signs people in on its own (lib/app-own-sign-in.ts): where the sign-in connects, and whether that address is secure. */
+  ownSignIn?: { host: string; secure: boolean };
 }
 
 interface Row {
@@ -49,29 +52,49 @@ export const logoPath = (key: string): string => `/api/me/apps/logo/${encodeURIC
 
 const disabledKeys = (overrides: Map<string, AppOverride>): string[] => [...overrides].filter(([, override]) => override.enabled === false).map(([key]) => key);
 
+/** What a person has of these Apps: their connection of each, what they asked for, and which of them have their own sign-in. */
+export interface Theirs {
+  connections: Map<string, string>;
+  asked: Set<string>;
+  own: Map<string, OwnSignIn>;
+}
+
 /** What the card of an App shows, with what a super admin changed (the name, a sign-in setup of their own) laid over it. */
-function present(row: Row, overrides: Map<string, AppOverride>, mine: { connections: Map<string, string>; asked: Set<string> }): DirectoryApp {
+function present(row: Row, overrides: Map<string, AppOverride>, mine: Theirs): DirectoryApp {
   const override = overrides.get(row.key);
+  const ownSignIn = ownSignInWords(mine.own.get(row.key));
   return {
     key: row.key,
     name: override?.name ?? row.name,
     blurb: row.blurb,
     groups: row.groups,
-    connect: effectiveConnect(row.connect, !!override?.authConfigId),
+    connect: ownSignIn ? 'signIn' : effectiveConnect(row.connect, !!override?.authConfigId),
     logo: row.logo_url ? logoPath(row.key) : null,
     actions: row.actions_count,
     connectionId: mine.connections.get(row.key) ?? null,
     asked: mine.asked.has(row.key),
+    ...(ownSignIn ? { ownSignIn } : {}),
   };
 }
 
-async function mineFor(ownerId: string, keys: readonly string[]) {
-  if (keys.length === 0) return { connections: new Map<string, string>(), asked: new Set<string>() };
-  const [connections, asks] = await Promise.all([
-    prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { in: [...keys] } }, select: { id: true, providerToolkit: true } }),
+export async function mineFor(ownerId: string, keys: readonly string[]): Promise<Theirs> {
+  if (keys.length === 0) return { connections: new Map(), asked: new Set(), own: new Map() };
+  const own = await ownSignIns(keys);
+  const [readyMade, ownMade, asks] = await Promise.all([
+    prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { in: [...keys] } } }),
+    own.size > 0 ? prisma.appConnection.findMany({ where: { ownerId, catalogKey: { in: [...own.keys()] } } }) : Promise.resolve([]),
     prisma.appSetupAsk.findMany({ where: { personId: ownerId, appKey: { in: [...keys] } }, select: { appKey: true } }),
   ]);
-  return { connections: new Map(connections.flatMap((row) => (row.providerToolkit ? [[row.providerToolkit, row.id] as const] : []))), asked: new Set(asks.map((row) => row.appKey)) };
+  const byToolkit = new Map(readyMade.map((row) => [row.providerToolkit as string, row]));
+  const byKey = new Map(ownMade.map((row) => [row.catalogKey as string, row]));
+  const connections = new Map<string, string>();
+  for (const key of keys) {
+    const theirs = theirConnection(own.get(key), byToolkit.get(key), byKey.get(key));
+    if (theirs) connections.set(key, theirs.id);
+    // A ready-made sign-in they finished stays theirs, lost or not: connecting goes that way again, so nothing is said of the App's own
+    if (byToolkit.get(key)?.providerConfirmedAt) own.delete(key);
+  }
+  return { connections, asked: new Set(asks.map((row) => row.appKey)), own };
 }
 
 let namesKept: { at: number; names: { key: string; nameKey: string; groups: string[] }[] } | null = null;
@@ -135,7 +158,7 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
   if (off.length > 0) base.push(Prisma.sql`p."key" <> ALL(${off}::text[])`);
   if (query.group) base.push(Prisma.sql`${query.group} = ANY(p."groups")`);
   if (query.skipSetup) {
-    const withSetup = [...overrides].filter(([, override]) => override.authConfigId).map(([key]) => key);
+    const withSetup = [...[...overrides].filter(([, override]) => override.authConfigId).map(([key]) => key), ...(await ownSignInKeys())];
     base.push(Prisma.sql`(p."connect" <> 'setup' OR p."key" = ANY(${withSetup}::text[]))`);
   }
 
@@ -177,10 +200,10 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
 }
 
 /** The first Apps of a search (or the most connected, with none): for a short offer in chat. Apps that need a setup are left out. Names carry what a super admin changed. */
-export async function topApps(q: string, limit: number): Promise<{ key: string; name: string }[]> {
+export async function topApps(q: string, limit: number, options: { withSetup?: boolean } = {}): Promise<{ key: string; name: string }[]> {
   await ensureProviderApps(25_000);
   const overrides = await readOverrides();
-  const { rows } = await searchRows({ q, offset: 0, limit, skipSetup: true }, overrides);
+  const { rows } = await searchRows({ q, offset: 0, limit, skipSetup: !options.withSetup }, overrides);
   return rows
     .map((row) => ({ key: row.key, name: overrides.get(row.key)?.name ?? row.name }));
 }
@@ -212,12 +235,15 @@ export async function directoryGroups(ownerId: string): Promise<{ total: number;
  * The short list older game clients ask for: Apps that connect with one tap or with nothing (and ones a super admin gave a sign-in setup of
  * their own), plus every App the person has connected themselves whatever its way in. Apps a super admin turned off are left out, and an
  * App a super admin added by hand (the provider does not list it) is there under the name given.
+ * An App with its own sign-in on is left out until they have finished a ready-made sign-in of it: this list connects with one tap, and where
+ * the App's own sign-in goes is said on the App's own page first.
  */
 export async function connectableForPerson(ownerId: string): Promise<{ key: string; name: string; connectionId: string | null }[]> {
   await ensureProviderApps(25_000);
   const overrides = await readOverrides();
   const withSetup = [...overrides].filter(([, override]) => override.authConfigId && override.enabled !== false).map(([key]) => key);
-  const mineRows = await prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { not: null } }, select: { id: true, providerToolkit: true } });
+  const mineRows = await prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { not: null } }, select: { id: true, providerToolkit: true, providerConfirmedAt: true } });
+  const signedInReadyMade = new Set(mineRows.flatMap((row) => (row.providerToolkit && row.providerConfirmedAt ? [row.providerToolkit] : [])));
   const connections = new Map(mineRows.flatMap((row) => (row.providerToolkit ? [[row.providerToolkit, row.id] as const] : [])));
   const own = [...connections.keys()];
   const rows = await prisma.providerApp.findMany({
@@ -229,10 +255,12 @@ export async function connectableForPerson(ownerId: string): Promise<{ key: stri
   // (not an App the provider lists: one it lists and that is left out above, such as one that needs a setup that is not done, stays left out)
   const listed = new Set((await prisma.providerApp.findMany({ where: { key: { in: [...overrides.keys()] } }, select: { key: true } })).map((row) => row.key));
   for (const [key, override] of overrides) if (override.name && !found.has(key) && !listed.has(key) && (override.enabled ?? true)) found.set(key, override.name);
+  const ownOn = new Set(await ownSignInKeys());
   const apps: { key: string; name: string; connectionId: string | null }[] = [];
   for (const [key, listedName] of found) {
     const override = overrides.get(key);
     if (override?.enabled === false) continue;
+    if (ownOn.has(key) && !signedInReadyMade.has(key)) continue;
     apps.push({ key, name: override?.name ?? listedName, connectionId: connections.get(key) ?? null });
   }
   return apps.sort((a, b) => a.name.localeCompare(b.name));

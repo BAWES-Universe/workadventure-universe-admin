@@ -1,7 +1,6 @@
 import { prisma } from '@/lib/db';
 import { settingsOf } from '@/lib/mcp-tool-policy';
 import { actionJudgeFor } from '@/lib/app-actions/grant';
-import { paysOrDeletes } from '@/lib/app-actions/tap';
 
 /**
  * A code job's reads are App tools Orbit runs for the Brick, so they must pass the same gate the bot server puts in front of every tool
@@ -32,7 +31,7 @@ export async function firstReadNotAllowed(botId: string, connectionId: string | 
   const byName = new Map(server.tools.map((tool) => [tool.name.toUpperCase(), tool]));
   for (const name of tools) {
     const tool = byName.get(name.toUpperCase());
-    if (!tool || !tool.confirmedAt || tool.heading !== 'looksUp' || paysOrDeletes({ name })) return name;
+    if (!tool || !tool.confirmedAt || tool.heading !== 'looksUp') return name;
   }
   return null;
 }

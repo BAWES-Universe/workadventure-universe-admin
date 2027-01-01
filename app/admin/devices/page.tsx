@@ -91,6 +91,11 @@ export default function DevicesPage() {
       {list?.devices.map((device) => (
         <DeviceCard key={device.id} device={device} bricks={list.bricks} act={act} stale={failed} />
       ))}
+      {list?.erasing?.map((device) => (
+        <p key={device.id} className={styles.hint}>
+          {device.name}: Disconnected. Its apps are erased the next time it goes online.
+        </p>
+      ))}
     </div>
   );
 }
