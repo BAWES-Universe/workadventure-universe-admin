@@ -12,6 +12,7 @@ import {
   encoded,
   fallbackFor,
   firstWords,
+  heldStill,
   previewKey,
   selected,
   typeset,
@@ -278,32 +279,17 @@ describe('the picture of a page', () => {
     await expect(renderStill('http://pictures', subject, true, fakeFiles)).rejects.toThrow('too late');
   });
   describe('what the service waits for', () => {
-    /** The expression as the service evaluates it, in a page at this address. */
-    function page(address: string) {
+    /** A page at this address as the service runs it: our script, then the page's own, and the expression asked for now and then. */
+    function page(address: string, kind: 'app' | 'page' = 'app', retry = false) {
       const { protocol, pathname } = new URL(address);
       let now = 0;
-      const drawn: string[] = [];
-      const resized: (() => void)[] = [];
-      // As a browser does: a frame has a number above zero, can be taken back, and comes after the one that asked for it
-      const waiting = new Map<number, () => string>();
-      let last = 0;
-      const window = {
-        requestAnimationFrame: (draw: () => string): number => {
-          waiting.set(++last, draw);
-          return last;
-        },
-        cancelAnimationFrame: (frame: number): void => void waiting.delete(frame),
+      let frames: ((at: number) => void)[] = [];
+      const resized: ((event: { stopImmediatePropagation: () => void }) => void)[] = [];
+      const window: Record<string, unknown> & { requestAnimationFrame: (draw: (at: number) => void) => number; cancelAnimationFrame: (frame: number) => void } = {
+        requestAnimationFrame: (draw) => frames.push(draw),
+        cancelAnimationFrame: () => {},
       };
-      let drawing = false;
-      const flush = () => {
-        if (drawing) return;
-        drawing = true;
-        for (const [frame, draw] of waiting) {
-          waiting.delete(frame);
-          drawn.push(draw());
-        }
-        drawing = false;
-      };
+      const size = { innerWidth: 780, innerHeight: 437, devicePixelRatio: 1 };
       const context = {
         window,
         location: { protocol, pathname },
@@ -312,78 +298,139 @@ describe('the picture of a page', () => {
         MutationObserver: class {
           observe() {}
         },
-        addEventListener: (_: string, then: () => void) => resized.push(then),
+        ResizeObserver: class {},
+        setTimeout: () => {},
+        addEventListener: (_: string, then: (typeof resized)[number]) => resized.push(then),
+        ...size,
       };
-      return {
+      runInNewContext(heldStill(kind, retry), context);
+      const drawn: string[] = [];
+      const shown = {
         drawn,
-        ready: (at: number, kind: 'app' | 'page' = 'app') => {
+        window: window as typeof window & { ResizeObserver: new (then: () => void) => unknown },
+        ready: (at = now) => {
           now = at;
-          return runInNewContext(captureSettings(kind, 'card', false).waitForExpression, context);
+          return runInNewContext(captureSettings(kind, 'card', retry).waitForExpression, context);
         },
-        ask: (draw: () => string) => {
-          const frame = window.requestAnimationFrame(draw);
-          flush();
-          return frame;
+        ask: (name: string, then = () => {}) =>
+          window.requestAnimationFrame(() => {
+            drawn.push(name);
+            then();
+          }),
+        /** A scene that draws without end, each frame taking this long. */
+        loop: (takes: number) => {
+          const draw = () => {
+            now += takes;
+            drawn.push('scene');
+            window.requestAnimationFrame(draw);
+          };
+          window.requestAnimationFrame(draw);
         },
-        cancel: (frame: number) => window.cancelAnimationFrame(frame),
-        /** What else the page does at a resize comes before the frames it lets go. */
-        resize: (meanwhile = () => {}) => {
-          resized.forEach((then) => then());
-          meanwhile();
-          flush();
+        listen: (then: () => void) => resized.push(then),
+        /** The browser's next frames. */
+        pass: (count = 1) => {
+          for (; count; count--) {
+            const these = frames;
+            frames = [];
+            these.forEach((draw) => draw(now));
+          }
+        },
+        resize: (width = 640) => {
+          context.innerWidth = width;
+          let heard = true;
+          for (const then of resized) if (heard) then({ stopImmediatePropagation: () => (heard = false) });
         },
       };
+      return shown;
     }
     // Gotenberg 8 puts the page it is sent under a random name, whatever it was called
     const RENAMED = 'file:///tmp/b86ccbf3-a6b3-4fef-a1fa-7dded1d446ce/723748f6-aa94-40bb-83c8-d09971b5502a/02e81c0f-6065-4b1f-89c8-816f096ba585.html';
     it('is ready under the random name the service gives the page, once its wait is over', () => {
       for (const kind of ['app', 'page'] as const) {
-        const shown = page(RENAMED);
-        expect(shown.ready(100, kind)).toBe(false);
-        expect(shown.ready(9000, kind)).toBe(true);
+        const shown = page(RENAMED, kind);
+        expect(shown.ready(100)).toBe(false);
+        expect(shown.ready(9000)).toBe(true);
       }
     });
     it('is never ready for a page that sent itself somewhere else', () => {
       for (const address of ['https://example.test/index.html', 'file:///etc/passwd', 'file:///tmp/x/tea.png']) expect(page(address).ready(9000)).toBe(false);
     });
-    it('lets a scene draw until then, and after that only once for each time the picture is resized', () => {
+    it('lets a light scene move until then, then not at all, and at the resize for two frames', () => {
       const shown = page(RENAMED);
-      shown.ready(0);
-      shown.ask(() => 'early');
-      shown.ready(2600);
-      shown.ask(() => 'late');
-      expect(shown.drawn).toEqual(['early']);
+      shown.loop(100);
+      shown.pass(60);
+      expect(shown.drawn).toHaveLength(25);
+      expect(shown.ready()).toBe(true);
       shown.resize();
-      shown.resize();
-      expect(shown.drawn).toEqual(['early', 'late']);
-      shown.ask(() => 'later');
-      shown.resize();
-      expect(shown.drawn).toEqual(['early', 'late', 'later']);
+      shown.pass(60);
+      expect(shown.drawn).toHaveLength(27);
     });
-    it('lets a redraw that takes two frames finish after a resize, and nothing further', () => {
+    it('draws a heavy scene only as often as its picture needs, on the last try too', () => {
+      for (const retry of [false, true]) {
+        const shown = page(RENAMED, 'app', retry);
+        shown.loop(3000);
+        shown.pass(20);
+        expect(shown.drawn).toHaveLength(retry ? 2 : 1);
+        expect(shown.ready()).toBe(true);
+        shown.resize();
+        shown.pass(20);
+        // The service sends the same resize twice: the page would empty and draw everything again for nothing
+        const emptied = jest.fn();
+        shown.listen(emptied);
+        shown.resize();
+        shown.pass(20);
+        expect(emptied).not.toHaveBeenCalled();
+        expect(shown.drawn).toHaveLength(retry ? 3 : 2);
+      }
+    });
+    it('gives a heavy scene its second frame when the first may have come before the canvas was emptied', () => {
+      const late = (prepare: (shown: ReturnType<typeof page>) => void) => {
+        const shown = page(RENAMED, 'app', true);
+        prepare(shown);
+        shown.loop(3000);
+        shown.pass(20);
+        const before = shown.drawn.length;
+        shown.resize();
+        shown.pass(20);
+        return shown.drawn.length - before;
+      };
+      expect(late(() => {})).toBe(1);
+      expect(late((shown) => new shown.window.ResizeObserver(() => {}))).toBe(2);
+      expect(late((shown) => shown.listen(() => shown.window.requestAnimationFrame(() => {})))).toBe(2);
+    });
+    it('draws what the page asks for at the resize itself, over two frames, and nothing further', () => {
       const shown = page(RENAMED);
-      shown.ready(0);
       shown.ready(2600);
-      shown.ask(() => {
-        shown.ask(() => {
-          shown.ask(() => 'third');
-          return 'second';
-        });
-        return 'first';
-      });
+      shown.listen(() => shown.ask('first', () => shown.ask('second', () => shown.ask('third'))));
+      shown.pass(3);
       expect(shown.drawn).toEqual([]);
       shown.resize();
+      shown.pass(5);
       expect(shown.drawn).toEqual(['first', 'second']);
     });
-    it('never draws a frame the page took back, whether it was still held or already let go', () => {
+    it('never draws a frame the page took back, whether it was still held or about to be let go', () => {
       const shown = page(RENAMED);
-      shown.ready(0);
       shown.ready(2600);
-      const [held, given, kept] = ['held', 'given', 'kept'].map((name) => shown.ask(() => name));
+      const [held, given, kept] = ['held', 'given', 'kept'].map((name) => shown.ask(name));
       expect(new Set([held, given, kept]).size).toBe(3);
-      shown.cancel(held);
-      shown.resize(() => shown.cancel(given));
+      shown.window.cancelAnimationFrame(held);
+      shown.listen(() => shown.window.cancelAnimationFrame(given));
+      shown.resize();
+      shown.pass(3);
       expect(shown.drawn).toEqual(['kept']);
+    });
+    it('goes ahead of the page’s own scripts but behind the charset, and only into what can move', async () => {
+      const sent = async (kind: 'app' | 'page' | 'svg' | 'markdown') => {
+        service.mockClear();
+        await takePicture('http://pictures', pictureDocument('<script>x()</script>', kind), [], kind);
+        return (await service.mock.calls[0][1].body.get('files').text()) as string;
+      };
+      for (const kind of ['app', 'page'] as const) {
+        const html = await sent(kind);
+        expect(html.startsWith('<!doctype html><meta charset="utf-8"><script>')).toBe(true);
+        expect(html.indexOf('cancelAnimationFrame')).toBeLessThan(html.indexOf('x()'));
+      }
+      for (const kind of ['svg', 'markdown'] as const) expect(await sent(kind)).not.toContain('cancelAnimationFrame');
     });
   });
   it('pictures a document without the script that reports its height, which would never let it be still', () => {
