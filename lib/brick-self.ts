@@ -13,7 +13,6 @@ import { applyVoice, planVoice, voiceAskSchema, type VoiceChange, type VoicePlan
  * show it and offer Undo (which is the owner's own save on the Bricks page, PATCH /api/bricks/:id).
  */
 
-/** How long a personality may grow by adding to it: the length other assistants give custom instructions. Rewriting is under it too. */
 /** The same limit as on the Brick's page (`instructionsTooLong`): words already longer than it are kept, never grown. */
 export const PERSONALITY_MAX = INSTRUCTIONS_MAX;
 
@@ -71,6 +70,11 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
     if (personality) {
       const there = held.chat_instructions?.trim() ?? '';
       const next = personality.mode === 'add' && there ? `${there}\n\n${personality.text}` : personality.text;
+      // Words already over the limit could not be saved back, so Undo would fail: they are never replaced by asking, only
+      // on the Brick's page, where the owner sees all of them before saving
+      if (instructionsTooLong(held.chat_instructions, next)) {
+        return { ok: false, status: 400, error: 'Its personality is longer than can be saved today, so the old words could not be put back. Nothing was changed. It has to be shortened on the Brick’s page.' } as const;
+      }
       if (instructionsTooLong(next, held.chat_instructions) && next.length > there.length) {
         return { ok: false, status: 400, error: 'Its personality is full. Rewrite it shorter instead of adding to it.' } as const;
       }

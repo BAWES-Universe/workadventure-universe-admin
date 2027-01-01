@@ -12,6 +12,7 @@ jest.mock('@/lib/auth-session', () => ({ ...jest.requireActual('@/lib/auth-sessi
 
 import { prisma } from '@/lib/db';
 import { makeBrick } from '@/lib/brick-make';
+import { INSTRUCTIONS_MAX } from '@/lib/brick';
 import { changeItself } from '@/lib/brick-self';
 import { PATCH } from '@/app/api/bricks/[id]/route';
 import { getSessionUser } from '@/lib/auth-session';
@@ -77,5 +78,28 @@ run('a Brick changes itself when its owner asks', () => {
     await changeItself(made.id, { userId: nora.uuid, personality: { mode: 'replace', text: 'Keep it short.\n\nBe playful.' } });
     expect((await undo()).status).toBe(200);
     expect(await row(made.id)).toMatchObject({ name: 'Dot', chatInstructions: 'Keep it short.' });
+  });
+
+  it('never replaces by asking a personality too long to be put back', async () => {
+    const lina = await person('self-lina');
+    const made = await makeBrick(lina.id, { name: 'Sage', chatInstructions: 'Keep it short.' });
+    // Saved when a personality could be longer than it can today
+    const old = 'a'.repeat(INSTRUCTIONS_MAX + 500);
+    await prisma.bot.update({ where: { id: made.id }, data: { chatInstructions: old } });
+    for (const mode of ['replace', 'add'] as const) {
+      const refused = await changeItself(made.id, { userId: lina.uuid, name: 'Chef', personality: { mode, text: 'Be brief.' } });
+      expect(refused).toMatchObject({ ok: false, status: 400, error: expect.stringContaining('Nothing was changed') });
+    }
+    expect(await row(made.id)).toMatchObject({ name: 'Sage', chatInstructions: old });
+    // Everything else about it still changes by asking
+    expect(await changeItself(made.id, { userId: lina.uuid, name: 'Chef' })).toEqual({ ok: true, changed: { name: { before: 'Sage', after: 'Chef' } } });
+    // Once shortened on the page, asking works again and so does its Undo
+    (getSessionUser as jest.Mock).mockResolvedValue({ id: lina.id, uuid: lina.uuid, email: lina.email });
+    const save = (body: unknown) =>
+      PATCH(new NextRequest(`http://localhost:3333/api/bricks/${made.id}`, { method: 'PATCH', body: JSON.stringify(body) }), { params: Promise.resolve({ id: made.id }) });
+    expect((await save({ chatInstructions: 'Keep it short.' })).status).toBe(200);
+    expect(await changeItself(made.id, { userId: lina.uuid, personality: { mode: 'replace', text: 'Be brief.' } })).toMatchObject({ ok: true });
+    expect((await save({ chatInstructions: 'Keep it short.', expected: { chatInstructions: 'Be brief.' } })).status).toBe(200);
+    expect((await row(made.id)).chatInstructions).toBe('Keep it short.');
   });
 });
