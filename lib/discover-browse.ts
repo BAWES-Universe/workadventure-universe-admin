@@ -15,6 +15,8 @@ export interface DiscoverCard extends ListedItem, PublicMedia {
   makerName: string | null;
   makerHandle: string | null;
   brickName: string | null;
+  /** Only a checked, listed template version can supply this line. */
+  firstThing: string | null;
   starred: boolean;
 }
 
@@ -54,6 +56,11 @@ function searchClause(search: string | undefined, name: Prisma.Sql) {
 // reaches one that is not shown.
 const listedPerson = (profiles: boolean) => personFields(makerId, Prisma.sql`(a."id" IS NULL OR ${namesOnPages(Prisma.sql`a."owner_id"`)})`, profiles);
 
+// Discover reads firstThing during the check. Shared version rows are immutable.
+export function coverLine(version: Prisma.Sql) {
+  return Prisma.sql`(SELECT tv."first_thing" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = ${version})`;
+}
+
 function cardFields(userId: string | null, profile: ReturnType<typeof listedPerson>) {
   const starred = !userId
     ? Prisma.sql`FALSE`
@@ -65,7 +72,7 @@ function cardFields(userId: string | null, profile: ReturnType<typeof listedPers
     l."listed_at" AS "listedAt", sh."id" AS "shelfId", l."shown_title" AS title, a."kind" AS "artifactKind",
     pv.pictures AS "mediaKeys", pv.choice AS pick, pv.blank AS "blankTitle", pv.line AS introduction,
     ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
-    CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${starred} AS starred`;
+    CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${coverLine(Prisma.sql`l."version_number"`)} AS "firstThing", ${starred} AS starred`;
 }
 
 export async function discoverPage(options: ListOptions & { search?: string; format?: ArtifactKind | 'brick_template' }, userId: string | null) {
