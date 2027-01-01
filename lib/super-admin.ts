@@ -5,6 +5,13 @@
  * Super admins are defined via the SUPER_ADMINS environment variable.
  */
 
+export function superAdminEmails(): string[] {
+  return (process.env.SUPER_ADMINS ?? '')
+    .split(',')
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 /**
  * Check if an email address belongs to a super admin
  * @param email - The email address to check (can be null)
@@ -15,20 +22,5 @@ export function isSuperAdmin(email: string | null): boolean {
     return false;
   }
 
-  const superAdminsEnv = process.env.SUPER_ADMINS;
-  if (!superAdminsEnv) {
-    return false;
-  }
-
-  // Parse comma-separated list, trim whitespace, and convert to lowercase for comparison
-  const superAdminEmails = superAdminsEnv
-    .split(',')
-    .map((email) => email.trim().toLowerCase())
-    .filter((email) => email.length > 0);
-
-  // Case-insensitive comparison
-  const normalizedEmail = email.trim().toLowerCase();
-
-  return superAdminEmails.includes(normalizedEmail);
+  return superAdminEmails().includes(email.trim().toLowerCase());
 }
-

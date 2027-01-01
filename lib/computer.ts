@@ -4049,13 +4049,26 @@ async function recordMissingComputerTime(now: Date, batch: number, botId?: strin
   const claimCutoff = new Date(now.getTime() - FILES_CLAIM_MS);
   // ...nor one that is waiting in line for its hand-over (it beats while it waits): the gap between two hand-overs on the machine is no reason to write its time
   const aliveCutoff = new Date(now.getTime() - HAND_OVER_ALIVE_MS);
-  const ended = await prisma.$queryRaw<Array<{ id: string; botId: string; personId: string; runId: string | null; startedAt: Date | null; secondsRun: number; status: string; endedBy: string | null; endedAt: Date | null; pricedUntil: Date | null; reservationKey: string }>>(Prisma.sql`
-    SELECT j."id", j."bot_id" AS "botId", j."person_id" AS "personId", j."run_id" AS "runId", j."started_at" AS "startedAt", j."seconds_run" AS "secondsRun", j."status", j."ended_by" AS "endedBy", j."ended_at" AS "endedAt", j."priced_until" AS "pricedUntil", j."reservation_key" AS "reservationKey"
+  const eligible = Prisma.sql`
     FROM "computer_jobs" j
     WHERE j."reservation_key" IS NOT NULL AND j."started_at" IS NOT NULL AND j."status" IN ('done', 'stopped', 'failed') AND j."seconds_run" > 0 AND j."ended_at" <= ${cutoff} ${only}
-      AND NOT EXISTS (SELECT 1 FROM "meter_events" e WHERE e."event_id" = 'computer:' || j."id" || ':time')
       AND NOT EXISTS (SELECT 1 FROM "brick_computers" c WHERE c."bot_id" = j."bot_id" AND c."files_claimed_at" > ${claimCutoff})
-      AND (j."hand_over_alive_at" IS NULL OR j."hand_over_alive_at" <= ${aliveCutoff})
+      AND (j."hand_over_alive_at" IS NULL OR j."hand_over_alive_at" <= ${aliveCutoff})`;
+  // The meter write can succeed just before the process stops. Close these separately so neither kind of recovery
+  // can crowd the other out of its batch, and never republish an event to repair the ending.
+  const recordedOpen = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT j."id" ${eligible}
+      AND j."end_closed_at" IS NULL
+      AND EXISTS (SELECT 1 FROM "meter_events" e WHERE e."event_id" = 'computer:' || j."id" || ':time')
+    ORDER BY j."ended_at" ASC, j."id"
+    LIMIT ${batch}`);
+  if (recordedOpen.length) {
+    await prisma.computerJob.updateMany({ where: { id: { in: recordedOpen.map((job) => job.id) }, endClosedAt: null }, data: { endClosedAt: new Date() } }).catch((error) => console.error('[Computer] Could not mark recorded endings closed:', error instanceof Error ? error.message : 'unknown'));
+  }
+  const ended = await prisma.$queryRaw<Array<{ id: string; botId: string; personId: string; runId: string | null; startedAt: Date | null; secondsRun: number; status: string; endedBy: string | null; endedAt: Date | null; pricedUntil: Date | null; reservationKey: string }>>(Prisma.sql`
+    SELECT j."id", j."bot_id" AS "botId", j."person_id" AS "personId", j."run_id" AS "runId", j."started_at" AS "startedAt", j."seconds_run" AS "secondsRun", j."status", j."ended_by" AS "endedBy", j."ended_at" AS "endedAt", j."priced_until" AS "pricedUntil", j."reservation_key" AS "reservationKey"
+    ${eligible}
+      AND NOT EXISTS (SELECT 1 FROM "meter_events" e WHERE e."event_id" = 'computer:' || j."id" || ':time')
     ORDER BY j."ended_at" ASC
     LIMIT ${batch}`);
   for (const job of ended) {

@@ -6,10 +6,17 @@
  */
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
-import { dismissNotice } from '@/lib/notices';
+import { NextRequest } from 'next/server';
+import { GET } from '@/app/api/me/notices/route';
+import { getSessionUser } from '@/lib/auth-session';
+import { countOpenNotices, dismissNotice, openNotices } from '@/lib/notices';
 import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 import { tellUniverseAiMonth, universeAiMonth } from '@/lib/universe-ai-month';
 import { LANGUAGE_KEY } from '@/lib/user-preferences';
+
+jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
+jest.mock('@/lib/tool-signin', () => ({ dropOrphanedToolSignInNotices: jest.fn() }));
+jest.mock('@/lib/ai-key-model-marks', () => ({ refreshStoppedNotices: jest.fn() }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -119,6 +126,34 @@ run('Universe AI monthly accounting', () => {
     await tellUniverseAiMonth(now);
     expect((await open()).map(({ userId }) => userId)).toEqual([arabic.id]);
     expect(await prisma.userNotice.count({ where: notices })).toBe(2);
+  });
+
+  it('uses the current monthly notice audience for the list, first page and count between sweeps', async () => {
+    await spend(1_000_000);
+    const other = await prisma.userNotice.create({
+      data: { userId: english.id, kind: 'other', dedupeKey: tag, title: 'Another notice', body: 'Example', createdAt: new Date(0) },
+    });
+    try {
+      await tellUniverseAiMonth(now);
+      (getSessionUser as jest.Mock).mockResolvedValue({ ...english, isSuperAdmin: true });
+      const list = async () => {
+        const response = await GET(new NextRequest('http://localhost:3333/api/me/notices'));
+        expect(response.status).toBe(200);
+        return (await response.json()).notices.map((row: { kind: string }) => row.kind);
+      };
+      expect(await list()).toEqual([notices.kind, 'other']);
+      expect(await countOpenNotices(english.id)).toBe(2);
+      process.env.SUPER_ADMINS = arabic.email;
+      expect(await list()).toEqual(['other']);
+      expect((await openNotices(english.id, 1)).map(({ id }) => id)).toEqual([other.id]);
+      expect(await countOpenNotices(english.id)).toBe(1);
+      expect(await countOpenNotices(arabic.id)).toBe(1);
+      delete process.env.SUPER_ADMINS;
+      expect(await openNotices(arabic.id)).toEqual([]);
+      expect(await open()).toHaveLength(2);
+    } finally {
+      await prisma.userNotice.delete({ where: { id: other.id } });
+    }
   });
 
   it('retires yesterday’s notice at UTC midnight and clears notices after revocation and month rollover', async () => {

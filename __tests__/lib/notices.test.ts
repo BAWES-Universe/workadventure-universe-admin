@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { addNotice, clearBotRunsOnNotices, clearNotices, countOpenNotices, dismissNotice, openNotices } from '@/lib/notices';
 
+jest.mock('@/lib/super-admin', () => ({ superAdminEmails: () => ['admin@example.test'] }));
 jest.mock('@/lib/db', () => ({ prisma: { userNotice: { create: jest.fn(), findMany: jest.fn(), count: jest.fn(), updateMany: jest.fn() } } }));
 const notice = prisma.userNotice as unknown as Record<'create' | 'findMany' | 'count' | 'updateMany', jest.Mock>;
 
@@ -39,12 +40,19 @@ describe('addNotice', () => {
 
 describe('reading and dismissing', () => {
   it('lists only this person’s open notices, newest first', async () => {
+    const where = {
+      userId: 'u1', dismissedAt: null,
+      OR: [
+        { kind: { not: 'universe_ai_month' } },
+        { user: { isGuest: false, email: { in: ['admin@example.test'], mode: 'insensitive' } } },
+      ],
+    };
     notice.findMany.mockResolvedValue([]);
     await openNotices('u1');
-    expect(notice.findMany).toHaveBeenCalledWith({ where: { userId: 'u1', dismissedAt: null }, orderBy: { createdAt: 'desc' }, take: 20 });
+    expect(notice.findMany).toHaveBeenCalledWith({ where, orderBy: { createdAt: 'desc' }, take: 20 });
     notice.count.mockResolvedValue(3);
     expect(await countOpenNotices('u1')).toBe(3);
-    expect(notice.count).toHaveBeenCalledWith({ where: { userId: 'u1', dismissedAt: null } });
+    expect(notice.count).toHaveBeenCalledWith({ where });
   });
 
   it('dismisses only their own, and says no for someone else’s or one already gone', async () => {
