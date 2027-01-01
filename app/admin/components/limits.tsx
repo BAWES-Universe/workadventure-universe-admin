@@ -139,7 +139,8 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
   const [other, setOther] = useState(known || limit.unset ? '' : String(limit.value));
   const [saving, setSaving] = useState(false);
   // What was typed is read as it is, with commas and spaces as thousands marks: "-50" or "1e2" is refused, not turned into 50 or 12
-  const digits = ar ? other.replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x660)) : other;
+  // A number typed in Arabic stays valid when the same sheet changes back to English.
+  const digits = ar !== undefined ? other.replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x660)) : other;
   const typed = digits.replace(/[,\s]/g, '');
   const value = picked === 'clear' ? -1 : picked === 'other' ? (typed === '' ? 0 : /^\d+(\.\d+)?$/.test(typed) ? Number(typed) : Number.NaN) : picked;
   const range = limit.range;
@@ -242,22 +243,31 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
  * says whether it was saved: the sheet closes only then, so a value that was turned down can be fixed.
  */
 export function LimitGroup({ title, note, limits, onChange }: { title: string; note?: string; limits: Limit[]; onChange: (id: string, value: number) => Promise<boolean> }) {
-  const [open, setOpen] = useState<Limit | null>(null);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const open = limits.find((limit) => limit.id === openId);
+  const translated = open?.arabic !== undefined;
   return (
     <section className="grid gap-2" aria-label={title}>
       <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{title}</h3>
       {note && <p className="-mt-1 text-sm text-muted-foreground">{note}</p>}
       {limits.map((limit) => (
-        <LimitRow key={limit.id} limit={limit} onOpen={() => setOpen(limit)} />
+        <LimitRow key={limit.id} limit={limit} onOpen={() => setOpenId(limit.id)} />
       ))}
-      <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint} dir={open?.arabic ? 'rtl' : undefined} lang={open?.arabic ? 'ar-SA' : undefined}>
+      <FormSheet
+        open={!!open}
+        onOpenChange={(value) => !value && setOpenId(null)}
+        title={open?.label ?? ''}
+        description={open?.hint}
+        dir={translated ? (open.arabic ? 'rtl' : 'ltr') : undefined}
+        lang={translated ? (open.arabic ? 'ar-SA' : 'en-US') : undefined}
+      >
         {open && (
           <LimitChoices
             key={open.id}
             limit={open}
-            onCancel={() => setOpen(null)}
+            onCancel={() => setOpenId(null)}
             onDone={async (value) => {
-              if (await onChange(open.id, value)) setOpen(null);
+              if (await onChange(open.id, value)) setOpenId(null);
             }}
           />
         )}
