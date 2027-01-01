@@ -3,6 +3,7 @@ import { openByLink } from '@/lib/artifact-service';
 import { ArtifactError } from '@/lib/artifacts';
 import { issuePublicRender } from '@/lib/artifact-analytics/render';
 import { recordArtifact } from '@/lib/artifact-analytics/record';
+import { onDiscoverNow } from '@/lib/artifact-analytics/facts';
 import { getSessionData } from '@/lib/auth-token';
 import { prisma } from '@/lib/db';
 import { headers } from 'next/headers';
@@ -16,6 +17,8 @@ jest.mock('@/lib/artifact-analytics/render', () => ({ issuePublicRender: jest.fn
 jest.mock('@/lib/auth-token', () => ({ getSessionData: jest.fn() }));
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn() }, artifact: { findUnique: jest.fn() } } }));
 jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+// Whether the page is on Discover is asked of the database; there is none here
+jest.mock('@/lib/artifact-analytics/facts', () => ({ recordFact: jest.fn(), onDiscoverNow: jest.fn() }));
 
 const id = '74df9535-52ff-42ca-9031-e0887f84d409';
 const userId = '914dc795-0dd3-41dd-9fd6-346b59c0823b';
@@ -54,6 +57,20 @@ it('counts the public page once after the response, independently of metadata an
     artifactId: id, version: view.version, openingId: 'openingId' in event ? event.openingId : null, sessionId: null, openedAt,
   });
   expect(getSessionData).not.toHaveBeenCalled();
+});
+
+it('asks whether the page is on Discover as it is opened, and writes that down afterwards', async () => {
+  jest.mocked(onDiscoverNow).mockResolvedValue(false);
+  await Page({ params });
+  expect(onDiscoverNow).not.toHaveBeenCalled();
+  await flush();
+  jest.mocked(recordArtifact).mockClear();
+  incoming.set('authorization', 'Bearer ' + sessionId);
+  await Page({ params });
+  expect(onDiscoverNow).toHaveBeenCalledWith(id);
+  expect(recordArtifact).not.toHaveBeenCalled();
+  await flush();
+  expect(recordArtifact).toHaveBeenCalledWith(expect.objectContaining({ name: 'artifact_opened' }), null, expect.any(Number), false, false, false);
 });
 
 it.each(['Slackbot-LinkExpanding 1.0', 'Twitterbot', 'Discordbot/2.0', 'TelegramBot (like TwitterBot)', 'WhatsApp/1.0', 'facebookexternalhit/1.1', 'meta-externalagent/1.1', 'Embedly/0.2', 'Site Crawler'])('separates %s previews from openings', async (agent) => {

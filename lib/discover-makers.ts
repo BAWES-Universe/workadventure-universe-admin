@@ -5,6 +5,7 @@ import { wokaLayersFor } from '@/lib/woka-avatar';
 import { publicPins } from '@/lib/daily-publishing/read';
 import { activeAccount, description, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed, withStars } from './discover-selection';
+import { withNumbers } from './discover-counts';
 import { publicCollections } from './discover-collections';
 
 // github.com/shinnn/github-username-regex documents GitHub's single internal
@@ -61,7 +62,9 @@ async function page(where: { handle: string } | { userId: string }, preview = fa
       .map(item => entry({ ...item, makerName: live.name, makerHandle: live.handle }));
     const collections = await publicCollections(tx, { maker: userId });
     const pin = await pinFor(tx, userId);
-    return { ...live, picture: picture.filter(safePicture), items: viewer ? await withStars(tx, viewer, items) : items, collections, pin };
+    // The preview is what a visitor sees: the public numbers, and nobody's stars
+    const shown = viewer ? await withStars(tx, viewer, items) : preview ? await withNumbers(items, null, tx) : items;
+    return { ...live, picture: picture.filter(safePicture), items: shown, collections, pin };
   });
 }
 

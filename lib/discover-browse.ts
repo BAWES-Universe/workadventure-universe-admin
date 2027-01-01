@@ -7,6 +7,8 @@ import { notFound } from '@/lib/discover-http';
 import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { CHOSEN_TAGS_SQL, listShelves } from '@/lib/discover-shelves';
 import { TAG_SLUGS, tagCatalogue } from '@/lib/discover-tags';
+import { sharedRankings, withNumbers } from '@/lib/discover-counts';
+import { frontRows, placeOf, sorted, type Language, type Ranked, type Sort } from '@/lib/discover-rank';
 
 type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
 export type Target = { kind: ItemRef['kind']; subjectId: string };
@@ -108,7 +110,49 @@ export async function discoverPage(options: ListOptions & { search?: string; for
       AND l."id" IN (${Prisma.join(page.items.map((item) => item.listingId))})
       ${shelf} ${filter}
     ORDER BY l."listed_at" DESC, l."id" DESC`);
-  return { items:items.map(listedMedia), next: page.next };
+  return { items: await withNumbers(items.map(listedMedia), userId), next: page.next };
+}
+
+/** The cards of listings in the order given, read under the same guard: one that left in between is simply not there. */
+export async function cardsOf(listingIds: string[], userId: string | null) {
+  if (!listingIds.length) return [];
+  const profile = listedPerson(await hasMakerTables());
+  const rows = await prisma.$queryRaw<(DiscoverCard & ListingMedia)[]>(Prisma.sql`
+    SELECT ${cardFields(userId, profile)}
+    ${discoverListingSql(new Date())}
+      AND l."id" IN (${Prisma.join(listingIds)})`);
+  const found = new Map(rows.map((row) => [row.listingId, listedMedia(row)]));
+  return withNumbers(listingIds.flatMap((id) => found.get(id) ?? []), userId);
+}
+
+/** Trending, Fresh finds and Popular on the front page. A row with too little to show is empty. */
+export async function discoverRows(userId: string | null, language?: Language, now = new Date()) {
+  const rows = frontRows(await sharedRankings(now), now, language);
+  const cards = await cardsOf([...new Set(Object.values(rows).flat().map((item) => item.listingId))], userId);
+  const found = new Map(cards.map((card) => [card.listingId, card]));
+  const of = (row: Ranked[]) => row.flatMap((item) => found.get(item.listingId) ?? []);
+  return { trending: of(rows.trending), fresh: of(rows.fresh), popular: of(rows.popular) };
+}
+
+/** A row's "See all", or a category as Popular or Trending. The cursor is how far down the list the person is. */
+export async function discoverRanked(
+  options: { sort: Sort; shelf: string; tag?: string; limit?: number; offset?: number; language?: Language },
+  userId: string | null,
+  now = new Date(),
+) {
+  const limit = Math.max(1, Math.min(options.limit ?? 24, 100));
+  const offset = options.offset ?? 0;
+  const all = sorted(await sharedRankings(now), options.sort, now, options.shelf === 'new' ? undefined : options.shelf, options.tag, options.language);
+  const items = await cardsOf(all.slice(offset, offset + limit).map((item) => item.listingId), userId);
+  return { items, next: all.length > offset + limit ? offset + limit : null };
+}
+
+/** "#3 in Games this week", for the open creation. Absent until its category has enough in it. */
+export async function discoverPlace(subjectId: string, now = new Date()) {
+  const place = placeOf(await sharedRankings(now), subjectId);
+  if (!place) return undefined;
+  const shelf = (await listShelves()).find((item) => item.id === place.shelfId);
+  return shelf && { rank: place.rank, shelfId: shelf.id, label: shelf.label };
 }
 
 type Collection = { id: string; title: string };
@@ -129,5 +173,6 @@ export async function discoverDetail(ref: string | Target, userId: string | null
       AND ${where}`);
   if (!card) throw notFound();
   const { collections: saved, ...item } = card;
-  return { item:listedMedia(item), collections: saved ?? [] };
+  const [numbered] = await withNumbers([listedMedia(item)], userId, db);
+  return { item: numbered, collections: saved ?? [] };
 }

@@ -6,6 +6,7 @@ import { isSessionId } from '@/lib/session-store';
 import { isBotIdentifier } from '@/lib/bot-visitor';
 import { prisma } from '@/lib/db';
 import { afterAction, optedOut, recordArtifact } from './record';
+import { onDiscoverNow } from './facts';
 import { issuePublicRender } from './render';
 
 type Outcome = number | 'gone' | 'broken';
@@ -50,6 +51,8 @@ export async function measurePublicPage(artifactId: string, outcome: Outcome) {
     const doNotTrack = optedOut(request);
     const openedAt = Date.now();
     const openingId = randomUUID();
+    // Only a signed-in opening can ever be counted, so no one else's is asked about
+    const listedNow = sessionId && typeof outcome === 'number' && kind !== 'preview' ? onDiscoverNow(artifactId) : undefined;
     afterAction(async () => {
       if (typeof outcome !== 'number') {
         await recordArtifact({ name: 'artifact_open_refused', reason: outcome === 'gone' ? 'not_found' : 'other' }, null, openedAt, doNotTrack);
@@ -57,7 +60,10 @@ export async function measurePublicPage(artifactId: string, outcome: Outcome) {
         await recordArtifact({ name: 'artifact_preview', artifactId, version: outcome }, null, openedAt, doNotTrack);
       } else {
         const { viewer, userId } = await publicViewer(artifactId, sessionId);
-        await recordArtifact({ name: 'artifact_opened', surface: 'public', artifactId, version: outcome, viewer, openingId }, userId, openedAt, doNotTrack);
+        const opened = { name: 'artifact_opened', surface: 'public', artifactId, version: outcome, viewer, openingId } as const;
+        const listed = await listedNow;
+        if (listed === undefined) await recordArtifact(opened, userId, openedAt, doNotTrack);
+        else await recordArtifact(opened, userId, openedAt, doNotTrack, false, listed);
       }
     });
     // A client fetch, a preview and an unclassified request never receive a receipt to redeem.
