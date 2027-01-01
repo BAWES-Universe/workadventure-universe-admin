@@ -85,7 +85,7 @@ export default function BrickReportByNumberPage() {
           <span><bdi>{hourOf(report.hour, ar)}</bdi></span>
           <span className={styles.chip} data-tone={problem.stoppedWork ? 'back' : undefined}>{problem.stoppedWork ? t.stoppedWork : t.workContinued}</span>
         </div>
-        <h2 className={styles.title}>{problem.code || ar ? reportHeadline(wordsOf(problem), ar) : problem.title}</h2>
+        <h2 className={styles.title}>{code || ar ? reportHeadline(wordsOf({ ...problem, code }), ar) : problem.title}</h2>
         {sentence && <p>{sentence}</p>}
       </section>
       {work && <section className={styles.block}><div className={styles.pair}><span>{t.personsWork}</span><b>{t.work[work]}</b></div></section>}

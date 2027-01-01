@@ -506,24 +506,24 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
       await tx.brickReportProblem.deleteMany({ where: { id: root } });
       return true;
     }
-    const problem = await tx.brickReportProblem.findUnique({ where: { id: root }, select: { state: true, reopenedByNote: true } });
-    if (!problem) return true;
-    // Back to Fixed once no note from after the fix is left, whichever of them goes last: only while it is New because a note came back
-    // and nobody moved it by hand since (Working on, Back to New, Fixed again is a person's call, and it stands); so does any note from
-    // after the fix still there. Both are read under the lock, never from clocks
-    const restore =
-      problem.state === 'new' &&
-      problem.reopenedByNote &&
-      (await tx.brickReportNote.count({ where: { problem: members, takenBackAt: null, reopened: true } })) === 0;
-    await tx.brickReportProblem.update({
-      where: { id: root },
-      data: {
-        lastSeenAt: live[live.length - 1].createdAt,
-        ...(restore ? { state: 'fixed', cameBack: false, reopenedByNote: false, stateAt: now } : {}),
-      },
-    });
+    await tx.brickReportProblem.updateMany({ where: { id: root }, data: { lastSeenAt: live[live.length - 1].createdAt } });
+    await fixedAgain(tx, root, now);
     return true;
   });
+}
+
+/**
+ * Back to Fixed once no note from after the fix is left, whichever of them goes last: only while the problem is New because a note came
+ * back and nobody moved it by hand since (Working on, Back to New, Fixed again is a person's call, and it stands); so does any note from
+ * after the fix still there. Both are read under the caller's lock, never from clocks.
+ */
+async function fixedAgain(tx: Prisma.TransactionClient, root: string, now: Date): Promise<void> {
+  // The row too: an older Orbit marks a note under it without the caller's lock
+  await tx.$queryRaw`SELECT 1 FROM "brick_report_problems" WHERE "id" = ${root} FOR NO KEY UPDATE`;
+  const problem = await tx.brickReportProblem.findUnique({ where: { id: root }, select: { state: true, reopenedByNote: true } });
+  if (problem?.state !== 'new' || !problem.reopenedByNote) return;
+  if ((await tx.brickReportNote.count({ where: { problem: { OR: [{ id: root }, { sameAsId: root }] }, takenBackAt: null, reopened: true } })) > 0) return;
+  await tx.brickReportProblem.update({ where: { id: root }, data: { state: 'fixed', cameBack: false, reopenedByNote: false, stateAt: now } });
 }
 
 export type TakeBackOutcome = { takenBack: true } | { takenBack: false; reason: 'not_found' | 'too_late' };
@@ -1183,6 +1183,11 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
       data = { ...closing, state: move.to, release: null, fixKind: null, ignoredLevel: move.to === 'ignored' ? (ignored?.rulesLevel ?? null) : null };
     }
     await tx.brickReportProblem.update({ where: { id }, data });
+    // Taken out of the one it was grouped into: a report that had brought that one back is no longer its own, so its fix stands again
+    if (move.to === 'new' && problem.sameAsId) {
+      await tx.brickReportNote.updateMany({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, reopened: true }, data: { reopened: false } });
+      await fixedAgain(tx, problem.sameAsId, now);
+    }
     // Closed: every note it holds now is from before this, so only notes that come after can bring it back and hold it
     if (CLOSING.includes(move.to)) await tx.brickReportNote.updateMany({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, reopened: true }, data: { reopened: false } });
     return true;

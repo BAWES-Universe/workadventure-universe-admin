@@ -298,7 +298,7 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
         earlier={earlier}
         fix={(change) => void act({ ...change, ...(problem.stateAt ? { since: problem.stateAt } : {}) })}
       />
-      <SameAsSheet open={sheet === 'same'} onOpenChange={(on) => setSheet(on ? 'same' : null)} ar={ar} busy={moving} rows={others.inbox?.problems ?? null} self={problem.id} choose={(other) => void act({ state: 'same_as', other })} />
+      <SameAsSheet open={sheet === 'same'} onOpenChange={(on) => setSheet(on ? 'same' : null)} ar={ar} busy={moving} rows={others.inbox?.problems ?? null} failed={others.failed} retry={() => void others.reload()} self={problem.id} choose={(other) => void act({ state: 'same_as', other })} />
       <LevelSheet open={sheet === 'level'} onOpenChange={(on) => setSheet(on ? 'level' : null)} ar={ar} busy={moving} current={problem.level} byHand={problem.levelByHand} choose={(level) => void act({ level })} />
     </div>
   );

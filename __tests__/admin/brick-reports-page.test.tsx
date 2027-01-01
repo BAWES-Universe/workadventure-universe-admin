@@ -19,6 +19,7 @@ import BrickReportPage from '@/app/admin/brick-reports/[id]/page';
 import OneReportPage from '@/app/admin/brick-reports/report/[number]/page';
 import { forgetList } from '@/app/admin/brick-reports/list-data';
 import type { Inbox, ProblemDetail, ProblemRow } from '@/lib/brick-reports';
+import { reportHeadline } from '@/lib/report-words';
 
 const today = new Date().toISOString();
 const row = (over: Partial<ProblemRow> = {}): ProblemRow => ({
@@ -435,6 +436,24 @@ describe('one problem', () => {
     expect(sent()).toEqual([{ state: 'working' }, { state: 'fixed', since: '2026-11-26T09:00:00.000Z' }]);
   });
 
+  it('says the other problems could not be read when grouping, and reads them again on Try again', async () => {
+    let broken = true;
+    fetchMock.mockImplementation((url: string) => {
+      if (url !== '/api/admin/brick-reports') return ok(detail());
+      return broken ? ok({}, 500) : ok({ problems: [row({ id: 'p2', title: 'Another one' })], versions: { game: null, orbit: null } });
+    });
+    render(<BrickReportPage />);
+    await press('brick-report-close');
+    await press('close-same_as');
+    expect((await screen.findByRole('alert')).textContent).toContain('We couldn’t load Brick reports.');
+    broken = false;
+    await act(async () => {
+      fireEvent.click(screen.getByText('Try again'));
+    });
+    expect(await screen.findByTestId('same-as-option')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('reads in Arabic, with counts in Arabic digits and versions as they are', async () => {
     const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-KW');
     fetchMock.mockImplementation(() => ok(detail({ code: null, operation: 'open_file', operationKey: 'open_file', area: 'files', title: 'Failed: Files', times: 12, stoppedReports: 12 })));
@@ -644,6 +663,8 @@ describe('what the reports share', () => {
     fetchMock.mockImplementation(() => ok({ problem: mixed, report: mixed.occurrences[1] }));
     render(<OneReportPage />);
     const text = (await screen.findByTestId('brick-report-one')).textContent ?? '';
+    expect(screen.getByRole('heading', { level: 2 }).textContent).toBe(reportHeadline({ code: 'make_artifact_failed', tool: 'make_artifact', failure: 'cut_off', area: 'pages' }));
+    expect(text).not.toContain('cut off');
     expect(text).not.toContain('longest length allowed');
     expect(text).not.toContain('Length limit');
   });

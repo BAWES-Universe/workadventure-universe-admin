@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { ChevronRight } from 'lucide-react';
+import { LoadError } from '../components/ds';
 import { FormSheet } from '../components/form-sheet';
 import { areaName } from '@/lib/report-words';
 import type { CloseWay, Inbox, Level, ProblemDetail, ProblemRow, ReportKind } from './brick-reports-types';
@@ -139,7 +140,7 @@ export function LevelSheet({ open, onOpenChange, ar, busy, current, byHand, choo
   );
 }
 
-type SameAsProps = { busy: boolean; rows: ProblemRow[] | null; self: string; choose: (id: string) => void };
+type SameAsProps = { busy: boolean; rows: ProblemRow[] | null; failed: boolean; retry: () => void; self: string; choose: (id: string) => void };
 
 /** The open problems this one could be moved into. */
 export function SameAsSheet({ open, onOpenChange, ar, ...rest }: SheetProps & SameAsProps) {
@@ -150,7 +151,7 @@ export function SameAsSheet({ open, onOpenChange, ar, ...rest }: SheetProps & Sa
   );
 }
 
-function SameAsBody({ ar, busy, rows, self, choose }: { ar: boolean } & SameAsProps) {
+function SameAsBody({ ar, busy, rows, failed, retry, self, choose }: { ar: boolean } & SameAsProps) {
   const t = screenWords(ar);
   const [query, setQuery] = useState('');
   const others = (rows ?? []).filter((row) => row.id !== self && row.tab !== 'closed' && matches(row, query, ar)).sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
@@ -160,6 +161,7 @@ function SameAsBody({ ar, busy, rows, self, choose }: { ar: boolean } & SameAsPr
       <div className={styles.options}>
         {others.map((row) => <Option key={row.id} title={headlineOf(row, ar)} text={`${areaName(row.area, ar)} · ${t.reportsCount(row.times)}`} disabled={busy} onClick={() => choose(row.id)} testid="same-as-option" />)}
       </div>
+      {!rows && failed && <LoadError label={t.brickReports} retry={retry} />}
       {rows && others.length === 0 && <p className={styles.note}>{t.noOtherProblem}</p>}
     </>
   );

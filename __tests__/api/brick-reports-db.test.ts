@@ -1594,6 +1594,59 @@ run('Brick reports', () => {
     );
   });
 
+  it('makes the problem Fixed again when the report that brought it back is taken out of it', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    const read = (id: string) => prisma.brickReportProblem.findUniqueOrThrow({ where: { id }, select: { state: true, reopenedByNote: true, cameBack: true } });
+    const [member, root] = [await make('undo_member'), await make('undo_root')];
+    expect(await moveProblem(member, { to: 'same_as', other: root }, boss)).toBe(true);
+    expect(await moveProblem(root, { to: 'fixed', by: 'setting' }, boss)).toBe(true);
+    await send(note(brick, 'undo_member'));
+    expect(await read(root)).toMatchObject({ state: 'new', reopenedByNote: true });
+    expect(await moveProblem(member, { to: 'new' }, boss)).toBe(true);
+    expect(await read(root)).toMatchObject({ state: 'fixed', reopenedByNote: false, cameBack: false });
+    expect(await read(member)).toMatchObject({ state: 'new' });
+    expect(await prisma.brickReportNote.count({ where: { problemId: member, reopened: true } })).toBe(0);
+    // Its own report from after the fix still holds it, whatever is taken out of it
+    const [other, held] = [await make('undo_other'), await make('undo_held')];
+    expect(await moveProblem(other, { to: 'same_as', other: held }, boss)).toBe(true);
+    expect(await moveProblem(held, { to: 'fixed', by: 'setting' }, boss)).toBe(true);
+    await send(note(brick, 'undo_held'));
+    expect(await moveProblem(other, { to: 'new' }, boss)).toBe(true);
+    expect(await read(held)).toMatchObject({ state: 'new', reopenedByNote: true });
+  });
+
+  it('an older Orbit does not make a problem Fixed while a report grouped into it holds it New', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    const read = (id: string) => prisma.brickReportProblem.findUniqueOrThrow({ where: { id }, select: { state: true, reopenedByNote: true } });
+    const [member, root] = [await make('older_group_member'), await make('older_group_root')];
+    expect(await moveProblem(member, { to: 'same_as', other: root }, boss)).toBe(true);
+    expect(await moveProblem(root, { to: 'fixed', by: 'setting' }, boss)).toBe(true);
+    await send(note(brick, 'older_group_member'));
+    // What an older Orbit writes when a report of the problem itself is taken back: it counts no grouped reports
+    const restore = () => prisma.brickReportProblem.update({ where: { id: root }, data: { state: 'fixed', cameBack: false, reopenedByNote: false, stateAt: new Date() } });
+    await restore();
+    expect(await read(root)).toMatchObject({ state: 'new', reopenedByNote: true });
+    await prisma.brickReportNote.updateMany({ where: { problemId: member, reopened: true }, data: { takenBackAt: new Date() } });
+    await restore();
+    expect(await read(root)).toMatchObject({ state: 'fixed', reopenedByNote: false });
+  });
+
+  it('a report from before the fix never holds a problem New once the ones from after it are taken back', async () => {
+    const [brick] = await freshPair();
+    const sent = async (version: string) => (await send(note(brick, 'old_version', { context: { gameVersion: version } }))).json.id as string;
+    const first = await sent('v1.9.0');
+    const id = await problemOf(first);
+    expect(await setReportState(id, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/1' })).toBe(true);
+    expect(await markFixed(id, 'v2.0.0')).toBe(true);
+    await prisma.brickReportProblem.update({ where: { id }, data: { liveAt: new Date() } });
+    const after = await sent('v2.0.0');
+    const before = await sent('v1.9.0');
+    const marks = async () => (await prisma.brickReportNote.findMany({ where: { id: { in: [after, before] }, reopened: true }, select: { id: true } })).map((one) => one.id);
+    expect(await marks()).toEqual([after]);
+  });
+
   it('brings an ignored problem back when it gets worse, not before', async () => {
     const [saraBrick, omarBrick] = await freshPair();
     const problemId = await problemOf((await send(note(saraBrick, 'worse', { effect: 'slowed' }))).json.id);
