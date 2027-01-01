@@ -888,7 +888,8 @@ run('a ready-made App’s actions on a Brick, in a real database', () => {
       expect(body.kind).toBe('tools');
       expect(body.tools.map((tool) => tool.name)).toEqual(['my_tool']);
       asSara();
-      expect((await patch(grant!.id, row.id, { setting: 'off' })).status).toBe(409);
+      // Each of its tools takes its own choice too ("Choose one by one" on the App page)
+      expect((await patch(grant!.id, row.id, { setting: 'off' })).status).toBe(200);
     });
 
     it('leaves GitHub as agreed: its own kind of grant, changes and sends right away', async () => {

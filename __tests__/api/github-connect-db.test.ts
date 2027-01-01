@@ -338,6 +338,13 @@ run('Connect GitHub for Bricks, in a real database', () => {
     expect(server).toMatchObject({ readyMade: true });
     expect(server.authConfig).toBeUndefined();
     expect(JSON.stringify(listed)).not.toContain('ghu_first');
+    // "Connected as name" on the App's page: the GitHub name, to its own person only, never to the bot server
+    mockUser.current = null;
+    const forBots = await (await listServers(request(`/api/bots/${saraBrick}/mcp-servers`, { token: ADMIN }), params({ id: saraBrick }))).json();
+    expect(JSON.stringify(forBots)).not.toContain('"account"');
+    mockUser.current = { id: sara };
+    const own = await (await listServers(request(`/api/bots/${saraBrick}/mcp-servers`), params({ id: saraBrick }))).json();
+    expect((own.servers ?? own).find((s: { connectionId: string }) => s.connectionId === id)).toMatchObject({ account: 'sara-gh' });
 
     const send = (message: Record<string, unknown>, callId?: string) =>
       link(request('/api/ready-made/link', { method: 'POST', token: SERVICE, body: { botId: saraBrick, serverId: grant!.id, forOwner: true, message, ...(callId ? { callId } : {}) } }));

@@ -9,6 +9,7 @@ import { markToolReconnected, syncToolSignInNotices } from '@/lib/tool-signin';
 
 // Mock Prisma
 jest.mock('@/lib/db', () => {
+  const mockConnection = { updateMany: jest.fn(async () => ({ count: 1 })), create: jest.fn(async ({ data }) => ({ ...data, id: 'map-app' })) };
   const mockBotMcpServer = {
     findMany: jest.fn(),
     findUnique: jest.fn(),
@@ -42,8 +43,9 @@ jest.mock('@/lib/db', () => {
   };
   return {
     prisma: {
-      $transaction: jest.fn(async (cb: Function) => cb({
+      $transaction: jest.fn(async (cb: (tx: unknown) => unknown) => cb({
         botMcpServer: mockBotMcpServer,
+        appConnection: mockConnection,
         bot: mockBot,
         user: mockUser,
         // The server's limits are read inside it: nothing saved, so the recommended ones
@@ -59,6 +61,7 @@ jest.mock('@/lib/db', () => {
       universeMember: mockUniverseMember,
       botMcpServer: mockBotMcpServer,
       botAccessRule: mockBotAccessRule,
+      appConnection: mockConnection,
       // No saved limits: the app limit is five
       appSetting: { findUnique: jest.fn(async () => null) },
     },
@@ -370,8 +373,11 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(response.status).toBe(201);
       expect(data.id).toBe(MOCK_SERVER_ID);
       expect(data.name).toBe('New Server');
-      // Who connected it is kept from the start, so a lost sign-in reaches them (game #1819)
       expect(prisma.botMcpServer.create).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ connectionId: 'map-app', serverUrl: '' }) })
+      );
+      // Who connected it is kept from the start, so a lost sign-in reaches them (game #1819)
+      expect(prisma.appConnection.create).toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ connectedById: MOCK_USER_ID }) })
       );
     });
@@ -407,7 +413,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
       // Verify encryption was called
       expect(encryption.encryptApiKey).toHaveBeenCalledWith('my-api-key');
       // Verify prisma create received encrypted value
-      expect(prisma.botMcpServer.create).toHaveBeenCalledWith(
+      expect(prisma.appConnection.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             authConfig: 'encrypted:my-api-key',
@@ -544,7 +550,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
 
       expect(response.status).toBe(201);
       expect(data.headers).toEqual(mockHeaders);
-      expect(prisma.botMcpServer.create).toHaveBeenCalledWith(
+      expect(prisma.appConnection.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({ headers: mockHeaders }),
         })
@@ -657,6 +663,36 @@ describe('/api/bots/[id]/mcp-servers', () => {
       );
       // A new key is a new connection: who made it is remembered and a lost sign-in clears at once (game #1819)
       expect(markToolReconnected).toHaveBeenCalledWith(MOCK_SERVER_ID, MOCK_USER_ID);
+    });
+
+    it.each([
+      [{ accessToken: 'one' }, true], [{ refreshToken: 'two' }, true], [{ scopes: 'read' }, false],
+    ] as const)('saves a map App change with its current signer in one transaction (%j)', async (change, replaced) => {
+      const connection = { id: 'app', name: 'App', serverUrl: 'https://example.com', mapBotId: MOCK_BOT_ID,
+        authType: 'oauth', authConfig: 'encrypted:{"accessToken":"before"}', connectedById: 'previous', updatedAt: new Date() };
+      const grant = { id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, enabled: true, connectionId: connection.id, connection };
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue(grant);
+      (prisma.botMcpServer.update as jest.Mock).mockResolvedValue(grant);
+      const lock = jest.fn<Promise<unknown[]>, [TemplateStringsArray, string]>().mockResolvedValue([]);
+      (prisma.$transaction as jest.Mock).mockImplementationOnce((cb) => cb({ ...prisma, $queryRaw: lock }));
+      const response = await PATCH(
+        new NextRequest('http://localhost/fixture', {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ authConfig: JSON.stringify(change) }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) },
+      );
+      expect(response.status).toBe(200);
+      const update = prisma.appConnection.updateMany as jest.Mock;
+      expect(update).toHaveBeenCalledTimes(1);
+      const { data } = update.mock.calls[0][0];
+      expect(JSON.parse(encryption.decryptApiKey(data.authConfig))).toMatchObject(change);
+      expect(data.connectedById).toBe(replaced ? MOCK_USER_ID : undefined);
+      expect(lock).toHaveBeenCalledTimes(2);
+      expect(lock.mock.calls.map(call => String(call[0]))).toEqual([
+        expect.stringContaining('FROM "bots"'), expect.stringContaining('FROM "bot_mcp_servers"'),
+      ]);
+      expect(lock.mock.invocationCallOrder[1]).toBeLessThan(update.mock.invocationCallOrder[0]);
     });
 
     it('does not call an OAuth settings save a reconnection, even though it carries an authConfig', async () => {

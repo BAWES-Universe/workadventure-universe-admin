@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { lockGrant } from '@/lib/app-actions/grant';
 import { definitionSchema, hashDefinition, toolNameStart, type Definition } from '@/lib/app-direct/definition';
 import { headingOf } from '@/lib/app-direct/describe';
 
@@ -30,7 +31,7 @@ class StaleTools extends Error {}
 
 /** Makes the grant's tools match the definition it uses. Cheap when nothing changed. Returns true when something did. */
 export async function ensureKeyAppTools(serverId: string, attempt = 0): Promise<boolean> {
-  const server = await prisma.botMcpServer.findUnique({ where: { id: serverId }, include: { connection: true, tools: { select: { id: true, name: true, fingerprint: true, confirmedAt: true } } } });
+  const server = await prisma.botMcpServer.findUnique({ where: { id: serverId }, include: { connection: true, tools: { select: { id: true, name: true, fingerprint: true, heading: true, confirmedAt: true } } } });
   const connection = server?.connection;
   if (!server || !connection || connection.kind !== 'direct' || !connection.definition) return false;
   const parsed = definitionSchema.safeParse(connection.definition);
@@ -39,26 +40,38 @@ export async function ensureKeyAppTools(serverId: string, attempt = 0): Promise<
   const hash = connection.definitionHash as string;
   const wanted = definition.operations.map((operation) => ({ operation, name: toolNameOf(definition, operation.id, connection.id), fingerprint: fingerprintOf(hash, operation.id) }));
   const byName = new Map(server.tools.map((tool) => [tool.name, tool]));
-  const upToDate = wanted.length === server.tools.length && wanted.every((entry) => byName.get(entry.name)?.fingerprint === entry.fingerprint && (!entry.operation.verified || byName.get(entry.name)?.confirmedAt));
+  // closeTools keeps the confirmed heading while the action waits for a person to reopen it.
+  // A new operation awaiting initial classification has no heading yet.
+  const waiting = new Set(server.tools.filter((tool) => !tool.confirmedAt && tool.heading !== null).map((tool) => tool.name));
+  const upToDate = wanted.length === server.tools.length && wanted.every((entry) => {
+    const before = byName.get(entry.name);
+    return before?.fingerprint === entry.fingerprint && (!entry.operation.verified || before.confirmedAt || waiting.has(entry.name));
+  });
   if (upToDate) return false;
 
   try {
   await prisma.$transaction(async (tx) => {
+    await lockGrant(tx, serverId);
     const now = new Date();
     for (const entry of wanted) {
       const heading = headingOf(entry.operation);
       const shown = { title: entry.operation.label.slice(0, 255), description: entry.operation.label.slice(0, 2000), suggestedHeading: heading, suggestionSource: 'builtIn' };
       // What we tested is confirmed by us, under the heading we classified it under; anything else waits for its owner
-      const decided = entry.operation.verified ? { heading, confirmedAt: now, confirmedById: null, movedById: null } : { heading: null, confirmedAt: null, confirmedById: null, movedById: null };
+      const decided = {
+        heading: entry.operation.verified || waiting.has(entry.name) ? heading : null,
+        confirmedAt: entry.operation.verified && !waiting.has(entry.name) ? now : null,
+        confirmedById: null,
+        movedById: null,
+      };
       const before = byName.get(entry.name);
       if (!before) await tx.botMcpTool.create({ data: { serverId, name: entry.name, fingerprint: entry.fingerprint, ...shown, ...decided } });
       // A row is written only while it still holds what was read: another call that already brought it up to date, or an owner who
       // decided on it since, is never overwritten by this older read (the call looks again instead)
       else if (before.fingerprint !== entry.fingerprint) {
-        const written = await tx.botMcpTool.updateMany({ where: { id: before.id, fingerprint: before.fingerprint, confirmedAt: before.confirmedAt }, data: { fingerprint: entry.fingerprint, ...shown, ...decided } });
+        const written = await tx.botMcpTool.updateMany({ where: { id: before.id, fingerprint: before.fingerprint, confirmedAt: before.confirmedAt, heading: before.heading }, data: { fingerprint: entry.fingerprint, ...shown, ...decided } });
         if (written.count !== 1) throw new StaleTools();
-      } else if (entry.operation.verified && !before.confirmedAt) {
-        const written = await tx.botMcpTool.updateMany({ where: { id: before.id, fingerprint: before.fingerprint, confirmedAt: null }, data: { ...shown, ...decided } });
+      } else if (entry.operation.verified && !before.confirmedAt && !waiting.has(entry.name)) {
+        const written = await tx.botMcpTool.updateMany({ where: { id: before.id, fingerprint: before.fingerprint, confirmedAt: null, heading: null }, data: { ...shown, ...decided } });
         if (written.count !== 1) throw new StaleTools();
       }
     }

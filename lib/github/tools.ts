@@ -148,6 +148,8 @@ export interface ToolResult {
    * happened.
    */
   changedNothing?: boolean;
+  /** Whoever asked may no longer use this App: stopped before a change (RunOptions.beforeChange). */
+  notAllowed?: boolean;
   /** GitHub refused the call on the repository (403, or 404 that may be one): Universe looks at why, for the person's card. */
   denied?: 403 | 404;
 }
@@ -292,6 +294,11 @@ export interface RunOptions {
    * before the change that moves a branch (the ref update, or the merge), and false means the approval ran out, so the branch is not moved.
    */
   stillApproved?: () => Promise<boolean>;
+  /**
+   * Asked right before each request that changes something people can see: null lets it go. `words` stops it and the Brick reads them;
+   * `notAllowed` means whoever asked may no longer use this App at all.
+   */
+  beforeChange?: () => Promise<{ words: string } | { notAllowed: true } | null>;
 }
 
 export interface WorkflowPins {
@@ -365,6 +372,16 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   let mayHaveChanged = false;
   const request: Request = async <T = unknown>(path: string, init?: { method?: string; body?: unknown; accept?: string }) => {
     const changes = isChange(path, init?.method);
+    const stop = changes ? await options.beforeChange?.() : null;
+    if (stop) throw new StoppedBeforeChange(stop);
+    // The policy reads above can take time. Finish with the card check immediately before the write.
+    if (changes && options.stillApproved && !(await options.stillApproved())) {
+      const prepared = name === 'github_write_files' ? (init?.body as { sha?: string })?.sha : undefined;
+      const words = prepared
+        ? `${APPROVAL_RAN_OUT} The commit was prepared (${prepared.slice(0, 7)}) but no branch was moved to it.`
+        : APPROVAL_RAN_OUT;
+      throw new StoppedBeforeChange({ words });
+    }
     try {
       const answer = await gitHubRequest<T>(token, path, init ?? {}, fetchImpl);
       // A 3xx or 4xx is GitHub saying no: nothing was done. Anything else may have done it.
@@ -379,7 +396,10 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   try {
     result = await run(request, name, args ?? {}, fetchImpl, options);
   } catch (error) {
-    if (error instanceof ToolError) {
+    if (error instanceof StoppedBeforeChange) {
+      result = 'words' in error.stop ? { text: error.stop.words, isError: true } : { text: 'This may not be used for this any more, so nothing was sent.', isError: true, notAllowed: true };
+    }
+    else if (error instanceof ToolError) {
       result = error.unauthorized ? { text: error.message, isError: true, unauthorized: true } : { text: error.message, isError: true };
       if (error.denied) result.denied = error.denied;
     }
@@ -398,6 +418,12 @@ export async function runGitHubTool(token: string, name: string, args: Record<st
   }
   // A read, or a change GitHub turned down: whatever the answer, running it again changes nothing either
   return mayHaveChanged ? result : { ...result, changedNothing: true };
+}
+
+class StoppedBeforeChange extends Error {
+  constructor(readonly stop: { words: string } | { notAllowed: true }) {
+    super('Stopped before a change');
+  }
 }
 
 /** What the Brick reads when the card's approval ran out before the change was made. */
@@ -628,7 +654,6 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         const pinned = options.pins.defaultTip;
         if ((await defaultBranch(request, repo)) !== pinned.ref || (await headOf(request, repo, pinned.ref)) !== pinned.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       }
-      if (options.stillApproved && !(await options.stillApproved())) return { text: APPROVAL_RAN_OUT, isError: true };
       const answer = await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha } });
       return answer.ok ? out({ branch, from, sha }) : refusal(answer, `making branch ${branch}`);
     }
@@ -666,7 +691,6 @@ async function run(request: Request, name: string, args: Record<string, unknown>
         if (!pull.ok) return refusal(pull, 'reading the pull request');
         if (pull.data.base?.ref !== options.pins.base.ref || (await headOf(request, repo, options.pins.base.ref)) !== options.pins.base.tip) return { text: WORKFLOW_WORDS.moved, isError: true };
       }
-      if (options.stillApproved && !(await options.stillApproved())) return { text: APPROVAL_RAN_OUT, isError: true };
       const answer = await request<{ sha?: string; merged?: boolean; message?: string }>(`${repoPath(args.repo)}/pulls/${whole(args.number, 'number')}/merge`, { method: 'PUT', body });
       return answer.ok ? out({ merged: answer.data.merged, sha: answer.data.sha }) : refusal(answer, 'merging');
     }
@@ -802,7 +826,6 @@ async function writeFiles(request: Request, args: Record<string, unknown>, optio
   if (!newCommit.ok || !newCommit.data.sha) return refusal(newCommit, 'making the commit');
   // The last step before the branch moves: an approval that ran out while the files were being made moves nothing. What was made so far
   // (the files' objects and this commit) belongs to no branch, so nothing is visible on GitHub
-  if (options.stillApproved && !(await options.stillApproved())) return { text: `${APPROVAL_RAN_OUT} The commit was prepared (${newCommit.data.sha.slice(0, 7)}) but no branch was moved to it.`, isError: true };
   const moved = made
     ? await request(`${repo}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${branch}`, sha: newCommit.data.sha } })
     : // Never forced: if someone pushed to the branch meanwhile, GitHub refuses and nothing of theirs is lost

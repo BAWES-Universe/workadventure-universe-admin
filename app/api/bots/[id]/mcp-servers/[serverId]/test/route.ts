@@ -101,7 +101,7 @@ export async function POST(
     }
     // An app lent by someone else, or a universe's own, is tested only by whoever manages the app itself: the test uses the lender's
     // sign-in and may renew their token. Same answer as the sign-in start (the admin token is a trusted internal call)
-    if (!isAdminToken && row.connection && !(await managesConnection(userId!, row.connection))) {
+    if (!isAdminToken && row.connection && row.connection.mapBotId !== botId && !(await managesConnection(userId!, row.connection))) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders(request) });
     }
     // A grant on a person's connection is tested with the connection's link and sign-in (game #2001); the result is the Brick's

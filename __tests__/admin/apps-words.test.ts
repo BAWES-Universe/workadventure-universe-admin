@@ -1,3 +1,4 @@
+import { words as appWords } from '@/app/admin/bots/[id]/mcp-servers/words';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { describeToolSignIn } from '@/lib/tool-signin-words';
@@ -24,15 +25,17 @@ describe('one name: Apps (#2001, I1)', () => {
     expect(words).not.toMatch(/connectors?\b/i);
   });
 
-  it('says MCP in one place only, the hint under "Add your own app"', () => {
-    const words = visibleWords(read(pages[0])) + visibleWords(read(pages[1]));
-    const marks = words.match(/\bMCP\b/g) ?? [];
-    expect(marks).toHaveLength(1);
-    expect(words).toContain('Paste its MCP link, like Firecrawl');
+  it('names the custom App address in both languages', () => {
+    const words = visibleWords(read('app/admin/bots/[id]/mcp-servers/words.ts')) + visibleWords(read(pages[0])) + visibleWords(read(pages[1]));
+    expect(appWords['en-US'].url).toBe('App URL');
+    expect(appWords['ar-SA'].url).toBe('رابط التطبيق');
+    expect(words).not.toMatch(/\bMCP\b/);
+    expect(words).not.toMatch(/Firecrawl|Composio|Tavily|Soniox/);
   });
 
   it('titles the pages Apps and links to them as Apps', () => {
-    expect(read(pages[0])).toContain('title="Apps"');
+    expect(appWords['en-US'].title).toBe('Apps');
+    expect(appWords['ar-SA'].title).toBe('التطبيقات');
     expect(read(pages[1])).toContain('title="Apps"');
     expect(read('app/admin/config/navigation.ts')).toContain("label: 'Apps'");
     expect(read('app/admin/config/routes.ts')).not.toMatch(/MCP servers/);
