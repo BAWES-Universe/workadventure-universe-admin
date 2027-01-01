@@ -27,6 +27,8 @@ export interface HelpView {
   askedAt: string;
   /** While nobody has answered what they last sent; sent back with an answer so two admins don't both reply. */
   waitingSince: string | null;
+  /** Sent back with an answer, so one written over another admin's is refused. */
+  seen: string;
   answeredBy: string | null;
   messages: { fromTeam: boolean; text: string; at: string }[];
 }

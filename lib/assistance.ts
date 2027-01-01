@@ -201,16 +201,19 @@ async function nameOf(userId: string | null): Promise<string> {
   return user?.name?.trim() || user?.email || 'Someone';
 }
 
+/** What an admin is looking at when they answer: the wait and the last answer. Every answer changes it. */
+export const seenOf = (request: { waitingSince: Date | null; answeredAt: Date | null }) => `${request.waitingSince?.toISOString() ?? ''}|${request.answeredAt?.toISOString() ?? ''}`;
+
 /**
- * An admin's answer. `seen` is the wait they were looking at: if someone else answered it meanwhile, nothing is sent, so two admins
+ * An admin's answer. `seen` is `seenOf` the request as they saw it: if someone else answered meanwhile, nothing is sent, so two admins
  * don't both reply. Answers false when there is no such request of that person.
  */
-export async function answerAssistance(personId: string, requestId: string, text: string, seen: string | null, adminId: string, now: Date = new Date()): Promise<boolean> {
+export async function answerAssistance(personId: string, requestId: string, text: string, seen: string, adminId: string, now: Date = new Date()): Promise<boolean> {
   const words = text.trim().slice(0, MESSAGE_MOST);
   const answered = await inTurn(personId, async (tx) => {
     const held = await tx.assistanceRequest.findFirst({ where: { id: requestId, personId } });
     if (!held) return null;
-    if ((held.waitingSince?.toISOString() ?? null) !== seen) throw new AlreadyAnswered(await nameOf(held.answeredById));
+    if (seenOf(held) !== seen) throw new AlreadyAnswered(await nameOf(held.answeredById));
     await tx.assistanceRequest.update({ where: { id: held.id }, data: { waitingSince: null, answeredAt: now, answeredById: adminId } });
     const message = await tx.assistanceMessage.create({ data: { requestId: held.id, fromTeam: true, authorId: adminId, text: words, createdAt: now } });
     // In the same save: an answer marked as sent is one the Brick has to say
@@ -271,6 +274,6 @@ export async function remindUnanswered(now: Date = new Date()): Promise<void> {
         card: { buttons: orbitButton('Open People', '/admin/people') },
       });
     }
-    await prisma.assistanceRequest.updateMany({ where: { id: request.id, remindedAt: null }, data: { remindedAt: now } });
+    await prisma.assistanceRequest.updateMany({ where: { id: request.id, waitingSince: request.waitingSince, remindedAt: null }, data: { remindedAt: now } });
   }
 }

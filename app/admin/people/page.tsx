@@ -304,7 +304,7 @@ function Help({
           sendJson(
             `/api/admin/people/${encodeURIComponent(personId)}/answer`,
             "POST",
-            { request: help.id, seen: help.waitingSince, text },
+            { request: help.id, seen: help.seen, text },
           )
         }
         onSent={onChanged}

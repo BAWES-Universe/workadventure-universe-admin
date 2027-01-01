@@ -103,7 +103,7 @@ describe('People page', () => {
   });
 
   it('shows what a request for assistance is about, and sends the answer with the wait it answers', async () => {
-    const help = { id: 'help-1', words: 'Request assistance · Gmail', wordsAr: 'طلب مساعدة · Gmail', title: 'App use for December is used up', line: 'Scout can’t use Gmail until 1 January', askedAt: at, waitingSince: at, answeredBy: null, messages: [{ fromTeam: false, text: 'I need it for orders', at }] };
+    const help = { id: 'help-1', words: 'Request assistance · Gmail', wordsAr: 'طلب مساعدة · Gmail', title: 'App use for December is used up', line: 'Scout can’t use Gmail until 1 January', askedAt: at, waitingSince: at, seen: 'as-seen', answeredBy: null, messages: [{ fromTeam: false, text: 'I need it for orders', at }] };
     fetchMock.mockImplementation((url: string) => ok(url.startsWith('/api/admin/people?') ? { ...list, people: [{ ...list.people[0], help: { words: help.words, wordsAr: help.wordsAr, answeredBy: null } }] } : url === '/api/admin/people/lina' ? { ...person, askedAt: null, askId: null, help: [help] } : {}));
     await open();
     expect(screen.getByTestId('people-row').textContent).toContain('Request assistance · Gmail');
@@ -114,7 +114,7 @@ describe('People page', () => {
     expect(screen.queryByRole('button', { name: 'Message Lina' })).toBeNull();
     fireEvent.change(screen.getByRole('textbox', { name: 'Write an answer' }), { target: { value: 'We added more.' } });
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/answer', expect.objectContaining({ method: 'POST', body: JSON.stringify({ request: 'help-1', seen: at, text: 'We added more.' }) })));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/answer', expect.objectContaining({ method: 'POST', body: JSON.stringify({ request: 'help-1', seen: 'as-seen', text: 'We added more.' }) })));
   });
 
   it('says who already answered', async () => {

@@ -6,7 +6,7 @@ import { AlreadyAnswered, MESSAGE_MOST, answerAssistance } from '@/lib/assistanc
 
 export const runtime = 'nodejs';
 
-const schema = z.object({ request: z.string().min(1).max(64), seen: z.string().max(40).nullable(), text: z.string().max(4000) }).strict();
+const schema = z.object({ request: z.string().min(1).max(64), seen: z.string().max(64), text: z.string().max(4000) }).strict();
 
 /** POST /api/admin/people/:id/answer `{ request, seen, text }` - answers their "Request assistance"; their Brick says it to them. */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {

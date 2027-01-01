@@ -7,7 +7,7 @@ import { getMeterSettingsStrict } from '@/lib/meter';
 import { everyoneWaiting } from '@/lib/meter-requests';
 import { tellPerson } from '@/lib/brick-tell';
 import { noWords } from '@/lib/say-no';
-import { SHOWN_DAYS } from '@/lib/assistance';
+import { SHOWN_DAYS, seenOf } from '@/lib/assistance';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { runningExtra } from '@/lib/meter-grants';
 import { peopleWithExtras, readExtraFor, type ExtraKind } from '@/lib/limit-extras';
@@ -107,12 +107,14 @@ async function withExtra(now: Date): Promise<Map<string, Date>> {
  */
 async function helpRequests(now: Date, personId?: string) {
   const since = new Date(now.getTime() - SHOWN_DAYS * DAY);
-  const rows = await prisma.assistanceRequest.findMany({
-    where: { ...(personId ? { personId } : {}), OR: [{ waitingSince: { not: null } }, { answeredAt: { gte: since }, NOT: { ref: { startsWith: 'ask:' } } }] },
-    orderBy: [{ waitingSince: { sort: 'asc', nulls: 'last' } }, { answeredAt: 'desc' }],
-    include: { messages: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
-    take: 200,
-  });
+  const theirs = personId ? { personId } : {};
+  const include = { messages: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } } satisfies Prisma.AssistanceRequestInclude;
+  // Everyone who waits is listed; only the answered ones are cut to the latest
+  const [waiting, answered] = await Promise.all([
+    prisma.assistanceRequest.findMany({ where: { ...theirs, waitingSince: { not: null } }, orderBy: { waitingSince: 'asc' }, include }),
+    prisma.assistanceRequest.findMany({ where: { ...theirs, waitingSince: null, answeredAt: { gte: since }, NOT: { ref: { startsWith: 'ask:' } } }, orderBy: { answeredAt: 'desc' }, include, take: 200 }),
+  ]);
+  const rows = [...waiting, ...answered];
   const ids = [...new Set(rows.flatMap((row) => (row.answeredById ? [row.answeredById] : [])))];
   const admins = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } }) : [];
   const names = new Map(admins.map((admin) => [admin.id, admin.name?.trim() || admin.email || 'Someone']));
@@ -127,6 +129,7 @@ const helpView = (row: Awaited<ReturnType<typeof helpRequests>>[number]): HelpVi
   line: row.line,
   askedAt: (row.waitingSince ?? row.createdAt).toISOString(),
   waitingSince: row.waitingSince?.toISOString() ?? null,
+  seen: seenOf(row),
   answeredBy: row.answeredBy,
   messages: row.messages.map((message) => ({ fromTeam: message.fromTeam, text: message.text, at: message.createdAt.toISOString() })),
 });

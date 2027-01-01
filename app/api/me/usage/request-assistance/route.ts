@@ -9,7 +9,8 @@ export const runtime = 'nodejs';
 const respond = (request: NextRequest, body: unknown, status = 200) => meRespond(request, body, status, 'GET, POST, OPTIONS');
 
 const id = z.string().min(1).max(255);
-const note = z.string().max(4000);
+// Too long is refused, never cut: what they wrote is sent whole or not at all
+const note = z.string().max(4000).refine((text) => text.trim().length <= MESSAGE_MOST);
 const askSchema = z
   .object({ about: z.enum(ABOUT), note: note.optional(), grantKey: id.optional(), lotId: id.optional(), botId: id.optional(), app: z.string().max(200).optional(), timeZone: z.string().max(64).optional() })
   .strict();

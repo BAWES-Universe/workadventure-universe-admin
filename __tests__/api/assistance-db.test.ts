@@ -7,7 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
-import { AlreadyAnswered, MESSAGES_A_DAY, OVERDUE_MS, answerAssistance, messageAboutAsk, myRequests, remindUnanswered, requestAssistance, writeBack } from '@/lib/assistance';
+import { AlreadyAnswered, MESSAGES_A_DAY, MESSAGE_MOST, OVERDUE_MS, answerAssistance, messageAboutAsk, myRequests, remindUnanswered, requestAssistance, writeBack } from '@/lib/assistance';
 import { listPeople, personDetail, sayNo } from '@/lib/people-overview';
 import { tellingsToSay } from '@/lib/brick-tell';
 import { getSessionUser } from '@/lib/auth-session';
@@ -61,6 +61,8 @@ run('request assistance', () => {
   });
 
   const ask = () => requestAssistance(omar, { about: 'apps', botId: brick, app: 'Gmail' }, now);
+  /** What an admin who opens the person's page now is looking at. */
+  const seen = async (personId: string) => (await personDetail(personId, admin, later(30_000)))!.help[0].seen;
 
   it('sends what stopped in words Orbit writes, once however often it is tapped', async () => {
     const first = await ask();
@@ -98,23 +100,89 @@ run('request assistance', () => {
   it('says the answer in the chat it was asked in, with "Write back", and shows who answered', async () => {
     const sent = await ask();
     const id = sent.status === 'sent' ? sent.id : '';
-    expect(await answerAssistance(omar, id, 'We added more for December.', now.toISOString(), admin, later(60_000))).toBe(true);
+    const looked = await seen(omar);
+    expect(await answerAssistance(omar, id, 'We added more for December.', looked, admin, later(60_000))).toBe(true);
     expect(await told()).toEqual([expect.objectContaining({ userId: omar, botId: brick, text: '**The Universe team answered:**\n\nWe added more for December.', card: { buttons: [{ label: 'Write back', href: `#reply=${id}` }] } })]);
     expect((await tellingsToSay(later(60_000)))[0].botIds[0]).toBe(brick);
     const [row] = (await listPeople('stopped', '', later(120_000))).people;
     expect([row.askedAt, row.help]).toEqual([null, { words: 'Request assistance · Gmail', wordsAr: 'طلب مساعدة · Gmail', answeredBy: 'Sara Admin' }]);
     // A second admin who was still looking at the wait sends nothing
-    await expect(answerAssistance(omar, id, 'Me too', now.toISOString(), other, later(90_000))).rejects.toThrow(AlreadyAnswered);
-    await expect(answerAssistance(omar, id, 'Me too', now.toISOString(), other, later(90_000))).rejects.toThrow('Sara Admin already answered. Nothing was sent.');
+    await expect(answerAssistance(omar, id, 'Me too', looked, other, later(90_000))).rejects.toThrow(AlreadyAnswered);
+    await expect(answerAssistance(omar, id, 'Me too', looked, other, later(90_000))).rejects.toThrow('Sara Admin already answered. Nothing was sent.');
     expect(await told()).toHaveLength(1);
     // Someone else's request is not found under this person
-    expect(await answerAssistance(lina, id, 'Hello', null, admin, later(90_000))).toBe(false);
+    expect(await answerAssistance(lina, id, 'Hello', looked, admin, later(90_000))).toBe(false);
+  });
+
+  it('lets one of two admins add to a request that is already answered', async () => {
+    const sent = await ask();
+    const id = sent.status === 'sent' ? sent.id : '';
+    await answerAssistance(omar, id, 'Done.', await seen(omar), admin, later(1_000));
+    // Both open the page now, with nobody waiting
+    const looked = await seen(omar);
+    expect(await answerAssistance(omar, id, 'One more thing.', looked, admin, later(2_000))).toBe(true);
+    await expect(answerAssistance(omar, id, 'Me too', looked, other, later(3_000))).rejects.toThrow(AlreadyAnswered);
+    expect((await told()).map((telling) => telling.text)).toHaveLength(2);
+  });
+
+  it(`refuses a message over ${MESSAGE_MOST} characters instead of cutting it`, async () => {
+    const refusal = { error: `Say what stopped; a message is at most ${MESSAGE_MOST} characters` };
+    const long = await call({ about: 'apps', botId: brick, note: 'x'.repeat(MESSAGE_MOST + 1) });
+    expect([long.status, await long.json()]).toEqual([400, refusal]);
+    expect(await prisma.assistanceRequest.count()).toBe(0);
+    // The length is the words', not the space around them
+    const fits = await call({ about: 'apps', botId: brick, note: `  ${'x'.repeat(MESSAGE_MOST)}  ` });
+    expect(fits.status).toBe(201);
+    const { id } = await fits.json();
+    const back = await call({ about: 'reply', id, note: 'y'.repeat(MESSAGE_MOST + 1) });
+    expect([back.status, await back.json()]).toEqual([400, refusal]);
+    expect((await prisma.assistanceMessage.findMany()).map((message) => message.text.length)).toEqual([MESSAGE_MOST]);
+  });
+
+  it('never marks a new wait as reminded because of an old one', async () => {
+    const sent = await ask();
+    const id = sent.status === 'sent' ? sent.id : '';
+    // While the reminder for the first wait is being said, it is answered and they write back
+    const create = prisma.brickTelling.createMany.bind(prisma.brickTelling);
+    const spy = jest.spyOn(prisma.brickTelling, 'createMany').mockImplementationOnce(((args: Parameters<typeof create>[0]) =>
+      (async () => {
+        const made = await create(args);
+        await prisma.assistanceRequest.update({ where: { id }, data: { waitingSince: later(OVERDUE_MS), remindedAt: null } });
+        return made;
+      })()) as unknown as typeof prisma.brickTelling.createMany);
+    await remindUnanswered(later(OVERDUE_MS));
+    spy.mockRestore();
+    expect((await prisma.assistanceRequest.findUniqueOrThrow({ where: { id } })).remindedAt).toBeNull();
+    await remindUnanswered(later(2 * OVERDUE_MS));
+    expect((await told()).filter((telling) => telling.userId === admin)).toHaveLength(2);
+  });
+
+  it('lists everyone who waits, however many there are', async () => {
+    await prisma.assistanceRequest.createMany({
+      data: Array.from({ length: 200 }, (_, index) => ({ personId: lina, about: 'replies', ref: `day-${index}`, title: 'Universe AI replies are used up', createdAt: now, waitingSince: now })),
+    });
+    await requestAssistance(omar, { about: 'apps' }, later(60_000));
+    const list = await listPeople('stopped', '', later(120_000));
+    expect(list.people.map((person) => person.name)).toEqual(['Lina Test', 'Omar Test']);
+  });
+
+  it('can say the answer through the Brick they asked in, when they have none of their own', async () => {
+    const sent = await requestAssistance(lina, { about: 'apps', botId: brick }, now);
+    const id = sent.status === 'sent' ? sent.id : '';
+    await answerAssistance(lina, id, 'Done.', await seen(lina), admin, later(1_000));
+    expect((await tellingsToSay(later(2_000))).map((telling) => telling.botIds)).toEqual([[brick]]);
+    // A Brick that is off, or gone, says nothing: the answer waits
+    await prisma.bot.update({ where: { id: brick }, data: { enabled: false } });
+    expect(await tellingsToSay(later(3_000))).toEqual([]);
+    await prisma.bot.update({ where: { id: brick }, data: { enabled: false, deletedAt: now, goneAt: now } });
+    expect(await tellingsToSay(later(4_000))).toEqual([]);
+    await prisma.bot.update({ where: { id: brick }, data: { enabled: true, deletedAt: null, goneAt: null } });
   });
 
   it('takes a note written back, only from its own person, and waits again', async () => {
     const sent = await ask();
     const id = sent.status === 'sent' ? sent.id : '';
-    await answerAssistance(omar, id, 'Done.', now.toISOString(), admin, later(1_000));
+    await answerAssistance(omar, id, 'Done.', await seen(omar), admin, later(1_000));
     expect(await writeBack(lina, id, 'not mine', later(2_000))).toEqual({ status: 'not_found' });
     expect(await writeBack(omar, id, '  Gmail still says no.  ', later(3_000))).toMatchObject({ status: 'sent', created: true, askedAt: later(3_000).toISOString() });
     // Sent again after a lost answer: still one message
