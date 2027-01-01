@@ -43,6 +43,7 @@ export interface RanOut {
 }
 
 export interface LimitsOverview {
+  universeAi?: UniverseAiMonth | null;
   each: {
     aiReplies: { signedIn: number; guest: number; windowHours: number };
     computers: MoneyDefaultView;
@@ -91,4 +92,22 @@ export function ranOutWords(stat: RanOut, ar = false): string {
   const who = (count: number) => (stat.of === null ? `${count.toLocaleString('en')} ${count === 1 ? 'person' : 'people'}` : `${count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people`);
   const first = stat.count === null ? null : `${who(stat.count)} ran out ${stat.period}.`;
   return [first, stat.most === null ? null : MOST_WORDS[stat.most]].filter(Boolean).join(' ');
+}
+
+/** Monthly figures are read-only and independent of the shared limits. */
+export interface UniverseAiMonth {
+  spentMicros: number | null;
+  priced: number;
+  unpriced: number;
+}
+
+export function universeAiMonthWords(month: UniverseAiMonth, ar: boolean): string {
+  const { spentMicros, unpriced } = month;
+  const amount = spentMicros === null
+    ? (ar ? 'السعر غير معروف' : 'No known price')
+    : new Intl.NumberFormat(ar ? 'ar-SA' : 'en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6 }).format(spentMicros / 1_000_000);
+  if (!unpriced) return amount;
+  const count = unpriced.toLocaleString(ar ? 'ar-SA' : 'en-US');
+  const missing = ar ? `عمليات بلا سعر معروف (${count})` : `${count} unpriced ${unpriced === 1 ? 'event' : 'events'}`;
+  return `${amount} · ${missing}`;
 }

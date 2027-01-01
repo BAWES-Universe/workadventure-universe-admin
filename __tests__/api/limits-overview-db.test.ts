@@ -48,6 +48,21 @@ run('the short Limits page’s figures', () => {
     expect(overview.stats).toEqual({ aiReplies: undefined, computers: undefined, appUses: undefined });
   });
 
+  it('reports the Universe AI subtotal separately from shared limits and App spending', async () => {
+    await use('person', 500_000, now);
+    const event = await prisma.meterEvent.create({
+      data: { eventId: randomUUID(), kind: 'model_call', pool: 'chat', occurredAt: now, personKey: 'person:reader', payerKind: 'universe', quantity: 1, unit: 'call', costMicros: 2_500_000, basis: 'measured' },
+    });
+    try {
+      const overview = await getLimitsOverview(now);
+      expect(overview.universeAi).toEqual({ spentMicros: 2_500_000, priced: 1, unpriced: 0 });
+      expect(overview.together.map(({ key }) => key)).toEqual(['apps', 'computers', 'voice', 'gifts']);
+      expect(overview.together.find(({ key }) => key === 'gifts')?.accountBudget).toBeUndefined();
+    } finally {
+      await prisma.meterEvent.delete({ where: { id: event.id } });
+    }
+  });
+
   const settings = (appUseMemberCeilingMicros: number) => ({ appUseCeilingMicros: 10_000, appUseMemberCeilingMicros });
   const stoppedLastMonth = (personId: string) => recordLimitStop({ product: 'apps', personId, botId: 'brick-1', reason: 'person' }, lastMonth);
   const appWords = async () => ranOutWords((await getLimitsOverview(now)).stats.appUses!);

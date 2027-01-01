@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/nextjs';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { sweepComputers } from '@/lib/computer';
 import { sweepPausedSignIns } from '@/lib/computer-browser-profile';
+import { tellUniverseAiMonth } from '@/lib/universe-ai-month';
 import { checkBudget } from '@/lib/budget/check';
 
 export const runtime = 'nodejs';
@@ -30,7 +31,7 @@ export async function POST(request: NextRequest) {
     await sweepPausedSignIns();
     // The budget warnings are looked at on this same schedule, every so often; a failure there never touches the sweep
     try {
-      await checkBudget();
+      if (await checkBudget()) await tellUniverseAiMonth();
     } catch (error) {
       Sentry.captureException(error, { tags: { area: 'budget' } });
       console.error('[Budget] The warning check failed:', error instanceof Error ? error.message : 'unknown');

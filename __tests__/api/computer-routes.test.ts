@@ -19,6 +19,8 @@ import { POST as reviewRoute } from '@/app/api/bots/[id]/computer-route-review/r
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { resolveUsagePerson } from '@/lib/usage-person';
+import { checkBudget } from '@/lib/budget/check';
+import { tellUniverseAiMonth } from '@/lib/universe-ai-month';
 import * as computer from '@/lib/computer';
 import * as visitsLib from '@/lib/computer-visits';
 import * as notesLib from '@/lib/computer-job-notes';
@@ -29,6 +31,8 @@ import { START_REFUSALS, startStateOf } from '@/lib/computer-values';
 jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn() } } }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
 jest.mock('@/lib/usage-person', () => ({ resolveUsagePerson: jest.fn() }));
+jest.mock('@/lib/budget/check', () => ({ checkBudget: jest.fn() }));
+jest.mock('@/lib/universe-ai-month', () => ({ tellUniverseAiMonth: jest.fn() }));
 jest.mock('@/lib/computer');
 jest.mock('@/lib/computer-visits');
 jest.mock('@/lib/computer-job-notes');
@@ -1041,6 +1045,22 @@ describe('the bot server’s calls', () => {
     lib.sweepComputers.mockResolvedValue({ stopped: 1, released: 0, started: 2 });
     expect(await (await sweepRoute(asBot('/x'))).json()).toEqual({ stopped: 1, released: 0, started: 2 });
     expect(profiles.sweepPausedSignIns).toHaveBeenCalledTimes(1);
+  });
+
+  it('only refreshes the daily notice on a claimed budget pass, and a notice failure cannot change the sweep', async () => {
+    const counts = { stopped: 1, released: 2, started: 3 };
+    lib.sweepComputers.mockResolvedValue(counts);
+    jest.mocked(checkBudget).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    expect(await (await sweepRoute(asBot('/x'))).json()).toEqual(counts);
+    expect(tellUniverseAiMonth).not.toHaveBeenCalled();
+    jest.mocked(tellUniverseAiMonth).mockRejectedValueOnce(new Error('notice unavailable'));
+    const mute = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await (await sweepRoute(asBot('/x'))).json()).toEqual(counts);
+      expect(tellUniverseAiMonth).toHaveBeenCalledTimes(1);
+    } finally {
+      mute.mockRestore();
+    }
   });
 
   it('the cleanup of expired sign-ins still runs when the main sweep fails, and the main sweep’s failure is still the answer (500)', async () => {

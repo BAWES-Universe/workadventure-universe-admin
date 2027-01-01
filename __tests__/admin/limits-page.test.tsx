@@ -35,6 +35,27 @@ beforeEach(() => {
 });
 
 describe('Limits page', () => {
+  it('shows monthly Universe AI spending and unpriced events without opening an editor or writing', async () => {
+    fetchMock.mockImplementation(() => ok({ ...overview, universeAi: { spentMicros: 12_340_000, priced: 11, unpriced: 3 } }));
+    render(<LimitsPage />);
+    const card = await screen.findByRole('region', { name: 'Everyone together' });
+    const title = within(card).getByText('Universe AI this month');
+    const total = within(card).getByRole('definition');
+    expect(total.textContent).toBe('$12.34 · 3 unpriced events');
+    expect(title.closest('button')).toBeNull();
+    fireEvent.click(total);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith('/api/admin/limits', expect.objectContaining({ method: 'GET' }));
+  });
+
+  it('keeps the other figures available if the monthly total cannot be read', async () => {
+    fetchMock.mockImplementation(() => ok({ ...overview, universeAi: null }));
+    render(<LimitsPage />);
+    expect(await screen.findByText('Total unavailable')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Change Apps: 61% used' })).toBeTruthy();
+  });
+
   it('leaves an account-controlled gifts budget alone, even on a click', async () => {
     fetchMock.mockImplementation(() => ok({ ...overview, together: overview.together.map((row) => ({ ...row, accountBudget: row.key === 'gifts' })) }));
     render(<LimitsPage />);
@@ -48,9 +69,12 @@ describe('Limits page', () => {
   it('uses Arabic labels and right-to-left layout without changing the stored units', async () => {
     const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
     try {
+      fetchMock.mockImplementation(() => ok({ ...overview, universeAi: { spentMicros: null, priced: 0, unpriced: 7 } }));
       render(<LimitsPage />);
       const button = await screen.findByRole('button', { name: 'تعديل التطبيقات: استُخدم 61٪' });
       expect(screen.getByTestId('limits-page').dir).toBe('rtl');
+      expect(screen.getByText('ذكاء Universe الاصطناعي هذا الشهر')).toBeTruthy();
+      expect(screen.getByRole('definition').textContent).toContain('السعر غير معروف');
       fireEvent.click(button);
       const field = await screen.findByRole('textbox', { name: 'التطبيقات للجميع' });
       expect(Number((field as HTMLInputElement).value)).toBe(10);
