@@ -126,6 +126,49 @@ run('rooms a Brick may show, in a real database', () => {
     }
   });
 
+  it("puts the person's own room first, then a team's, then the Brick's, and the one they use most among their own", async () => {
+    await startVisit(brickId, sara, first.roomUrl);
+    const team = await prisma.world.findFirstOrThrow({ where: { universeId: other.id } });
+    const mine = await prisma.universe.create({ data: { slug: `mine-${tag}`, name: `mine ${tag}`, ownerId: sara } });
+    universes.push(mine.id);
+    const home = await prisma.world.create({ data: { universeId: mine.id, slug: 'hq', name: 'HQ' } });
+    await prisma.room.create({ data: { worldId: home.id, slug: 'attic', name: 'Attic' } });
+    const den = await prisma.room.create({ data: { worldId: home.id, slug: 'den', name: 'Den' } });
+    await prisma.worldMember.create({ data: { userId: sara, worldId: team.id, tags: [] } });
+    const ask = async () =>
+      (await findPlaces(brickId, saraUuid, { query: '', signedIn: true }))!.map(
+        (place) => `${place.room}${place.yours ? ' yours' : ''}${place.member ? ' member' : ''}`,
+      );
+    try {
+      expect(await ask()).toEqual(['Attic yours', 'Den yours', 'Lounge member', 'Vault member', 'Lounge']);
+      await prisma.roomAccess.create({
+        data: {
+          userId: sara,
+          ipAddress: '127.0.0.1',
+          universeId: mine.id,
+          worldId: home.id,
+          roomId: den.id,
+          universeSlug: mine.slug,
+          worldSlug: home.slug,
+          roomSlug: den.slug,
+          playUri: `${BASE}/@/${mine.slug}/hq/den`,
+        },
+      });
+      expect((await ask()).slice(0, 2)).toEqual(['Den yours', 'Attic yours']);
+      // The most visited match must still win when its name sorts beyond the first read.
+      await prisma.room.createMany({
+        data: Array.from({ length: 501 }, (_, index) => ({ worldId: home.id, name: `A ${index}`, slug: `a-${index}` })),
+      });
+      expect((await ask())[0]).toBe('Den yours');
+      // A guest is told nothing is theirs
+      expect((await findPlaces(brickId, saraUuid, { query: '' }))!.some((place) => place.yours || place.member)).toBe(false);
+    } finally {
+      await prisma.worldMember.deleteMany({ where: { userId: sara, worldId: team.id } });
+      await prisma.universe.delete({ where: { id: mine.id } });
+      universes.splice(universes.indexOf(mine.id), 1);
+    }
+  });
+
   it("gives a template's picture only while the room still uses that template's map", async () => {
     await startVisit(brickId, sara, first.roomUrl);
     const picture = async () => (await findPlaces(brickId, saraUuid, { query: 'lounge', signedIn: true }))![0].pictureUrl;
