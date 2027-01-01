@@ -1143,7 +1143,7 @@ export async function editVersionPicture(id:string, number:number, viewer:Viewer
  */
 async function ownersLine(tx: Prisma.TransactionClient, id: string, line: string | null, now: Date): Promise<void> {
   const artifact = await tx.artifact.findUniqueOrThrow({ where: { id }, select: { publishedVersion: true, latestVersion: true } });
-  const versions = await tx.artifactVersion.findMany({ where: { artifactId: id }, select: { id: true, number: true, line: true, blank: true } });
+  const versions = await tx.artifactVersion.findMany({ where: { artifactId: id }, select: { id: true, number: true, line: true } });
   await tx.artifactVersion.updateMany({ where: { artifactId: id }, data: { line, lineEdited: true, lineSuggestionSeen: true } });
   const changed = versions.filter((version) => version.line !== line);
   if (!changed.length) return;
@@ -1152,8 +1152,10 @@ async function ownersLine(tx: Prisma.TransactionClient, id: string, line: string
   await tx.discoverListing.updateMany({ where: { item: { artifactId: id }, versionNumber: { in: changed.map((version) => version.number) }, heldReason: { not: null } }, data: { heldReason: null } });
   if (changed.some((version) => version.number === shown)) await reconcileDiscover(tx, { kind: 'artifact', id }, { now, wordsChanged: shown });
   // A card drawn from words has the old line on it. It stays until the new one is there. A try still running may yet turn
-  // out to be such a card, drawn with the old line, so it is asked again too
-  for (const version of changed) await retakePreviews(tx, version.id, ['still'], { onlyRunning: !version.blank });
+  // out to be such a card, drawn with the old line, so it is asked again too. Which are such cards is read only now: one can
+  // be saved while the line is being written, and the write holds these rows until this ends
+  const drawn = await tx.artifactVersion.findMany({ where: { id: { in: changed.map((version) => version.id) } }, select: { id: true, blank: true } });
+  for (const version of drawn) await retakePreviews(tx, version.id, ['still'], { onlyRunning: !version.blank });
 }
 
 const destinationOf = (artifact: { openScope: string }) => (artifact.openScope === 'public' ? 'discover' : 'link');

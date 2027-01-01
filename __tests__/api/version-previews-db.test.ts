@@ -321,6 +321,22 @@ run('pictures and origins, in a real database', () => {
     expect(await still(target)).toMatchObject({ state: 'waiting', tries: 0, lease: null });
   });
 
+  it('a card saved as words while the new words are being written is drawn again', async () => {
+    const { id } = await page(['card', 'link'], { line: 'Old' });
+    await change(id);
+    const target = (await version(id, 1)).id;
+    let edited: Promise<unknown> = Promise.resolve();
+    // As a finished try saves: the card and that it is done land while the edit is under way
+    await prisma.$transaction(async (tx) => {
+      await tx.artifactVersion.update({ where: { id: target }, data: { blank: true } });
+      await tx.previewJob.updateMany({ where: { target }, data: { state: 'done' } });
+      edited = editVersionPicture(id, 2, viewer(), { line: 'New' }, ctx());
+      await new Promise((done) => setTimeout(done, 500));
+    });
+    await edited;
+    expect(await still(target)).toMatchObject({ state: 'waiting', tries: 0 });
+  });
+
   it('a try that was overtaken by a new ask cannot finish it', async () => {
     const { id } = await page(['card', 'link'], { blank: true, line: 'Old' });
     const target = (await version(id)).id;
