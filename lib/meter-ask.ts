@@ -23,9 +23,21 @@ export async function requestExtraUsage(personId: string, category: RunsOut, via
   if (before === 'not_used_up' || before === 'unreadable') return { status: before } as const;
   const { request: open, created } = await askForMore(personId, new Date(), before, viaBrickId);
   // Extra usage landed during this insert. Never erase another request, an answered request, or one whose new standing is unknown.
-  if (created && standing(await memberUsage(personId), category) === 'not_used_up') {
-    await prisma.meterRequest.deleteMany({ where: { id: open.id, answeredAt: null } });
-    return { status: 'not_used_up' } as const;
+  if (created) {
+    const after = standing(await memberUsage(personId), category);
+    if (after === 'not_used_up') {
+      await prisma.meterRequest.deleteMany({ where: { id: open.id, answeredAt: null } });
+      return { status: 'not_used_up' } as const;
+    }
+    if (after !== 'unreadable' && after !== before) {
+      // Only retry our own still-open insert. The normal ask path rechecks the Brick and reuses
+      // an existing ask in the new category if a second tap got there first.
+      const removed = await prisma.meterRequest.deleteMany({ where: { id: open.id, answeredAt: null } });
+      if (removed.count) {
+        const retry = await askForMore(personId, new Date(), after, viaBrickId);
+        return { status: 'asked', created: retry.created, askedAt: retry.request.createdAt.toISOString() } as const;
+      }
+    }
   }
   return { status: 'asked', created, askedAt: open.createdAt.toISOString() } as const;
 }

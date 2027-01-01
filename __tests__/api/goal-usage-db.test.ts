@@ -90,6 +90,28 @@ run('goals and tasks on the Usage page', () => {
     expect(await goalsRoom(omar.id)).not.toHaveProperty('whole');
   });
 
+  it('excludes only the latest recoverable run’s own steps and daily slot from its wait, never from totals', async () => {
+    const owner = await person('recover');
+    await openWindow(owner);
+    const watch = await item(owner, { heldSince: new Date() });
+    const other = await item(owner, { heldSince: new Date() });
+    const lost = await ran(watch.id, {
+      state: 'dropped', finishedAt: new Date(), error: 'There was no room in the usage for goals and tasks',
+    });
+    await replies(owner, share, { channel: 'task', brickRunId: lost.id });
+    const { runsPerDay } = await getBrickLimits();
+    for (let i = 1; i < runsPerDay; i++) await ran(other.id);
+    const usage = await goalUsage(owner.id);
+    expect(usage).toMatchObject({ state: 'share_full', split: { tasks: share }, runsToday: { used: runsPerDay } });
+    expect(usage.waiting).toEqual([expect.objectContaining({ itemId: other.id, reason: 'share_full' })]);
+    await replies(owner, total - share);
+    const full = await goalUsage(owner.id);
+    expect(full.waiting.find(one => one.itemId === watch.id)).toMatchObject({ reason: 'window_full', eligibleAt: full.resumesAt });
+    await prisma.brickItemRun.update({ where: { id: lost.id }, data: { deliveredEventId: 'already-sent' } });
+    const sent = await goalUsage(owner.id);
+    expect(sent.waiting.find(one => one.itemId === watch.id)?.eligibleAt).toBe(sent.waiting.find(one => one.itemId === other.id)?.eligibleAt);
+  });
+
   it('still counts what the window used under a grant with no limit, so the figures add up with the runs', async () => {
     const huda = await person('huda');
     await openWindow(huda);
