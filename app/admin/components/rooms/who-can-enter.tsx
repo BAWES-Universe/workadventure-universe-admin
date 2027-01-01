@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useEffect, useState } from 'react';
 import { AudioLines } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -53,6 +55,7 @@ export function WhoCanEnter({
   chosen: string[] | null;
   onChoose: (ids: string[]) => void;
 }) {
+  const ar = useArabic();
   const { roles, hidden } = entry;
   const picked = (chosen ?? saved).filter((id) => roles.some((role) => role.id === id && role.key !== 'member'));
   const member = roles.find((role) => role.key === 'member');
@@ -70,9 +73,9 @@ export function WhoCanEnter({
   }
 
   return (
-    <div className="grid gap-3 pt-3">
+    <div dir={ar ? 'rtl' : 'ltr'} className="grid gap-3 pt-3">
       <h3 id="who-can-enter-roles" className="text-sm font-semibold">
-        Roles
+        {ar ? 'الأدوار' : 'Roles'}
       </h3>
       <div role="group" aria-labelledby="who-can-enter-roles" className="flex flex-wrap gap-2">
         {roles.map((role) => (
@@ -86,18 +89,18 @@ export function WhoCanEnter({
           </PickChip>
         ))}
       </div>
-      <p className="text-sm text-muted-foreground">Member is everyone who joined.</p>
+      <p className="text-sm text-muted-foreground">{ar ? 'كل من انضم يُعدّ عضوًا.' : 'Member is everyone who joined.'}</p>
       <p className="rounded-2xl bg-foreground/[.05] px-3.5 py-3 text-sm leading-8" data-testid="who-can-enter-summary">
         {everyMember ? (
-          'Open to everyone who joined this world, and the owner.'
+          ar ? 'متاحة لكل من انضم إلى هذا العالم وللمالك.' : 'Open to everyone who joined this world, and the owner.'
         ) : (
           <>
-            Open to{' '}
+            {ar ? 'متاحة لـ ' : 'Open to '}
             {names.map((role) => (
               <RolePill key={role.id} name={role.name} color={role.color} className="ms-1 align-middle first-of-type:ms-0" />
             ))}
-            {hidden > 0 && ` ${hidden} hidden ${hidden === 1 ? 'role' : 'roles'}`}
-            {names.length + hidden > 0 ? (adminPicked ? ' and the owner.' : ', admins and the owner.') : 'admins and the owner.'}
+            {hidden > 0 && (ar ? ` وأدوار مخفية عددها ${hidden}` : ` ${hidden} hidden ${hidden === 1 ? 'role' : 'roles'}`)}
+            {ar ? (adminPicked ? ' وللمالك.' : ' وللمسؤولين والمالك.') : names.length + hidden > 0 ? (adminPicked ? ' and the owner.' : ', admins and the owner.') : 'admins and the owner.'}
           </>
         )}
       </p>
@@ -132,30 +135,32 @@ export function LeavingSheet({
   onSave: () => void;
   onCancel: () => void;
 }) {
+  const ar = useArabic();
   const count = preview ? preview.leaving.length + preview.unnamed : 0;
   return (
     <FormSheet
+      arabic={ar}
       open={!!preview}
       onOpenChange={(open) => !open && !saving && onCancel()}
-      title={preview?.unknown ? 'Couldn’t check who is inside' : `${count} ${count === 1 ? 'person' : 'people'} will leave ${roomName}`}
+      title={ar ? (preview?.unknown ? 'تعذّر التحقّق ممن في الغرفة' : `عدد من سيغادرون ${roomName}: ${count}`) : preview?.unknown ? 'Couldn’t check who is inside' : `${count} ${count === 1 ? 'person' : 'people'} will leave ${roomName}`}
     >
       <p className="text-sm leading-7 text-muted-foreground">
         {preview?.unknown ? (
-          `Anyone in ${roomName} who may no longer enter will leave it.`
+          ar ? `سيغادر ${roomName} كل من لم يعد بإمكانه الدخول.` : `Anyone in ${roomName} who may no longer enter will leave it.`
         ) : !preview?.restricted ? (
-          'They’re inside now and haven’t joined this world.'
+          ar ? 'هم في الغرفة الآن ولم ينضموا إلى هذا العالم.' : 'They’re inside now and haven’t joined this world.'
         ) : roles.length === 0 ? (
-          'They’re inside now, without a role that opens it.'
+          ar ? 'هم في الغرفة الآن وليس لديهم دور يسمح لهم بالدخول.' : 'They’re inside now, without a role that opens it.'
         ) : (
           <>
-            They’re inside now, without{' '}
+            {ar ? 'هم في الغرفة الآن وليس لديهم دور ' : 'They’re inside now, without '}
             {roles.map((role) => (
               <RolePill key={role.id} name={role.name} color={role.color} className="mx-0.5 align-middle" />
             ))}
           </>
         )}
       </p>
-      <ul className="grid max-h-[40dvh] gap-2 overflow-y-auto" aria-label="People who will leave">
+      <ul className="grid max-h-[40dvh] gap-2 overflow-y-auto" aria-label={ar ? 'من سيغادرون' : 'People who will leave'}>
         {preview?.leaving.map((person, index) => (
           <li key={`${person.name}-${index}`} className="flex min-h-14 items-center gap-3 rounded-2xl border border-foreground/[.08] px-3 py-2">
             <WokaAvatar layers={person.woka} name={person.name} size={40} tinted round />
@@ -164,7 +169,7 @@ export function LeavingSheet({
               {person.inTalk && (
                 <span className="flex items-center gap-1.5 text-sm text-amber-700 dark:text-amber-400">
                   <AudioLines className="size-3.5" aria-hidden />
-                  In a talk now
+                  {ar ? 'في محادثة الآن' : 'In a talk now'}
                 </span>
               )}
             </span>
@@ -174,17 +179,17 @@ export function LeavingSheet({
       </ul>
       {!!preview?.unnamed && (
         <p className="text-sm text-muted-foreground">
-          {preview.leaving.length > 0 ? 'And ' : ''}
-          {preview.unnamed} who {preview.unnamed === 1 ? 'doesn’t' : 'don’t'} share where they are.
+          {ar ? `عدد من لا يشاركون موقعهم: ${preview.unnamed}.` :
+            `${preview.leaving.length > 0 ? 'And ' : ''}${preview.unnamed} who ${preview.unnamed === 1 ? 'doesn’t' : 'don’t'} share where they are.`}
         </p>
       )}
-      {!preview?.unknown && preview?.restricted && <p className="text-sm text-muted-foreground">To keep someone, give them the role first.</p>}
+      {!preview?.unknown && preview?.restricted && <p className="text-sm text-muted-foreground">{ar ? 'لإبقاء شخص في الغرفة، امنحه الدور أولًا.' : 'To keep someone, give them the role first.'}</p>}
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
         <Button variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
-          Cancel
+          {ar ? 'إلغاء' : 'Cancel'}
         </Button>
         <Button className="h-11 px-5" onClick={onSave} disabled={saving}>
-          {saving ? 'Saving…' : 'Save'}
+          {ar ? (saving ? 'جارٍ الحفظ…' : 'حفظ') : saving ? 'Saving…' : 'Save'}
         </Button>
       </div>
     </FormSheet>

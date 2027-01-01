@@ -46,7 +46,7 @@ export async function GET(
       const locked = await unseenRooms(viewer.user, { roomAccesses: { some: { userId: id } } });
       if (locked.size > 0) where.roomId = { notIn: [...locked] };
     }
-    
+
     // Get total count
     const total = await prisma.roomAccess.count({ where });
     

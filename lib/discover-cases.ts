@@ -1,9 +1,10 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { createHash } from 'node:crypto';
-import { committedBeforeFailure, discoverListingSql, expectHoldCount, holdListing, holdRevision, orphanSources, releaseHold, reviewableListing, reviewHoldSource, type ExpectHold } from '@/lib/discover';
+import { approveRefused, committedBeforeFailure, discoverListingSql, isRefusalRevision, expectHoldCount, holdListing, holdRevision, orphanSources, releaseHold, reviewableListing, reviewHoldSource, type ExpectHold } from '@/lib/discover';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
 import type { ReportReason } from '@/lib/discover-case-words';
+import type { NeedsChangesReason } from '@/lib/discover-reasons';
 import { notFound } from '@/lib/discover-http';
 import { DiscoverError } from '@/lib/discover-shelves';
 
@@ -151,6 +152,10 @@ type AdminCase = {
   held: boolean;
   /** Set when the case is about holds that reach the item from items that are gone: what a Release of them is checked against. */
   orphan: string | null;
+  /** The maker asks about a check that said no, and that is still the answer: the fixed reason it gave. A person can list it or keep it off. */
+  refused: NeedsChangesReason | null;
+  /** Where the refused version can be looked at (a page only). */
+  openPath: string | null;
   reviewAt: Date | null;
   /** What the admin looked at: a later action on the case, or a later hold or release of the item, is refused (see handleCase). */
   heldAt: Date | null;
@@ -171,7 +176,11 @@ export async function openCases(adminId: string, before?: number) {
       c."review_at" AS "reviewAt", c."held_at" AS "heldAt", c."held_rev" AS "openedFor",
       (SELECT count(*)::int FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold') AS "holdGen",
       (c."held_rev" IS NOT NULL AND i."universe_hold" IS NOT NULL
-        AND c."held_rev" = (SELECT count(*)::text FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold')) AS "held"
+        AND c."held_rev" = (SELECT count(*)::text FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold')) AS "held",
+      CASE WHEN i."universe_hold" IS NULL AND COALESCE(la."state", l."state") = 'needs_changes'
+        AND c."held_rev" = 'check:' || COALESCE(la."id", l."id") || ':' || COALESCE(la."epoch", l."epoch") THEN COALESCE(la."held_reason", l."held_reason") END AS "refused",
+      CASE WHEN c."held_rev" LIKE 'check:%' AND i."artifact_id" IS NOT NULL
+        THEN '/a/' || i."artifact_id" || '/v/' || COALESCE(la."version_number", l."version_number") END AS "openPath"
     FROM "discover_cases" c
     LEFT JOIN "discover_listings" l ON l."id" = c."listing_id"
     LEFT JOIN "discover_listings" la ON la."id" = c."review_listing_id"
@@ -204,7 +213,7 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
   // whose hold was set, lifted or replaced since (holdGen, checked under the item's lock): nothing here is read from the database to fill in
   // what the tab did not see.
   const open = { number, closedAt: null, reviewAt: seen.reviewAt, heldAt: seen.heldAt };
-  const asked = await prisma.discoverCase.findFirst({ where: open, select: { listingId: true, reviewListingId: true, itemId: true } });
+  const asked = await prisma.discoverCase.findFirst({ where: open, select: { listingId: true, reviewListingId: true, itemId: true, heldRev: true } });
   if (!asked) throw notFound();
   // Hold and Release, and the lines they write, are about the listing the appeal was made for (a newer version has another one), not the report's
   const found = { itemId: asked.itemId, listingId: asked.reviewListingId ?? asked.listingId };
@@ -229,6 +238,9 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
     if (action === 'hold') {
       // The reporter's reason and note are private. Send only the existing fixed policy code to the listing.
       await holdListing(found.listingId, 'policy', adminId, now, record, expectHoldCount(seen.holdGen));
+    } else if (action === 'release' && isRefusalRevision(asked.heldRev)) {
+      // A check said no and a person says yes: listed only if that no is still the answer there is
+      if (!seen.heldAt || !(await approveRefused(found.listingId, asked.heldRev, adminId, record))) throw new DiscoverError('changed', 409, 'What the check refused is not what is there now. Look again.');
     } else if (action === 'release') {
       // Under the item's lock, before anything is written, and for exactly what the queue showed. A case about the item's own hold lifts that
       // hold and nothing else: it must still be the hold the case was made for (a case of a replaced hold cannot lift its replacement, even from

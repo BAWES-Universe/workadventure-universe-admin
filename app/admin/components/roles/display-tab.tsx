@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useId, useState } from 'react';
 import { Loader2, Lock, Trash2 } from 'lucide-react';
 import { Input } from '@/components/ui/input';
@@ -40,6 +42,7 @@ export function DisplayTab({
   /** Deletes the role; resolves true when it is gone. */
   onDelete: () => Promise<boolean>;
 }) {
+  const ar = useArabic();
   const nameId = useId();
   const badgeId = useId();
   const colourId = useId();
@@ -150,7 +153,7 @@ export function DisplayTab({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {role.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Everyone who has it loses it, and anything it opened closes to them. Anyone inside a room that closes to them leaves it now. This can’t be undone. Their other roles stay.
+              {ar ? 'سيفقد الجميع هذا الدور وما يتيحه لهم، وسيغادرون فورًا أي غرفة لم يعد بإمكانهم دخولها. لا يمكن التراجع عن ذلك. ستبقى أدوارهم الأخرى.' : 'Everyone who has it loses it, and anything it opened closes to them. Anyone inside a room that closes to them leaves it now. This can’t be undone. Their other roles stay.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

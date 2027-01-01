@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { DoorOpen } from 'lucide-react';
@@ -44,6 +46,7 @@ function worldsText(reach: UsedIn['reach']): string {
 
 /** Where the role opens doors, and what it reaches. Only what Orbit can read is listed; what it cannot read is said. */
 export function UsedInTab({ role, universeId, universeName }: { role: RoleRow; universeId: string; universeName: string }) {
+  const ar = useArabic();
   const [data, setData] = useState<UsedIn | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -78,12 +81,14 @@ export function UsedInTab({ role, universeId, universeName }: { role: RoleRow; u
         <h2 className="orbit-display text-lg font-bold">Where it opens doors</h2>
         {doors.rooms.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No room is set to {role.name} yet. Choose it under Who can enter on a private room. Map areas locked to it are listed below.
+            {ar ? `لا توجد غرفة تتطلب دور ${role.name} بعد. اختره ضمن «من يمكنه الدخول» في غرفة خاصة. مناطق الخريطة المرتبطة به مذكورة أدناه.` : `No room is set to ${role.name} yet. Choose it under Who can enter on a private room. Map areas locked to it are listed below.`}
           </p>
         ) : (
           <>
             <p className="text-sm text-muted-foreground">
-              {doors.basis === 'members'
+              {ar ? (doors.basis === 'members' ? 'غرف مخصّصة لأعضاء عالمها.' :
+                doors.basis === 'chosen' ? `غرف خاصة لأدوار محددة، منها ${role.name}.` : 'غرف متاحة للجميع.') :
+                doors.basis === 'members'
                 ? 'Rooms that only the people of their world can enter.'
                 : doors.basis === 'chosen'
                   ? `Private rooms only chosen roles can enter, ${role.name} among them.`

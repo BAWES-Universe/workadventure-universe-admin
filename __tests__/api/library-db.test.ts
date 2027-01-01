@@ -23,6 +23,7 @@ import {
   deleteShelf,
   deleteTeamCopy,
   libraryAccess,
+  pageHash,
   listShelves,
   libraryPassLifeMs,
   listTeamCopyVersions,
@@ -43,6 +44,13 @@ import {
   updateTeamCopy,
   withdrawTeamCopy,
 } from '@/lib/library-service';
+import { clearTeamCopyReports, listLibraryTeams, reportTeamCopy } from '@/lib/library-game';
+import { followPublish, followTeamCopy } from '@/lib/library-follow';
+import { POST as teamsRoute } from '@/app/api/library/teams/route';
+import { closePlatformReport, openPlatformReports } from '@/lib/library-platform-reports';
+import { DELETE as putBackRoute, GET as reportsRoute, PATCH as closeRoute, POST as removeRoute } from '@/app/api/admin/library-reports/route';
+import { putBackForUniverse, removedByUniverse, removeForUniverse } from '@/lib/library-platform-removals';
+import { POST as reportRoute } from '@/app/api/library/items/[id]/report/route';
 import { servePassFile } from '@/lib/pass-files';
 import { MAX_COPY_DEPTH } from '@/lib/discover';
 import { hashOf } from '@/lib/artifact-pass';
@@ -58,7 +66,7 @@ import { POST as createShelfRoute } from '@/app/api/library/shelves/route';
 import { DELETE as deleteUniverseRoute } from '@/app/api/admin/universes/[id]/route';
 import { db as store, fakeFiles } from '../helpers/artifacts-db';
 
-jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn() }));
+jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage: jest.fn() }));
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -106,7 +114,7 @@ async function makeArtifact(who: string, options: { versions?: number; kind?: st
       id,
       ownerId: people[who].id,
       makerBotId: 'bot-1',
-      makerName: 'Scout',
+      makerName: 'Brick',
       title: `Report ${made}`,
       kind,
       latestVersion: count,
@@ -273,12 +281,304 @@ run('the team Library (real database)', () => {
     });
   });
 
+  describe('the Library follows Publish', () => {
+    const versions = async (itemId: string) => (await prisma.libraryItemVersion.findMany({ where: { itemId }, orderBy: { number: 'asc' }, select: { sourceVersion: true } })).map((row) => row.sourceVersion);
+    const add = async (who: string, artifactId: string, version = 1, follow = true) => (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId, version, follow }, ctx())).item;
+    const published = (artifactId: string, version: number | null) => prisma.artifact.update({ where: { id: artifactId }, data: { publishedVersion: version } });
+    // As the publish route does it: the artifact says which version is published, then the Libraries follow
+    const receipt = async (artifactId: string, version: number, who = 'maker') => {
+      await published(artifactId, version);
+      return followPublish({ artifactId, version, person: personOf(who) }, ctx());
+    };
+    const publish = async (artifactId: string, version: number, who = 'maker') => (await receipt(artifactId, version, who)).places;
+
+    test('no Library follows: the receipt is complete and empty', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      expect(await receipt(source.id, 2)).toEqual({ complete: true, places: [] });
+    });
+
+    test('the Libraries cannot be looked up: the receipt says unknown, and the publish stands', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id);
+      const down = jest.spyOn(prisma.libraryItem, 'findMany').mockRejectedValueOnce(new Error('the database is busy'));
+      expect(await receipt(source.id, 2)).toEqual({ complete: false, places: [] });
+      down.mockRestore();
+      expect((await prisma.artifact.findUnique({ where: { id: source.id }, select: { publishedVersion: true } }))?.publishedVersion).toBe(2);
+      // What the Share panel reads next says which one is left, without publishing again
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: true, behind: true });
+      await updateTeamCopy({ itemId: item.id, person: personOf('maker'), version: 2 }, ctx());
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
+    test('a read that fails after one team took it keeps that one and names the other as failed', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const inA = await add('maker', source.id);
+      const inB = (await addTeamCopy({ universeId: universes.b, person: personOf('maker'), artifactId: source.id, version: 1, follow: true }, ctx())).item;
+      const put = fakeFiles.put.bind(fakeFiles);
+      let down: jest.SpyInstance | undefined;
+      // Once team A has its file, the next read of a universe (team B's) fails
+      const first = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        const real = prisma.universe.findUnique.bind(prisma.universe) as unknown as (args: Prisma.UniverseFindUniqueArgs) => Promise<unknown>;
+        down = jest.spyOn(prisma.universe, 'findUnique').mockImplementation(((args: Prisma.UniverseFindUniqueArgs) =>
+          args.where.id === universes.b ? Promise.reject(new Error('the database is busy')) : real(args)) as unknown as typeof prisma.universe.findUnique);
+      });
+      const answer = await receipt(source.id, 2);
+      first.mockRestore();
+      down?.mockRestore();
+      expect(answer.complete).toBe(true);
+      expect(answer.places.map((place) => [place.itemId, place.result])).toEqual([[inA.id, 'updated'], [inB.id, 'failed']]);
+      // Only the unfinished one is left; the confirmed one is not written again
+      await updateTeamCopy({ itemId: inB.id, person: personOf('maker'), version: 2 }, ctx());
+      expect(await versions(inA.id)).toEqual([1, 2]);
+      expect(await versions(inB.id)).toEqual([1, 2]);
+    });
+
+    test('an item added now takes the next published version; asked again it is not done twice', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      expect(await publish(source.id, 2)).toEqual([{ itemId: item.id, universeId: universes.a, name: 'Team a', result: 'updated' }]);
+      expect(await publish(source.id, 2)).toMatchObject([{ result: 'current' }]);
+      await published(source.id, 3);
+      const both = await Promise.all([publish(source.id, 3), publish(source.id, 3)]);
+      expect(both.flat().map((place) => place.result).filter((result) => result === 'updated')).toHaveLength(1);
+      expect(both.flat().every((place) => place.result === 'updated' || place.result === 'current')).toBe(true);
+      expect(await versions(item.id)).toEqual([1, 2, 3]);
+    });
+
+    test('an item from before stays as it is until its maker says so, and then takes the published version at once', async () => {
+      const source = await makeArtifact('maker', { versions: 3, openScope: 'link' });
+      const item = await add('maker', source.id);
+      await prisma.libraryItem.update({ where: { id: item.id }, data: { followsSince: null } });
+      await prisma.artifact.update({ where: { id: source.id }, data: { publishedVersion: 2 } });
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: false, behind: true });
+
+      expect(await refused(followTeamCopy(item.id, personOf('owner'), undefined, ctx()))).toBe('maker_only');
+      expect(await followTeamCopy(item.id, personOf('maker'), undefined, ctx())).toEqual({ follows: true });
+      expect(await versions(item.id)).toEqual([1, 2]);
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: true, behind: false });
+    });
+
+    test('a catch-up never writes an older version over one published while it was on its way', async () => {
+      const source = await makeArtifact('maker', { versions: 3, openScope: 'link' });
+      const item = await add('maker', source.id, 1, false);
+      await published(source.id, 2);
+      const put = fakeFiles.put.bind(fakeFiles);
+      // While "Keep it updated" carries version 2 in, version 3 is published (the item does not follow yet, so nobody else takes it)
+      const slow = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        await published(source.id, 3);
+      });
+      expect(await followTeamCopy(item.id, personOf('maker'), undefined, ctx())).toEqual({ follows: true });
+      slow.mockRestore();
+      expect(await versions(item.id)).toEqual([1, 3]);
+    });
+
+    test('“Keep it updated” never takes the Library back from a newer version it was given by hand', async () => {
+      const source = await makeArtifact('maker', { versions: 6, openScope: 'link' });
+      const item = await add('maker', source.id, 5, false);
+      await published(source.id, 3);
+      expect(await followTeamCopy(item.id, personOf('maker'), undefined, ctx())).toEqual({ follows: true });
+      expect(await versions(item.id)).toEqual([5]);
+      expect((await listLibraryTeams({ person: personOf('maker'), artifactId: source.id })).teams.find((team) => team.id === universes.a)?.copy).toMatchObject({ follows: true, behind: false });
+      expect(await publish(source.id, 5)).toMatchObject([{ itemId: item.id, result: 'current' }]);
+      expect(await publish(source.id, 6)).toMatchObject([{ itemId: item.id, result: 'updated' }]);
+      expect(await versions(item.id)).toEqual([5, 6]);
+    });
+
+    test('a rule that refuses keeps the Library’s version and says which', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      await prisma.artifactVersion.update({ where: { artifactId_number: { artifactId: source.id, number: 2 } }, data: { askedById: people.member.id } });
+      expect(await publish(source.id, 2)).toMatchObject([{ itemId: item.id, result: 'refused', reason: 'no_authority' }]);
+      await prisma.libraryItem.update({ where: { id: item.id }, data: { followsSince: null } });
+      expect(await refused(followTeamCopy(item.id, personOf('maker'), undefined, ctx()))).toBe('no_authority');
+      expect(await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { followsSince: true, latestVersion: true } })).toEqual({ followsSince: null, latestVersion: 1 });
+    });
+
+    test('following ends when the maker leaves, and does not come back with them', async () => {
+      await makeUser('leaver');
+      await join('a', 'leaver');
+      const source = await makeArtifact('leaver', { versions: 3 });
+      const item = await add('leaver', source.id);
+      await leaveUniverse(prisma, universes.a, people.leaver.id);
+      expect(await publish(source.id, 2, 'leaver')).toEqual([]);
+      await join('a', 'leaver');
+      expect(await publish(source.id, 3, 'leaver')).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    test('one team failing does not stop another, and only that one is left to do', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const inA = await add('maker', source.id);
+      const inB = (await addTeamCopy({ universeId: universes.b, person: personOf('maker'), artifactId: source.id, version: 1, follow: true }, ctx())).item;
+      const failing = jest.spyOn(fakeFiles, 'put').mockRejectedValueOnce(new Error('the bucket is down'));
+      const places = await publish(source.id, 2);
+      failing.mockRestore();
+      expect(places.map((place) => [place.itemId, place.result])).toEqual([[inA.id, 'failed'], [inB.id, 'updated']]);
+      await updateTeamCopy({ itemId: inA.id, person: personOf('maker'), version: 2 }, ctx());
+      expect(await versions(inA.id)).toEqual([1, 2]);
+      expect(await versions(inB.id)).toEqual([1, 2]);
+    });
+
+    test('its maker takes it out and adds it again; nobody else puts it back', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      expect((await withdrawTeamCopy(item.id, personOf('maker'), ctx())).item).toMatchObject({ withdrawn: true, removedByMaker: true });
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await refused(restoreTeamCopy(item.id, personOf('owner'), ctx()))).toBe('removed_by_maker');
+      expect((await checkTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 3 }, ctx())).action).toBe('add');
+      const again = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 3, follow: true }, ctx());
+      expect(again.item).toMatchObject({ id: item.id, withdrawn: false, latestVersion: 2 });
+      expect(await versions(item.id)).toEqual([1, 3]);
+      // Taken out again and added at the version it holds: the same item comes back, with no new version
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      expect((await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 3 }, ctx())).item).toMatchObject({ id: item.id, withdrawn: false, latestVersion: 2 });
+    });
+
+    test('added back with a shelf picked, it goes on that shelf, at its old version or a new one', async () => {
+      const source = await makeArtifact('owner', { versions: 2 });
+      const item = await add('owner', source.id, 1);
+      const shelfIn = async (name: string) => (await createShelf({ universeId: universes.a, person: personOf('owner'), name }, ctx())).shelf.id;
+      const addBack = async (version: number, shelfId: string) => {
+        await withdrawTeamCopy(item.id, personOf('owner'), ctx());
+        return (await addTeamCopy({ universeId: universes.a, person: personOf('owner'), artifactId: source.id, version, shelfId }, ctx())).item;
+      };
+      const first = await shelfIn('Brought back as it was');
+      expect((await addBack(1, first)).shelfIds).toEqual([first]);
+      const second = await shelfIn('Brought back newer');
+      expect((await addBack(2, second)).shelfIds.sort()).toEqual([first, second].sort());
+      // On it already: nothing is doubled
+      expect((await addBack(2, second)).shelfIds).toHaveLength(2);
+    });
+
+    test('an add that does not ask to follow keeps its version, also when it brings an item back', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id, 1, false);
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx());
+      expect(await publish(source.id, 3)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
+    test('a slower, earlier publish never lands on top of a later one', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      const put = fakeFiles.put.bind(fakeFiles);
+      // While version 2 is on its way into the Library, version 3 is published and gets there first
+      const slow = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        expect(await publish(source.id, 3)).toMatchObject([{ result: 'updated' }]);
+      });
+      // The later publish has taken over: this receipt does not claim to know the Libraries
+      expect(await receipt(source.id, 2)).toEqual({ complete: false, places: [] });
+      slow.mockRestore();
+      expect(await versions(item.id)).toEqual([1, 3]);
+    });
+
+    test('stopped following while a publish is on its way: the Library keeps what its maker chose', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id, 1);
+      const put = fakeFiles.put.bind(fakeFiles);
+      // While version 2 is being copied, its maker takes the item out and adds version 1 back without following
+      const again = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+        await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      });
+      expect(await receipt(source.id, 2)).toEqual({ complete: true, places: [] });
+      again.mockRestore();
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    test('“Keep it updated” on an item taken out meanwhile says it is not there, not that it follows', async () => {
+      const source = await makeArtifact('maker', { versions: 1 });
+      const item = await add('maker', source.id, 1, false);
+      const real = prisma.libraryItem.updateMany.bind(prisma.libraryItem) as unknown as (args: unknown) => Promise<unknown>;
+      // Taken out just before the yes is written down
+      const out = jest.spyOn(prisma.libraryItem, 'updateMany').mockImplementationOnce((async (args: unknown) => {
+        await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+        return real(args);
+      }) as never);
+      expect(await refused(followTeamCopy(item.id, personOf('maker'), undefined, ctx()))).toBe('not_found');
+      out.mockRestore();
+      expect((await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { followsSince: true } }))?.followsSince).toBeNull();
+    });
+
+    test('adding back a newer version at the version limit is not offered; the version it holds still is', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id, 1, false);
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      const limit = jest.spyOn(prisma.appSetting, 'findUnique').mockResolvedValue({ key: 'bot-limits', value: { artifacts: { versions: 1 } } } as never);
+      const check = (version: number) => checkTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version }, ctx());
+      try {
+        expect(await check(2)).toMatchObject({ action: 'none', reason: 'too_many_versions' });
+        expect(await check(1)).toMatchObject({ action: 'add' });
+      } finally {
+        limit.mockRestore();
+      }
+    });
+
+    test('a removal by Universe that lands while an item is being added back keeps it out', async () => {
+      const source = await makeArtifact('maker', { versions: 1 });
+      const item = await add('maker', source.id);
+      // A second copy of the very same page
+      const twin = await makeArtifact('maker');
+      const keyOf = async (artifactId: string) => (await prisma.artifactVersion.findUniqueOrThrow({ where: { artifactId_number: { artifactId, number: 1 } } })).fileKey;
+      await fakeFiles.put(await keyOf(twin.id), await fakeFiles.get(await keyOf(source.id)), 'text/html');
+      const other = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: twin.id }, ctx())).item;
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      const real = prisma.$transaction.bind(prisma) as unknown as (...args: unknown[]) => Promise<unknown>;
+      // The removal of the same page commits after the first look and before the write
+      const between = jest.spyOn(prisma, '$transaction').mockImplementationOnce((async (...args: unknown[]) => {
+        await removeForUniverse(other.id, people.root.id, 'Not allowed here', ctx());
+        return real(...args);
+      }) as never);
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx()))).toBe('removed_by_universe');
+      between.mockRestore();
+      expect((await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { withdrawnAt: true } }))?.withdrawnAt).not.toBeNull();
+    });
+
+    test('a publish beaten to the write by another one goes again', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      const put = fakeFiles.put.bind(fakeFiles);
+      const other = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        await updateTeamCopy({ itemId: item.id, person: personOf('maker'), version: 2 }, ctx());
+      });
+      expect(await publish(source.id, 3)).toMatchObject([{ result: 'updated' }]);
+      other.mockRestore();
+      expect(await versions(item.id)).toEqual([1, 2, 3]);
+    });
+
+    test('what its maker took out stays theirs alone to put back, also once their account is gone', async () => {
+      const source = await makeArtifact('maker', { versions: 1 });
+      const item = await add('maker', source.id);
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      // What deleting the account does to these two
+      await prisma.libraryItem.update({ where: { id: item.id }, data: { addedById: null, withdrawnById: null } });
+      expect(await refused(restoreTeamCopy(item.id, personOf('owner'), ctx()))).toBe('removed_by_maker');
+    });
+
+    test('what the team withdrew is not the maker’s to bring back', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await add('maker', source.id);
+      await withdrawTeamCopy(item.id, personOf('owner'), ctx());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx()))).toBe('already_in_library');
+    });
+  });
+
   describe('add team copy', () => {
     test('copies ONE exact version into files of its own, credited to the person who added it; nothing else is carried', async () => {
       const source = await makeArtifact('maker', { versions: 3, media: true });
       await prisma.artifact.update({ where: { id: source.id }, data: { openScope: 'link', publishedVersion: 3 } });
       const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx());
-      expect(added.item).toMatchObject({ universeId: universes.a, kind: 'page', makerName: 'Scout', addedByName: 'maker', latestVersion: 1, withdrawn: false });
+      expect(added.item).toMatchObject({ universeId: universes.a, kind: 'page', makerName: 'Brick', addedByName: 'maker', latestVersion: 1, withdrawn: false });
       expect(added.version).toMatchObject({ number: 1, sourceVersion: 2, title: expect.stringContaining('v2') });
       expect(added.you).toMatchObject({ view: true, add: true, organize: false, copy: false, export: false, shareToAnotherTeam: false, brickTransfer: false });
       // One version of the copy, with its own file at its own key, holding the text of version 2
@@ -623,7 +923,7 @@ run('the team Library (real database)', () => {
       const item = (await addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id }, ctx())).item;
       await leaveUniverse(prisma, universes.a, people[who].id);
       const opened = await openTeamCopy(item.id, personOf('member'), null, ctx());
-      expect(opened.item).toMatchObject({ addedByName: who, makerName: 'Scout' });
+      expect(opened.item).toMatchObject({ addedByName: who, makerName: 'Brick' });
       expect(await prisma.artifact.count({ where: { id: source.id } })).toBe(1);
       // They cannot update it any more (they are out), and nobody else can in their place
       expect(await refused(updateLatest({ itemId: item.id, person: personOf(who) }, ctx()))).toBe('not_found');
@@ -984,8 +1284,8 @@ run('the team Library (real database)', () => {
       await deleteShelf({ shelfId: shelf.id, person: personOf('editor') }, ctx());
       expect((await openTeamCopy(item.id, personOf('member'), null, ctx())).item.shelfIds).toEqual([]);
 
-      // Withdrawing: its own action, organizers only
-      for (const who of ['member', 'maker', 'editor', 'admin', 'scopededitor']) {
+      // Withdrawing: its own action, for who manages the Library (and the maker of this one item, tested with following)
+      for (const who of ['member', 'editor', 'admin', 'scopededitor']) {
         expect(await refused(withdrawTeamCopy(item.id, personOf(who), ctx()))).toBe('manage_required');
       }
       const held = tokenOf((await openTeamCopy(item.id, personOf('second'), null, ctx())).version.url as string);
@@ -1122,7 +1422,7 @@ run('the team Library (real database)', () => {
 
       const found = await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: needle.toLowerCase() }, ctx());
       expect(found.items.map((item) => item.title)).toEqual([`${needle} plan`]);
-      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: 'Scout' }, ctx())).items.length).toBeGreaterThan(0);
+      expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: 'Brick' }, ctx())).items.length).toBeGreaterThan(0);
       // % and _ are text, not wildcards
       expect((await listTeamLibrary({ universeId: universes.a, person: personOf('member'), query: '%' }, ctx())).items).toEqual([]);
 
@@ -1300,7 +1600,7 @@ run('the team Library (real database)', () => {
       const universeId = await fresh('crowd', 'owner');
       const owner = personOf('owner');
       const shelf = (await createShelf({ universeId, person: owner, name: 'Full' }, ctx())).shelf;
-      const rows = Array.from({ length: MAX_SHELF_ITEMS + 5 }, (_, number) => ({ id: randomUUID(), universeId, title: `Item ${number}`, kind: 'page', makerBotId: 'bot-1', makerName: 'Scout', addedByName: 'maker', latestVersion: 1 }));
+      const rows = Array.from({ length: MAX_SHELF_ITEMS + 5 }, (_, number) => ({ id: randomUUID(), universeId, title: `Item ${number}`, kind: 'page', makerBotId: 'bot-1', makerName: 'Brick', addedByName: 'maker', latestVersion: 1 }));
       await prisma.libraryItem.createMany({ data: rows });
       await prisma.libraryShelfItem.createMany({ data: rows.slice(0, MAX_SHELF_ITEMS - 2).map((row, position) => ({ shelfId: shelf.id, itemId: row.id, position })) });
       const crowd = await Promise.all(rows.slice(MAX_SHELF_ITEMS - 2, MAX_SHELF_ITEMS + 4).map((row) => refused(placeOnShelf({ shelfId: shelf.id, itemId: row.id, person: owner }, ctx()))));
@@ -1539,7 +1839,7 @@ run('the team Library (real database)', () => {
       const mine = async (copiedFromId: string | null) => (await makeArtifact('maker', { copiedFromId: copiedFromId ?? undefined })).id;
       const itemFor = async (sourceId: string) => {
         const item = await prisma.libraryItem.create({
-          data: { universeId: universes.a, title: 'Chain', kind: 'page', makerBotId: 'bot-1', makerName: 'Scout', addedById: people.maker.id, addedByName: 'maker', sourceArtifactId: sourceId, latestVersion: 1 },
+          data: { universeId: universes.a, title: 'Chain', kind: 'page', makerBotId: 'bot-1', makerName: 'Brick', addedById: people.maker.id, addedByName: 'maker', sourceArtifactId: sourceId, latestVersion: 1 },
         });
         return item.id;
       };
@@ -2607,6 +2907,320 @@ run('the team Library (real database)', () => {
     });
   });
 
+  describe('what the game screens ask: teams, teams left, and reports to the admins', () => {
+    let id: string;
+    let mine: { id: string; latest: number };
+    let itemId: string;
+
+    beforeAll(async () => {
+      id = await makeUniverse('screens', 'owner');
+      for (const who of ['maker', 'member', 'editor']) await join('screens', who, who === 'editor' ? 'editor' : undefined);
+      mine = await makeArtifact('maker', { versions: 2 });
+      itemId = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: mine.id, version: 1 }, ctx())).item.id;
+    });
+
+    test('a team is listed with its number of people, and the team copy of the artifact asked about', async () => {
+      const team = (await listLibraryTeams({ person: personOf('maker'), artifactId: mine.id })).teams.find((row) => row.id === id);
+      // The owner and three members
+      expect(team).toMatchObject({ name: 'Team screens', members: 4, copy: { itemId, latestVersion: 1, sourceVersion: 1, mine: true } });
+      expect(Date.parse(team?.copy?.updatedAt ?? '')).not.toBeNaN();
+    });
+
+    test('someone else never hears of a team copy through an artifact that is not theirs, and a withdrawn copy is not named', async () => {
+      const theirs = (await listLibraryTeams({ person: personOf('member'), artifactId: mine.id })).teams.find((row) => row.id === id);
+      expect(theirs).toBeDefined();
+      expect(theirs).not.toHaveProperty('copy');
+      await withdrawTeamCopy(itemId, personOf('owner'), ctx());
+      try {
+        expect((await listLibraryTeams({ person: personOf('maker'), artifactId: mine.id })).teams.find((row) => row.id === id)).not.toHaveProperty('copy');
+      } finally {
+        await restoreTeamCopy(itemId, personOf('owner'), ctx());
+      }
+    });
+
+    test('outsiders, world-only people and banned members are not given a team; a guest is asked to sign in', async () => {
+      for (const who of ['outsider', 'worldonly']) {
+        expect((await listLibraryTeams({ person: personOf(who) })).teams.map((row) => row.id)).not.toContain(id);
+      }
+      const ban = await prisma.ban.create({ data: { userId: people.member.id, universeId: id, isActive: true, reason: 'test', bannedById: people.owner.id } });
+      try {
+        const answer = await listLibraryTeams({ person: personOf('member') });
+        expect(answer.teams.map((row) => row.id)).not.toContain(id);
+        // A ban is not leaving
+        expect(answer.left.map((row) => row.id)).not.toContain(id);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect(await refused(listLibraryTeams({ person: personOf('guest') }))).toBe('sign_in_required');
+    });
+
+    test('someone who left is told the team keeps what they added: the name and how many, nothing else', async () => {
+      const leaver = 'second';
+      await join('screens', leaver);
+      const theirs = await makeArtifact(leaver);
+      await addTeamCopy({ universeId: id, person: personOf(leaver), artifactId: theirs.id }, ctx());
+      expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).not.toContain(id);
+      await leaveUniverse(prisma, id, people[leaver].id);
+      const answer = await listLibraryTeams({ person: personOf(leaver) });
+      expect(answer.teams.map((row) => row.id)).not.toContain(id);
+      expect(answer.left.find((row) => row.id === id)).toEqual({ id, name: 'Team screens', items: 1 });
+    });
+
+    test('someone banned and then removed is not told of the team as one they left', async () => {
+      const leaver = 'second';
+      const theirs = await makeArtifact(leaver);
+      await join('screens', leaver);
+      await addTeamCopy({ universeId: id, person: personOf(leaver), artifactId: theirs.id }, ctx());
+      await leaveUniverse(prisma, id, people[leaver].id);
+      const ban = await prisma.ban.create({ data: { userId: people[leaver].id, universeId: id, isActive: true } });
+      try {
+        expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).not.toContain(id);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+      }
+      expect((await listLibraryTeams({ person: personOf(leaver) })).left.map((row) => row.id)).toContain(id);
+    });
+
+    test('a member reports once however often they say it; only arrangers see the count, and they can clear it', async () => {
+      expect(await reportTeamCopy(itemId, personOf('member'))).toEqual({ reported: true });
+      await reportTeamCopy(itemId, personOf('member'));
+      expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(1);
+      const seen = async (who: string) => (await listTeamLibrary({ universeId: id, person: personOf(who) }, ctx())).items.find((row) => row.id === itemId);
+      expect(await seen('owner')).toMatchObject({ reports: 1, mine: false });
+      expect(await seen('editor')).toMatchObject({ reports: 1 });
+      expect(await seen('member')).not.toHaveProperty('reports');
+      expect(await seen('maker')).toMatchObject({ mine: true });
+      expect((await openTeamCopy(itemId, personOf('owner'), null, ctx())).item.reports).toBe(1);
+      expect(await refused(clearTeamCopyReports(itemId, personOf('member')))).toBe('organize_required');
+      await clearTeamCopyReports(itemId, personOf('editor'));
+      expect(await seen('owner')).not.toHaveProperty('reports');
+    });
+
+    test('a report reaches Universe too, and nothing the team does takes it away', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await reportTeamCopy(copy.id, personOf('member'));
+      const mine = async () => (await openPlatformReports()).reports.filter((row) => row.title === copy.title);
+      expect(await mine()).toMatchObject([{ universe: 'Team screens', reporterId: people.member.id, addedBy: 'maker', copy: 'there' }]);
+
+      await clearTeamCopyReports(copy.id, personOf('editor'));
+      expect(await mine()).toHaveLength(1);
+      // Universe looked and closed it; a second tap changes nothing until the team's own record is gone
+      const first = (await mine())[0];
+      expect(await closePlatformReport(first, people.root.id)).toBe(true);
+      expect(await closePlatformReport(first, people.root.id)).toBe(false);
+      expect(await mine()).toEqual([]);
+      await reportTeamCopy(copy.id, personOf('member'));
+      expect(await mine()).toHaveLength(1);
+      await closePlatformReport((await mine())[0], people.root.id);
+      await reportTeamCopy(copy.id, personOf('member'));
+      expect(await mine()).toEqual([]);
+      await clearTeamCopyReports(copy.id, personOf('editor'));
+      await reportTeamCopy(copy.id, personOf('member'));
+
+      await withdrawTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await mine()).toMatchObject([{ copy: 'removed' }]);
+      await deleteTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await mine()).toMatchObject([{ copy: 'deleted' }]);
+    });
+
+    test('a report sent again goes to the top, and a Close from before it was sent again does nothing', async () => {
+      const send = async () => {
+        const work = await makeArtifact('maker');
+        const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+        await reportTeamCopy(copy.id, personOf('member'), new Date(Date.now() - 60_000));
+        return copy;
+      };
+      const older = await send();
+      const newer = await send();
+      const open = async () => (await openPlatformReports()).reports.filter((row) => [older.id, newer.id].includes(row.itemId));
+      const shown = (await open()).find((row) => row.itemId === older.id)!;
+      expect(await closePlatformReport(shown, people.root.id)).toBe(true);
+      await clearTeamCopyReports(older.id, personOf('editor'));
+      await reportTeamCopy(older.id, personOf('member'));
+      const again = await open();
+      expect(again.map((row) => row.itemId)).toEqual([older.id, newer.id]);
+      expect(again[0].number).toBe(shown.number);
+      expect(await closePlatformReport(shown, people.root.id)).toBe(false);
+      expect(await open()).toHaveLength(2);
+      // The page after a report starts with the one sent before it, whatever their numbers
+      const after = (await openPlatformReports(again[0])).reports.map((row) => row.itemId);
+      expect(after).toContain(newer.id);
+      expect(after).not.toContain(older.id);
+      for (const row of again) await closePlatformReport(row, people.root.id);
+    });
+
+    test('only a super admin reads or closes Universe’s reports', async () => {
+      const before = process.env.SUPER_ADMINS;
+      process.env.SUPER_ADMINS = `root-${tag}@example.test`;
+      const get = () => reportsRoute(new NextRequest('http://orbit.test/api/admin/library-reports'));
+      const patch = (body: unknown) => closeRoute(new NextRequest('http://orbit.test/api/admin/library-reports', { method: 'PATCH', body: JSON.stringify(body) }));
+      try {
+        for (const session of [null, { id: people.owner.id, email: `owner-${tag}@example.test` }]) {
+          mockedSession.current = session as typeof mockedSession.current;
+          expect((await get()).status).toBe(403);
+          expect((await patch({ number: 1, createdAt: new Date().toISOString() })).status).toBe(403);
+        }
+        mockedSession.current = { id: people.root.id, email: `root-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        const listed = await get();
+        expect(listed.status).toBe(200);
+        const [latest] = (await listed.json()).reports as { number: number; createdAt: string }[];
+        const paged = await reportsRoute(new NextRequest(`http://orbit.test/api/admin/library-reports?before=${latest.number}&beforeAt=${encodeURIComponent(latest.createdAt)}`));
+        expect(paged.status).toBe(200);
+        expect((await reportsRoute(new NextRequest(`http://orbit.test/api/admin/library-reports?before=${latest.number}`))).status).toBe(400);
+        expect((await patch({ number: latest.number })).status).toBe(400);
+        expect((await patch({ number: 2_000_000_000, createdAt: latest.createdAt })).status).toBe(404);
+        expect((await patch({ number: 1, createdAt: latest.createdAt, extra: true })).status).toBe(400);
+        expect((await patch({ number: latest.number, createdAt: latest.createdAt })).status).toBe(200);
+      } finally {
+        mockedSession.current = null;
+        process.env.SUPER_ADMINS = before;
+      }
+    });
+
+    test('a copy Universe removes stays removed until Universe puts it back', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await reportTeamCopy(copy.id, personOf('member'));
+      const notices = () => prisma.userNotice.findMany({ where: { kind: 'library-removed', dedupeKey: { startsWith: `library-removed:${copy.id}:` } } });
+      const seen = async (who: string) => (await listTeamLibrary({ universeId: id, person: personOf(who), includeWithdrawn: true }, ctx())).items.find((row) => row.id === copy.id);
+
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+      expect(await removeForUniverse(copy.id, people.root.id, 'Again', ctx())).toBeNull();
+      // The owner and the person who added it, not the reporter and not an Editor
+      const told = await notices();
+      expect(told.map((row) => row.userId).sort()).toEqual([people.owner.id, people.maker.id].sort());
+      expect(told[0]).toMatchObject({ title: `Universe removed “${copy.title}”`, body: 'It was in the Team screens Library. Reason: Not allowed here', dismissedAt: null });
+      expect((await openPlatformReports()).reports.filter((row) => row.itemId === copy.id)).toEqual([]);
+      expect((await removedByUniverse()).removed).toContainEqual(expect.objectContaining({ itemId: copy.id, universe: 'Team screens', addedBy: 'maker', reason: 'Not allowed here' }));
+
+      expect(await seen('owner')).toMatchObject({ withdrawn: true, removedByUniverse: { reason: 'Not allowed here' } });
+      expect(await seen('maker')).toBeUndefined();
+      expect(await refused(openTeamCopy(copy.id, personOf('owner'), null, ctx()))).toBe('not_found');
+      expect(await refused(restoreTeamCopy(copy.id, personOf('owner'), ctx()))).toBe('removed_by_universe');
+      expect(await refused(deleteTeamCopy(copy.id, personOf('owner'), ctx()))).toBe('removed_by_universe');
+      expect(await refused(addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx()))).toBe('already_in_library');
+
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(false);
+      expect(await seen('maker')).toMatchObject({ withdrawn: false });
+      expect((await seen('owner'))?.removedByUniverse).toBeUndefined();
+      expect((await notices()).every((row) => row.dismissedAt)).toBe(true);
+    });
+
+    test('a removal the universe made before Universe’s stays after Universe puts the copy back', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      await join('screens', 'admin', 'admin');
+      await withdrawTeamCopy(copy.id, personOf('owner'), ctx());
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+      // Admins are told too
+      expect((await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId)).toContain(people.admin.id);
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await prisma.libraryItem.findUniqueOrThrow({ where: { id: copy.id } })).toMatchObject({ withdrawnById: people.owner.id, platformRemovedAt: null });
+      await restoreTeamCopy(copy.id, personOf('owner'), ctx());
+    });
+
+    test('a removed page is not taken in again while the removal stands, and the removal is on record', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const page = await fakeFiles.get((await prisma.libraryItemVersion.findFirstOrThrow({ where: { itemId: copy.id } })).fileKey);
+      // The same page saved again as another artifact
+      const again = await makeArtifact('maker');
+      await fakeFiles.put((await prisma.artifactVersion.findFirstOrThrow({ where: { artifactId: again.id } })).fileKey, page, 'text/html');
+      const add = () => addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx());
+
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+      expect(await refused(add())).toBe('removed_by_universe');
+      // Share is told before the confirm, not after it
+      expect(await checkTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx())).toMatchObject({ action: 'none', reason: 'removed_by_universe' });
+      const record = () => prisma.libraryPlatformRemoval.findFirstOrThrow({ where: { itemId: copy.id } });
+      expect(await record()).toMatchObject({ universeId: id, title: copy.title, reason: 'Not allowed here', removedById: people.root.id, putBackAt: null });
+
+      expect(await putBackForUniverse(copy.id, people.root.id)).toBe(true);
+      expect(await record()).toMatchObject({ reason: 'Not allowed here', putBackById: people.root.id, putBackAt: expect.any(Date) });
+      expect((await checkTeamCopy({ universeId: id, person: personOf('maker'), artifactId: again.id }, ctx())).action).toBe('add');
+      expect(await refused(add())).toBe('allowed');
+    });
+
+    test('a page the bucket cannot give is counted, and the removal goes ahead', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const files = { get: async () => { throw new Error('bucket down'); } };
+      expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', { files })).toEqual({ unread: 1 });
+      expect(Sentry.captureException).toHaveBeenCalled();
+      await putBackForUniverse(copy.id, people.root.id);
+    });
+
+    test('the database keeps a removed copy withdrawn, whoever writes, and a banned admin is not told of it', async () => {
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      const ban = await prisma.ban.create({ data: { userId: people.admin.id, universeId: id, isActive: true } });
+      try {
+        expect(await removeForUniverse(copy.id, people.root.id, 'Not allowed here', ctx())).toEqual({ unread: 0 });
+        const told = (await prisma.userNotice.findMany({ where: { dedupeKey: { startsWith: `library-removed:${copy.id}:` } } })).map((row) => row.userId);
+        expect(told.sort()).toEqual([people.owner.id, people.maker.id].sort());
+        // What an Orbit from before the removal would write to put it back
+        await expect(prisma.libraryItem.update({ where: { id: copy.id }, data: { withdrawnAt: null, withdrawnById: null } })).rejects.toThrow(/removed_stays_withdrawn/);
+      } finally {
+        await prisma.ban.delete({ where: { id: ban.id } });
+        await putBackForUniverse(copy.id, people.root.id);
+      }
+    });
+
+    test('only a super admin removes a copy or puts it back, and a reason is asked for', async () => {
+      const before = process.env.SUPER_ADMINS;
+      process.env.SUPER_ADMINS = `root-${tag}@example.test`;
+      const call = (route: typeof removeRoute, method: string, body: unknown, headers: Record<string, string> = {}) =>
+        route(new NextRequest('http://orbit.test/api/admin/library-reports', { method, body: JSON.stringify(body), headers }));
+      const work = await makeArtifact('maker');
+      const copy = (await addTeamCopy({ universeId: id, person: personOf('maker'), artifactId: work.id }, ctx())).item;
+      try {
+        mockedSession.current = { id: people.owner.id, email: `owner-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' })).status).toBe(403);
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(403);
+        mockedSession.current = { id: people.root.id, email: `root-${tag}@example.test` } as unknown as typeof mockedSession.current;
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' }, { 'sec-fetch-site': 'cross-site' })).status).toBe(403);
+        for (const reason of ['', '   ', 'x'.repeat(501)]) expect((await call(removeRoute, 'POST', { itemId: copy.id, reason })).status).toBe(400);
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(404);
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: ' Not allowed here ' })).status).toBe(200);
+        expect((await call(removeRoute, 'POST', { itemId: copy.id, reason: 'x' })).status).toBe(404);
+        const listed = await (await reportsRoute(new NextRequest('http://orbit.test/api/admin/library-reports?removed=0'))).json();
+        expect(listed.removed.find((row: { itemId: string }) => row.itemId === copy.id)).toMatchObject({ reason: 'Not allowed here' });
+        expect((await call(putBackRoute, 'DELETE', { itemId: copy.id })).status).toBe(200);
+      } finally {
+        mockedSession.current = null;
+        process.env.SUPER_ADMINS = before;
+      }
+    });
+
+    test('nobody outside the team can report, and reports go with the copy', async () => {
+      expect(await refused(reportTeamCopy(itemId, personOf('outsider')))).toBe('not_found');
+      await reportTeamCopy(itemId, personOf('member'));
+      await deleteTeamCopy(itemId, personOf('owner'), ctx());
+      expect(await prisma.libraryReport.count({ where: { itemId } })).toBe(0);
+    });
+
+    test('the two routes ask for the game server’s token and keep to their bodies', async () => {
+      const call = (route: typeof teamsRoute, body: unknown, token: string | null) =>
+        route(new NextRequest('http://orbit.test/api/library', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } }), {
+          params: Promise.resolve({ id: 'nothing' }),
+        });
+      const before = process.env.ADMIN_API_TOKEN;
+      process.env.ADMIN_API_TOKEN = 'game-token';
+      try {
+        expect((await call(teamsRoute, { person: personOf('maker') }, null)).status).toBe(401);
+        expect((await call(teamsRoute, { person: personOf('maker'), extra: 1 }, 'game-token')).status).toBe(400);
+        expect((await call(teamsRoute, { person: personOf('maker') }, 'game-token')).status).toBe(200);
+        expect((await call(reportRoute, { person: personOf('maker') }, null)).status).toBe(401);
+        expect((await call(reportRoute, { person: personOf('maker') }, 'game-token')).status).toBe(404);
+      } finally {
+        if (before === undefined) delete process.env.ADMIN_API_TOKEN;
+        else process.env.ADMIN_API_TOKEN = before;
+      }
+    });
+  });
+
   describe('the Library asks again when it writes: someone removed or banned while their own upload ran adds nothing (release check, finding 7b)', () => {
     let n = 0;
     const newKeys = (before: Set<string>) => [...store.files.keys()].filter((key) => !before.has(key));
@@ -2633,6 +3247,22 @@ run('the team Library (real database)', () => {
       expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
       expect(newKeys(before)).toEqual([]);
       expect(await prisma.libraryPendingFile.count({ where: { key: { startsWith: `library/${universes.a}/` } } })).toBe(0);
+    });
+
+    test('add: Universe removes that page during the upload -> refused, no copy, no file left', async () => {
+      let page = '';
+      const { who, ctxMid } = await inTheMiddle(undefined, (userId) =>
+        prisma.libraryPlatformRemoval.create({
+          data: { itemId: randomUUID(), universeId: universes.a, title: 'Removed', reason: 'test', contentHashes: [pageHash(page)], removedAt: new Date(), removedById: userId },
+        }),
+      );
+      const source = await makeArtifact(who);
+      const version = await prisma.artifactVersion.findFirstOrThrow({ where: { artifactId: source.id } });
+      page = await fakeFiles.get(version.fileKey);
+      const before = new Set(store.files.keys());
+      expect(await refused(addTeamCopy({ universeId: universes.a, person: personOf(who), artifactId: source.id }, ctxMid()))).toBe('removed_by_universe');
+      expect(await prisma.libraryItem.count({ where: { sourceArtifactId: source.id } })).toBe(0);
+      expect(newKeys(before)).toEqual([]);
     });
 
     test('add: banned from a world during the upload -> not found, no copy', async () => {
@@ -2789,5 +3419,4 @@ run('the team Library (real database)', () => {
       expect(await prisma.libraryShelfItem.count({ where: { shelfId: shelf.id, itemId: item.id } })).toBe(1);
     });
   });
-
 });

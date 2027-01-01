@@ -262,6 +262,7 @@ describe('a Candidate only watches', () => {
     await world.goLive('discover-check', 'prov-a', 'model-a');
     const candidate = await world.config.save('discover-check', { providerId: 'prov-b', protocol: 'structured-chat', model: 'model-b', policyVersion: 'p2' }, 'admin-1');
     await world.config.validate('discover-check', candidate.id, 'admin-1');
+    await world.config.watch('discover-check', candidate.id, 'admin-1');
     expect((await world.engine.enqueue('discover-check', 'v1', 'fp-v1-1', 'shadow')).status).toBe('queued');
     expect(await world.engine.runNext('discover-check', 'shadow')).toMatchObject({ kind: 'shadow', verdict: { kind: 'eligible' } });
     expect(world.gate.commits).toHaveLength(0);

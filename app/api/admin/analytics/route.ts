@@ -30,7 +30,7 @@ export async function GET(request: NextRequest) {
     if (roomId && viewer.kind === 'user' && (await unseenRooms(viewer.user, { id: roomId })).size > 0) {
       return NextResponse.json({ error: 'Room not found' }, { status: 404 });
     }
-    
+
     // Build where clause
     const where: Prisma.RoomAccessWhereInput = {};
     
