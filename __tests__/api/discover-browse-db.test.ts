@@ -132,6 +132,10 @@ run('Discover gallery and private stars', () => {
     expect((await discoverPage({ shelf: tools, search: token }, null)).items.map((one) => one.listingId)).not.toContain(listingId);
     expect((await discoverPage({ shelf: money, tag: 'math', search: token }, null)).items.map((one) => one.listingId)).toEqual([listingId]);
     expect((await discoverPage({ shelf: money, tag: 'quiz', search: token }, null)).items).toEqual([]);
+    // A tag is searched by either of its names, as a category is
+    for (const name of ['Calculator', 'حاسبة']) {
+      expect((await discoverPage({ shelf: money, search: name }, null)).items.map((one) => one.listingId)).toContain(listingId);
+    }
 
     const read = await playerShelves();
     expect(read.shelves.find((one) => one.id === money)).toMatchObject({ used: true, tags: expect.arrayContaining(['calculator', 'math']) });
