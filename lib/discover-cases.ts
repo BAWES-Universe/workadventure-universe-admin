@@ -181,7 +181,7 @@ export async function openCases(adminId: string, before?: number) {
       (SELECT count(*)::int FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold') AS "holdGen",
       (c."held_rev" IS NOT NULL AND i."universe_hold" IS NOT NULL
         AND c."held_rev" = (SELECT count(*)::text FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold')) AS "held",
-      CASE WHEN i."universe_hold" IS NULL AND c."held_rev" = 'check:' || COALESCE(la."id", l."id") || ':' || COALESCE(la."epoch", l."epoch") THEN
+      CASE WHEN i."universe_hold" IS NULL AND c."held_rev" = 'check:' || COALESCE(la."id", l."id") || ':' || COALESCE(la."epoch", l."epoch") || ':' || COALESCE(la."reason_code", l."reason_code") THEN
         CASE WHEN COALESCE(la."state", l."state") = 'needs_changes' THEN COALESCE(la."held_reason", l."held_reason")
           WHEN COALESCE(la."state", l."state") = 'cant_verify' AND COALESCE(la."reason_code", l."reason_code") = 'secret_found' THEN 'secret_found' END
       END AS "refused",

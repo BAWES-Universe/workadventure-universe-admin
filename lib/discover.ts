@@ -1396,8 +1396,11 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
   }
 }
 
-/** A check's "no" as something a person can be asked about: which listing and which answer it was (a new question is another one). */
-export const refusalRevision = (listing: { id: string; epoch: number }): string => `check:${listing.id}:${listing.epoch}`;
+/**
+ * A check's "no" as something a person can be asked about: which listing and which answer it was. A new question is another one, and so is
+ * another finding on the same question (a second check can replace the first one's): a person only ever decides on what they were shown.
+ */
+export const refusalRevision = (listing: { id: string; epoch: number; reasonCode: string | null }): string => `check:${listing.id}:${listing.epoch}:${listing.reasonCode ?? ''}`;
 export const isRefusalRevision = (revision: string | null): revision is string => !!revision?.startsWith('check:');
 
 type Answered = Pick<DiscoverListing, 'state' | 'reasonCode' | 'heldReason'>;
@@ -1484,7 +1487,7 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
   if (!item.universeHold && !heldBy(reaching)) {
     // Nobody holds it: what is left to ask a person about is a check that said no to what is published now (see isRefused)
     const refused = item.onDiscover
-      ? await tx.discoverListing.findFirst({ where: { itemId, OR: [{ state: 'needs_changes', heldReason: { not: null } }, { state: 'cant_verify', reasonCode: 'secret_found' }] }, select: { id: true, epoch: true } })
+      ? await tx.discoverListing.findFirst({ where: { itemId, OR: [{ state: 'needs_changes', heldReason: { not: null } }, { state: 'cant_verify', reasonCode: 'secret_found' }] }, select: { id: true, epoch: true, reasonCode: true } })
       : null;
     return refused ? { listingId: refused.id, revision: refusalRevision(refused) } : null;
   }
