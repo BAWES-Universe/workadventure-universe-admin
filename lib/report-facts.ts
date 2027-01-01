@@ -42,6 +42,8 @@ export interface ReportFacts {
   reply: ReplyFacts | null;
   ai: AiFacts | null;
   run: RunFacts | null;
+  /** The report's own reason, where the problem holds reports grouped in under another. */
+  code?: string | null;
 }
 
 const WRITES: ReadonlySet<string> = new Set(['make_artifact', 'change_artifact', 'make_file']);
@@ -113,7 +115,8 @@ export function compareReports(reports: ReportFacts[], code: string | null): { s
     if (known > 0 && n * 2 >= known) share.push({ key, n, known, unknown: total - known });
   };
   if (isCutOff(code)) {
-    add('reached', total, total);
+    // Each report's own reason: one grouped in under another did not reach the limit
+    add('reached', reports.filter((r) => isCutOff(r.code ?? code)).length, total);
     const known = reports.filter((r) => thinkingPercent(r.reply) !== null);
     add('thinking', known.filter((r) => thinkingPercent(r.reply)! >= 50).length, known.length);
   }

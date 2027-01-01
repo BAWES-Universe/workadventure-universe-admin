@@ -2,7 +2,7 @@
  * Brick reports (mock "Brick reports inbox"): the cleaning every note goes through, and how a title reads. No database needed.
  */
 import { areaName, reportHeadline, reportSentence } from '@/lib/report-words';
-import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, reportTitle } from '@/lib/brick-reports';
+import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, reporterStatus, reportTitle, tabOf } from '@/lib/brick-reports';
 import { versionAtLeast } from '@/lib/report-codes';
 
 describe('cleaning a note', () => {
@@ -108,6 +108,18 @@ describe('a fix is live once the running release is its release or a later one',
     expect(versionAtLeast('v1.44.3', 'v1.44.4')).toBe(false);
     expect(versionAtLeast('v1.43.99', 'v1.44.0')).toBe(false);
     expect(versionAtLeast('v1.9.0', 'v1.10.0')).toBe(false);
+  });
+});
+
+describe('a fix an older Orbit entered, with a release and no kind', () => {
+  it('is a game release: in progress until it is out, then fixed', () => {
+    const fix = { state: 'fixed', kind: 'problem', fixKind: null, release: 'v1.44.4' };
+    expect(reporterStatus({ ...fix, liveAt: null }, true)).toBe('working');
+    expect(tabOf({ ...fix, live: false })).toBe('working');
+    expect(reporterStatus({ ...fix, liveAt: new Date() }, true)).toBe('fixed');
+    expect(tabOf({ ...fix, live: true })).toBe('closed');
+    // With no release named there is nothing to wait for
+    expect(tabOf({ ...fix, release: null, live: false })).toBe('closed');
   });
 });
 

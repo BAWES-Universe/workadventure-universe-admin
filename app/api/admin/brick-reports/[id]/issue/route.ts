@@ -36,11 +36,16 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       async (tx) => {
         // Counted from here, as the transaction's own time is: what is read before GitHub is asked uses up part of it
         const until = Date.now() + GITHUB_MS;
-        // One open at a time per report, across tabs, operators and Orbit processes. Held by the database until this returns.
-        const [{ locked }] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtextextended(${'brick-report-issue:' + id}, 0)) AS locked`;
+        // One open at a time per problem, across tabs, operators and Orbit processes. Held by the database until this returns.
+        // A grouped report's page opens its problem's issue, so it takes that problem's lock
+        const asked = await tx.brickReportProblem.findUnique({ where: { id }, select: { sameAsId: true } });
+        const root = asked?.sameAsId ?? id;
+        const [{ locked }] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtextextended(${'brick-report-issue:' + root}, 0)) AS locked`;
         if (!locked) return no('busy');
         const problem = await reportProblem(id);
         if (!problem) return no('Not found', 404);
+        // Grouped between the two reads: the lock held is not its problem's
+        if (problem.id !== root) return no('moved');
         if (problem.code === null || problem.state !== 'new' || !publicIssueAllowed(problem.facts)) return no('moved');
         const draft = issuePreview(problem);
         if (draft.title !== reviewed.data.title || draft.body !== reviewed.data.body) return no('changed');

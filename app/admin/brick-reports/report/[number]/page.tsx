@@ -70,8 +70,10 @@ export default function BrickReportByNumberPage() {
   if (state === 'loading' || !found) return <LoadingRows label={t.brickReports} rows={3} />;
 
   const { problem, report } = found;
-  const sentence = (problem.code ? SO_NOT_FINISHED[problem.code]?.[ar ? 1 : 0] : undefined) ?? (problem.code ? reportSentence(wordsOf(problem), ar) : '');
-  const work = personsWork(report, problem.code, problem.operation, problem.failure);
+  // This report's own reason: grouped in, it may not be the problem's
+  const code = report.code ?? problem.code;
+  const sentence = (code ? SO_NOT_FINISHED[code]?.[ar ? 1 : 0] : undefined) ?? (code ? reportSentence(wordsOf({ ...problem, code }), ar) : '');
+  const work = personsWork(report, code, problem.operation, problem.failure);
   const used = replySentence(report, ar);
   const reply = report.reply;
   const whole = reply ? Math.max(reply.used, reply.thinking ?? 0) : 0;
@@ -87,7 +89,7 @@ export default function BrickReportByNumberPage() {
         {sentence && <p>{sentence}</p>}
       </section>
       {work && <section className={styles.block}><div className={styles.pair}><span>{t.personsWork}</span><b>{t.work[work]}</b></div></section>}
-      {reply && isCutOff(problem.code) && <section className={styles.block}>
+      {reply && isCutOff(code) && <section className={styles.block}>
         <strong>{t.howTheReplyWasUsed}</strong>
         {reply.thinking ? <>
           <div className={styles.bar} aria-hidden><i style={{ width: (reply.thinking / whole) * 100 + '%' }} /><i style={{ width: (1 - reply.thinking / whole) * 100 + '%' }} /></div>

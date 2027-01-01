@@ -42,10 +42,12 @@ const duration = (ms: number, ar: boolean) => screenWords(ar).seconds(ms < 10_00
 export function technicalLines(problem: ProblemDetail, report: Report, ar: boolean): Line[] {
   const t = screenWords(ar);
   const lines: Line[] = [];
-  const step = stepOf(problem.code, problem.operation);
+  // This report's own reason: grouped in, it may not be the problem's
+  const code = report.code ?? problem.code;
+  const step = stepOf(code, problem.operation);
   if (step) lines.push([t.step, t.steps[step]]);
   if (report.run?.before?.length) lines.push([t.stepsBefore, report.run.before.join(', ')]);
-  const stop = stopOf(report, problem.code, problem.failure);
+  const stop = stopOf(report, code, problem.failure);
   if (stop) lines.push([t.stopReason, t.stops[stop]]);
   if (report.run?.http) lines.push([t.errorCode, `HTTP ${report.run.http} (${String(report.run.http)[0]}xx)`]);
   if (report.run?.firstMs !== undefined) lines.push([t.firstWord, duration(report.run.firstMs, ar)]);
@@ -94,7 +96,7 @@ export function agentText(problem: ProblemDetail, reports: Report[]): string {
   const draft = issuePreview(problem);
   const about = reports.map((report) => {
     const lines: Line[] = [...factLines(problem, report, false), ...technicalLines(problem, report, false)];
-    if (report.reply) lines.push(['How the reply was used', [isCutOff(problem.code) ? 'cut off.' : '', replySentence(report, false), `Used ${report.reply.used} tokens.`, report.reply.thinking ? `Thinking ${report.reply.thinking}.` : ''].filter(Boolean).join(' ')]);
+    if (report.reply) lines.push(['How the reply was used', [isCutOff(report.code ?? problem.code) ? 'cut off.' : '', replySentence(report, false), `Used ${report.reply.used} tokens.`, report.reply.thinking ? `Thinking ${report.reply.thinking}.` : ''].filter(Boolean).join(' ')]);
     const seen = new Set<string>();
     return [`${report.reference} · ${hourOf(report.hour, false)}`, ...lines.filter(([label]) => !seen.has(label) && !!seen.add(label)).map(([label, value]) => `${label}: ${value}`)].join('\n');
   });

@@ -502,6 +502,25 @@ describe('one problem', () => {
     expect(screen.getByTestId('brick-report-preview').textContent).not.toMatch(/gmail/i);
   });
 
+  it('keeps the address of an issue it could not link when it follows into the problem the report moved to', async () => {
+    const issue = 'https://github.com/BAWES-Universe/workadventure-universe/issues/99999999';
+    let moved = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.endsWith('/issue')) {
+        moved = true;
+        return ok({ error: 'moved', issue }, 409);
+      }
+      return ok(detail(moved ? { id: 'p9' } : {}));
+    });
+    const page = render(<BrickReportPage />);
+    await press('brick-report-preview-trigger');
+    await press('brick-report-create');
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/admin/brick-reports/p9'));
+    params = { id: 'p9' };
+    page.rerender(<BrickReportPage />);
+    expect((await screen.findByText('Open the issue')).getAttribute('href')).toBe(issue);
+  });
+
   it('Create the issue opens it in one tap, with no body from the page', async () => {
     let state: ProblemRow['state'] = 'new';
     fetchMock.mockImplementation((url: string, init?: { method?: string }) => {
@@ -612,6 +631,21 @@ describe('what the reports share', () => {
     expect(differ.textContent).toContain('Model2 model-a · 1 owner’s own');
     expect(differ.textContent).toContain('Paid by2 Universe AI · 1 own key');
     expect(differ.textContent).toContain('Version2 on v0.5.9 · 1 on v0.5.8');
+  });
+
+  it('counts a report grouped in for another reason as not reaching the limit, and says so on its own page', async () => {
+    const mixed = cutOff();
+    mixed.occurrences[1] = report({ code: 'make_artifact_failed', reference: 'RC-5E6F7A8B' });
+    fetchMock.mockImplementation(() => ok(mixed));
+    render(<BrickReportPage />);
+    expect((await screen.findByTestId('brick-report-share')).textContent).toContain('Reached the longest reply2 of 3');
+    cleanup();
+    params = { number: 'RC-5E6F7A8B' };
+    fetchMock.mockImplementation(() => ok({ problem: mixed, report: mixed.occurrences[1] }));
+    render(<OneReportPage />);
+    const text = (await screen.findByTestId('brick-report-one')).textContent ?? '';
+    expect(text).not.toContain('longest length allowed');
+    expect(text).not.toContain('Length limit');
   });
 });
 

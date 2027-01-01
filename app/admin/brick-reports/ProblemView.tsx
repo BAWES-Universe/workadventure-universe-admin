@@ -40,6 +40,9 @@ export function levelLines(problem: ProblemDetail, ar: boolean): string[] {
  * One problem (pictures "Decide, and close it" and "What happens next"): what it is, how urgent and why, what to do, and what its
  * reports share. `onChanged` reads the list beside it again; `onGrouped` follows it into the problem it was moved to.
  */
+/** An issue that was opened but could not be linked, carried to the problem the view follows into, by that problem's id. */
+const unlinkedIssues = new Map<string, string>();
+
 export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChanged?: () => void; onGrouped?: (into: string) => void }) {
   const replacePage = useReplacePage();
   const [problem, setProblem] = useState<ProblemDetail | null>(null);
@@ -49,6 +52,7 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
   const [sheet, setSheet] = useState<Open>(null);
   const latest = useRef(0);
   const others = useInbox(sheet === 'same');
+  const unlinkedIssue = useRef<string | null>(unlinkedIssues.get(id) ?? null);
 
   const load = useCallback(async () => {
     const mine = ++latest.current;
@@ -71,7 +75,10 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
       setProblem(next);
       setState('ready');
       // It was moved into another problem: what is shown, and pressed, is that one
-      if (next.id && next.id !== id) onGrouped?.(next.id);
+      if (next.id && next.id !== id) {
+        if (unlinkedIssue.current) unlinkedIssues.set(next.id, unlinkedIssue.current);
+        onGrouped?.(next.id);
+      }
     } catch {
       if (mine === latest.current) setState('failed');
     }
@@ -89,7 +96,12 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
   // Their GitHub connection couldn't open it: offer the draft on GitHub and the link box instead
   const [byHand, setByHand] = useState(false);
   // What Create found out: the counts moved, GitHub didn't answer, or it opened an issue the report could no longer take
-  const [told, setTold] = useState<{ why: 'changed' | 'unavailable' | 'busy' } | { why: 'unlinked'; issue: string } | null>(null);
+  const [told, setTold] = useState<{ why: 'changed' | 'unavailable' | 'busy' } | { why: 'unlinked'; issue: string } | null>(() => {
+    const issue = unlinkedIssues.get(id);
+    return issue ? { why: 'unlinked', issue } : null;
+  });
+  // It stays until the operator leaves the problem
+  useEffect(() => () => void unlinkedIssues.delete(id), [id]);
   const togglePreview = (open: boolean) => {
     setPreview(open);
     setByHand(false);
@@ -112,7 +124,10 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
         if (answer.error === 'no_github') return setByHand(true);
         if (answer.error === 'unavailable' || answer.error === 'busy') return setTold({ why: answer.error });
         if (answer.error === 'changed') setTold({ why: 'changed' });
-        else if (answer.issue) setTold({ why: 'unlinked', issue: answer.issue });
+        else if (answer.issue) {
+          unlinkedIssue.current = answer.issue;
+          setTold({ why: 'unlinked', issue: answer.issue });
+        }
         else setMoveFailed(true);
         return await load();
       }

@@ -609,7 +609,8 @@ export function reporterStatus(problem: { state: string; kind: string; fixKind: 
   if (problem.state === 'ignored' || problem.state === 'not_planned') return knows ? 'not_working' : 'new';
   if (problem.state === 'quiet') return knows ? 'no_longer' : 'new';
   if (problem.state !== 'fixed') return problem.state;
-  if (problem.release && problem.fixKind && problem.fixKind !== 'setting' && !problem.liveAt) return 'working';
+  // An older Orbit's fix names a release and no kind: a game release, as the fix notice reads it
+  if (problem.release && problem.fixKind !== 'setting' && !problem.liveAt) return 'working';
   return problem.kind === 'idea' && knows ? 'built' : 'fixed';
 }
 
@@ -903,7 +904,7 @@ async function markNewest<T extends ProblemRow>(rows: T[]): Promise<T[]> {
 export function tabOf(row: { state: string; fixKind: string | null; release: string | null; live: boolean }): ReportTab {
   if (row.state === 'new') return 'new';
   if (row.state === 'working') return 'working';
-  return row.state === 'fixed' && (row.fixKind === 'game' || row.fixKind === 'orbit') && row.release && !row.live ? 'working' : 'closed';
+  return row.state === 'fixed' && row.fixKind !== 'setting' && row.release && !row.live ? 'working' : 'closed';
 }
 
 const codeOf = (operation: string, failure: string, code: string) => (reasonsFor(operation, failure).includes(code) ? code : null);
@@ -1071,7 +1072,8 @@ export async function reportProblem(id: string, now: Date = new Date(), viewer: 
       ai: context.ai ?? null,
       run: context.run ?? null,
       retried: note.retried,
-      code: base.code,
+      // Its own reason: one grouped in may have stopped for another
+      code: note.code ?? base.code,
       eventId: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? note.sentryEventId : null,
       eventUrl: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? eventUrl(note.sentryEventId) : null,
     };
@@ -1101,7 +1103,8 @@ export async function reportByNumber(typed: string, now: Date = new Date()): Pro
 // ---------------------------------------------------------------- moving, closing and grouping
 
 export type Move =
-  | { to: 'new' }
+  /** `ignoredSince`: only while it is still ignored as it was then (the sweep's move; a person's has none). */
+  | { to: 'new'; ignoredSince?: Date | null }
   | { to: 'working'; issue?: string }
   | { to: 'fixed'; by?: FixKind; release?: string; done?: string; since?: Date | null }
   | { to: 'ignored' | 'not_planned' | 'not_a_problem' }
@@ -1142,6 +1145,7 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
     let data: Prisma.BrickReportProblemUncheckedUpdateInput;
     if (move.to === 'new') {
       if (problem.state === 'new') return false;
+      if (move.ignoredSince !== undefined && (problem.state !== 'ignored' || (move.ignoredSince?.getTime() ?? null) !== (problem.stateAt?.getTime() ?? null))) return false;
       // Opened again from closed, everything it holds counts again; put back from Working on, the last closing still marks what is new since
       data = { state: 'new', stateAt: now, closedAt: problem.state === 'working' ? undefined : null, closedById: null, onItId: null, onItSince: null, sameAsId: null, groupedInto: null, groupedFrom: null, release: null, fixKind: null, liveAt: null, done: null, ignoredLevel: null, reopenedByNote: false };
       if (problem.state === 'same_as') {
@@ -1169,6 +1173,8 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
       const other = await tx.brickReportProblem.findUnique({ where: { id: move.other }, select: { id: true, sameAsId: true } });
       const root = other ? (other.sameAsId ?? other.id) : null;
       if (!root || root === id) return false;
+      // Marks on reports held by what was grouped into this one go now: once they follow it, the clearing below can't reach them
+      await tx.brickReportNote.updateMany({ where: { problem: { sameAsId: id }, reopened: true }, data: { reopened: false } });
       // Those already grouped into this one follow it, and their owners wait the hour again before being told of the other's fix
       await tx.brickReportProblem.updateMany({ where: { sameAsId: id }, data: { sameAsId: root, stateAt: now } });
       data = { ...closing, state: 'same_as', sameAsId: root, groupedInto: root, groupedFrom: problem.state, release: null, fixKind: null };

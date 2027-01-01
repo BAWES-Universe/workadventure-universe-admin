@@ -46,14 +46,14 @@ export async function markOrbitFixesLive(now: Date): Promise<string[]> {
 
 /** Ignored until it gets worse: back to New when its level goes up, or when as many new people as before have it, at least 2. */
 async function bringBackWorse(now: Date, only?: string): Promise<void> {
-  const ignored = await prisma.brickReportProblem.findMany({ where: { state: 'ignored', ...(only ? { id: only } : {}) }, select: { id: true, ignoredLevel: true } });
+  const ignored = await prisma.brickReportProblem.findMany({ where: { state: 'ignored', ...(only ? { id: only } : {}) }, select: { id: true, ignoredLevel: true, stateAt: true } });
   if (ignored.length === 0) return;
   const rows = await allProblems(now, null, ignored.map((one) => one.id));
   for (const row of rows) {
     const then = ignored.find((one) => one.id === row.id);
     const since = row.sinceClosed;
     if (!since || since.reports === 0) continue;
-    if (gotWorse({ level: (then?.ignoredLevel ?? null) as ProblemRow['level'], people: since.peopleThen }, { level: row.rulesLevel, newPeople: since.people })) await moveProblem(row.id, { to: 'new' }, null, now);
+    if (gotWorse({ level: (then?.ignoredLevel ?? null) as ProblemRow['level'], people: since.peopleThen }, { level: row.rulesLevel, newPeople: since.people })) await moveProblem(row.id, { to: 'new', ignoredSince: then?.stateAt ?? null }, null, now);
   }
 }
 
@@ -64,9 +64,9 @@ async function closeQuiet(now: Date): Promise<void> {
     if (!quietEnough({ state: row.state, kind: row.kind, level: row.level, lastSeenAt: new Date(row.lastSeenAt) }, now)) continue;
     await prisma.$transaction(async (tx) => {
       await lockProblems(tx);
-      // Still New and still quiet: a report that arrived since keeps it open
+      // Still New and still quiet: a report that arrived since keeps it open, and so does a level set to High since
       await tx.brickReportProblem.updateMany({
-        where: { id: row.id, state: 'new', lastSeenAt: { lte: new Date(row.lastSeenAt) } },
+        where: { id: row.id, state: 'new', lastSeenAt: { lte: new Date(row.lastSeenAt) }, OR: [{ levelByHand: null }, { levelByHand: { not: 'high' } }] },
         data: { state: 'quiet', stateAt: now, closedAt: now, closedById: null, cameBack: false, reopenedByNote: false },
       });
     });

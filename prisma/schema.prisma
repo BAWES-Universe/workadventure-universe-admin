@@ -2330,7 +2330,7 @@ model BrickReportProblem {
   sameAsOf     BrickReportProblem[] @relation("BrickReportSameAs")
   // What Undo needs: the problem it was put into itself (`sameAsId` moves on when that one is grouped too), and what it was before
   groupedInto  String?             @map("grouped_into")
-  groupedFrom  String?             @map("grouped_from") @db.VarChar(10)
+  groupedFrom  String?             @map("grouped_from") @db.VarChar(20)
   levelByHand  String?             @map("level_by_hand") @db.VarChar(10)
   levelByHandId String?   @map("level_by_hand_id")
   onItId       String?             @map("on_it_id")

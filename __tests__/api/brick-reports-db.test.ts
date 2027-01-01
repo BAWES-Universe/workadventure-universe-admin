@@ -1506,6 +1506,94 @@ run('Brick reports', () => {
     expect((await reportProblem(quietId))!.state).toBe('new');
   });
 
+  it('grouping clears the came-back marks of what was already grouped into it, so nothing holds a later fix open', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    const [member, into, last] = [await make('mark_a'), await make('mark_b'), await make('mark_c')];
+    expect(await moveProblem(member, { to: 'same_as', other: into }, boss)).toBe(true);
+    expect(await moveProblem(into, { to: 'fixed', by: 'setting' }, boss)).toBe(true);
+    await send(note(brick, 'mark_a'));
+    const marked = () => prisma.brickReportNote.count({ where: { problemId: member, reopened: true } });
+    expect(await marked()).toBe(1);
+    expect(await moveProblem(into, { to: 'same_as', other: last }, boss)).toBe(true);
+    expect(await marked()).toBe(0);
+  });
+
+  it('one closed as not planned or not a problem can still be grouped into another, and Undo opens it', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    for (const [way, step] of [['not_planned', 'wide_a'], ['not_a_problem', 'wide_b']] as const) {
+      const [closed, other] = [await make(step), await make(step + 'x')];
+      expect(await moveProblem(closed, { to: way }, boss)).toBe(true);
+      expect(await moveProblem(closed, { to: 'same_as', other }, boss)).toBe(true);
+      expect(await moveProblem(closed, { to: 'new' }, boss)).toBe(true);
+    }
+  });
+
+  it('an older Orbit still running neither reopens a fix that is not out nor deletes a problem others are grouped into', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    const read = (id: string) => prisma.brickReportProblem.findUnique({ where: { id } });
+    const fixed = await make('old_writer');
+    expect(await moveProblem(fixed, { to: 'fixed', by: 'orbit', release: 'v99.0.0' }, boss)).toBe(true);
+    // The write an older Orbit makes itself when a report comes in on a fixed problem
+    await prisma.brickReportProblem.update({ where: { id: fixed }, data: { state: 'new', cameBack: true, reopenedByNote: true, stateAt: new Date(), liveAt: null } });
+    expect(await read(fixed)).toMatchObject({ state: 'fixed', cameBack: false, reopenedByNote: false, release: 'v99.0.0' });
+    // A person's move there still works
+    expect(await moveProblem(fixed, { to: 'new' }, boss)).toBe(true);
+    const [member, root] = [await make('old_member'), await make('old_root')];
+    expect(await moveProblem(member, { to: 'same_as', other: root }, boss)).toBe(true);
+    // An older Orbit counts only the problem's own reports, sees none left and deletes it
+    await prisma.brickReportNote.updateMany({ where: { problemId: root }, data: { takenBackAt: new Date() } });
+    expect((await prisma.brickReportProblem.deleteMany({ where: { id: root } })).count).toBe(0);
+    expect(await read(member)).toMatchObject({ state: 'same_as', sameAsId: root });
+    await prisma.brickReportNote.updateMany({ where: { problemId: member }, data: { takenBackAt: new Date() } });
+    expect((await prisma.brickReportProblem.deleteMany({ where: { id: root } })).count).toBe(1);
+  });
+
+  it('the sweep leaves alone what a person changed after it read it: no longer ignored, or set to High', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    const read = (id: string) => prisma.brickReportProblem.findUniqueOrThrow({ where: { id }, select: { state: true, stateAt: true, onItId: true } });
+    const ignored = await make('race_ignored');
+    expect(await moveProblem(ignored, { to: 'ignored' }, boss)).toBe(true);
+    const then = (await read(ignored)).stateAt;
+    expect(await moveProblem(ignored, { to: 'new' }, boss)).toBe(true);
+    expect(await moveProblem(ignored, { to: 'working' }, boss)).toBe(true);
+    expect(await moveProblem(ignored, { to: 'new', ignoredSince: then }, null)).toBe(false);
+    expect(await read(ignored)).toMatchObject({ state: 'working', onItId: boss });
+
+    const quiet = await make('race_quiet');
+    const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+    // A person sets High between the sweep's read and its closing write
+    const spy = jest.spyOn(prisma, '$transaction').mockImplementation((async (...args: unknown[]) => {
+      if (String(args[0]).includes('quiet')) await setLevelByHand(quiet, 'high', boss);
+      return original(...args);
+    }) as never);
+    try {
+      await sweepReports(new Date(Date.now() + 31 * DAY));
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await read(quiet)).state).toBe('new');
+  });
+
+  it('opening an issue from a grouped report waits on the same lock as from its problem', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => problemOf((await send(note(brick, step))).json.id);
+    const [member, root] = [await make('lock_a'), await make('lock_b')];
+    expect(await moveProblem(member, { to: 'same_as', other: root }, boss)).toBe(true);
+    boss_();
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'brick-report-issue:' + root}, 0))`;
+        const pressed = await openIssue(request(`/api/admin/brick-reports/${member}/issue`, { method: 'POST', body: { title: 't', body: 'b' } }), params({ id: member }));
+        expect(await pressed.json()).toEqual({ error: 'busy' });
+      },
+      { timeout: 20_000 },
+    );
+  });
+
   it('brings an ignored problem back when it gets worse, not before', async () => {
     const [saraBrick, omarBrick] = await freshPair();
     const problemId = await problemOf((await send(note(saraBrick, 'worse', { effect: 'slowed' }))).json.id);

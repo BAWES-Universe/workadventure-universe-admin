@@ -93,5 +93,31 @@ BEGIN
   END LOOP;
   RETURN NULL;
 END $$;
+-- Two writes of an older Orbit still running during a rollout. It writes New itself after the rule above held a fix that is not out:
+-- that write then changes only when the problem was last seen
+CREATE FUNCTION "brick_report_unreleased_fix_holds"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW."state" := OLD."state";
+  NEW."came_back" := OLD."came_back";
+  NEW."reopened_by_note" := OLD."reopened_by_note";
+  NEW."state_at" := OLD."state_at";
+  UPDATE "brick_report_notes" SET "reopened" = false WHERE "problem_id" = NEW."id" AND "reopened";
+  RETURN NEW;
+END $$;
+CREATE TRIGGER "brick_report_unreleased_fix_holds" BEFORE UPDATE OF "state" ON "brick_report_problems"
+    FOR EACH ROW WHEN (OLD."state" = 'fixed' AND NEW."state" = 'new' AND NEW."came_back" AND OLD."live_at" IS NULL
+        AND OLD."fix_kind" IN ('game', 'orbit') AND NEW."closed_at" IS NOT DISTINCT FROM OLD."closed_at")
+    EXECUTE FUNCTION "brick_report_unreleased_fix_holds"();
+-- And it counts only a problem's own reports before deleting it: one that others are grouped into stays while they have reports
+CREATE FUNCTION "brick_report_grouped_root_stays"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM "brick_report_problems" m JOIN "brick_report_notes" n ON n."problem_id" = m."id"
+             WHERE m."same_as_id" = OLD."id" AND n."taken_back_at" IS NULL) THEN
+    RETURN NULL;
+  END IF;
+  RETURN OLD;
+END $$;
+CREATE TRIGGER "brick_report_grouped_root_stays" BEFORE DELETE ON "brick_report_problems"
+    FOR EACH ROW EXECUTE FUNCTION "brick_report_grouped_root_stays"();
 COMMIT;
 RESET lock_timeout;
