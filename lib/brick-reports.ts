@@ -480,6 +480,7 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
   return prisma.$transaction(async (tx) => {
     // The same lock as a new note of this problem: a note arriving now either sees the problem as it is after this, or holds it open itself
     await lockProblems(tx);
+    if (row.problemId) await holdOlderRecorders(tx, row.problemId);
     // Only a note not taken back yet: a second tap racing the first changes nothing. Withdrawn as lost: only while still unconfirmed, so a
     // receipt confirmed after the lost notes were listed keeps its note
     const taken = await tx.brickReportNote.updateMany({
@@ -510,6 +511,19 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
     await fixedAgain(tx, root, now);
     return true;
   });
+}
+
+/**
+ * An older Orbit still running during a rollout records a note under its problem's own lock, not the one above. Taken for every problem of
+ * the family before their notes are counted, so one it is still writing is seen and its problem is not deleted from under it.
+ */
+async function holdOlderRecorders(tx: Prisma.TransactionClient, problemId: string): Promise<void> {
+  const own = await tx.brickReportProblem.findUnique({ where: { id: problemId }, select: { sameAsId: true } });
+  if (!own) return;
+  const root = own.sameAsId ?? problemId;
+  const family = await tx.brickReportProblem.findMany({ where: { OR: [{ id: root }, { sameAsId: root }] }, select: { kind: true, area: true, operation: true, failure: true } });
+  const keys = [...new Set(family.map((one) => `brick-report-problem:${one.kind}:${one.area}:${one.operation}:${one.failure}`))].sort();
+  for (const key of keys) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
 
 /**
@@ -788,6 +802,7 @@ type CountRow = {
   last_seen_at: Date;
   bricks: number;
   people: number;
+  slowed_people: number;
   people_then: number;
   people_since: number;
   since_reports: number;
@@ -795,9 +810,15 @@ type CountRow = {
   stopped_reports: number;
 };
 
-/** One person once (the same rule as personOf in lib/report-level.ts). */
+/**
+ * One person once: all Bricks of one owner are one person, and so is an owner who also reports through somebody else's Brick (OWNERS names
+ * them by the hidden code their own reports carry). Guests, who can't be told apart, are one per Brick owner.
+ */
 const PERSON = Prisma.sql`CASE WHEN n.owner_hash IS NOT NULL OR n.person_key IS NULL THEN 'o:' || COALESCE(b.owner_id, n.bot_id, '')
-  WHEN n.person_key LIKE 'g:%' THEN 'g:' || COALESCE(b.owner_id, n.bot_id, '') ELSE n.person_key END`;
+  WHEN n.person_key LIKE 'g:%' THEN 'g:' || COALESCE(b.owner_id, n.bot_id, '')
+  WHEN mine.owner_id IS NOT NULL THEN 'o:' || mine.owner_id ELSE n.person_key END`;
+const OWNERS = Prisma.sql`LEFT JOIN (SELECT o.person_key, MIN(ob.owner_id) AS owner_id FROM brick_report_notes o JOIN bots ob ON ob.id = o.bot_id
+  WHERE o.owner_hash IS NOT NULL AND o.person_key IS NOT NULL GROUP BY o.person_key) mine ON mine.person_key = n.person_key`;
 const KEPT = Prisma.sql`n.taken_back_at IS NULL AND n.delivered_at IS NOT NULL`;
 
 /**
@@ -818,6 +839,7 @@ async function countedProblems(where: Prisma.Sql, grouped = false): Promise<Coun
       (ARRAY_AGG(n.context->>'gameVersion' ORDER BY n.created_at) FILTER (WHERE n.context->>'gameVersion' IS NOT NULL))[1] AS first_version,
       ((COUNT(DISTINCT n.bot_id)) + (CASE WHEN BOOL_OR(n.bot_id IS NULL) THEN 1 ELSE 0 END))::int AS bricks,
       (COUNT(DISTINCT ${PERSON}))::int AS people,
+      (COUNT(DISTINCT ${PERSON}) FILTER (WHERE n.effect = 'slowed' OR (n.effect = 'stopped' AND (n.context->'run'->>'workedLater') IS NOT DISTINCT FROM 'true')))::int AS slowed_people,
       (COUNT(DISTINCT ${PERSON}) FILTER (WHERE n.created_at <= p.closed_at))::int AS people_then,
       (COUNT(DISTINCT ${PERSON}) FILTER (WHERE n.created_at > p.closed_at))::int AS people_since,
       (COUNT(*) FILTER (WHERE n.created_at > p.closed_at))::int AS since_reports,
@@ -827,6 +849,7 @@ async function countedProblems(where: Prisma.Sql, grouped = false): Promise<Coun
       JOIN brick_report_problems m ON ${members}
       JOIN brick_report_notes n ON n.problem_id = m.id AND ${KEPT}
       LEFT JOIN bots b ON b.id = n.bot_id
+      ${OWNERS}
     WHERE ${where}
     GROUP BY p.id`);
 }
@@ -846,6 +869,7 @@ async function recentReports(ids: string[], now: Date): Promise<Map<string, Leve
       JOIN brick_report_problems m ON COALESCE(m.same_as_id, m.id) = p.id
       JOIN brick_report_notes n ON n.problem_id = m.id AND ${KEPT}
       LEFT JOIN bots b ON b.id = n.bot_id
+      ${OWNERS}
     WHERE p.id IN (${Prisma.join(ids)}) AND (n.created_at >= ${since} OR n.fact IS NOT NULL)`);
   for (const row of rows) {
     const list = found.get(row.root) ?? [];
@@ -925,7 +949,7 @@ interface Read {
 }
 
 function rowOf(row: CountRow, read: Read): ProblemRow {
-  const rated: Rated = rate(read.recent.get(row.id) ?? [], { kind: row.kind, cameBack: row.came_back, firstSeenAt: row.first_seen_at, stoppedEver: row.stopped_reports > 0 }, read.now);
+  const rated: Rated = rate(read.recent.get(row.id) ?? [], { kind: row.kind, cameBack: row.came_back, firstSeenAt: row.first_seen_at, stoppedEver: row.stopped_reports > 0, slowedEver: row.slowed_people >= 3 }, read.now);
   const byHand = row.kind === 'idea' ? null : (row.level_by_hand as Level | null);
   const who = (id: string | null): Who | null => (id ? { you: id === read.viewer, name: read.operators.get(id) ?? '—' } : null);
   const onIt = who(row.on_it_id);
@@ -1024,7 +1048,15 @@ export async function reportInbox(now: Date = new Date(), viewer: string | null 
 export interface ProblemDetail extends ProblemRow {
   /** What is live, to name the version that fixed it. */
   versions: Inbox['versions'];
-  occurrences: (ReportFacts & { code: string | null; eventId: string | null; eventUrl: string | null })[];
+  occurrences: (ReportFacts & {
+    code: string | null;
+    /** This report's own step, failure and effect: grouped in, they may not be the problem's. */
+    operation: string;
+    failure: string;
+    stopped: boolean;
+    eventId: string | null;
+    eventUrl: string | null;
+  })[];
   withWords: number;
   /** Another open problem of the same tool, where one of the two only says "failed". */
   suggestion: { id: string; code: string | null; failure: string; operation: string; area: ReportArea; appName: string | null; title: string; times: number } | null;
@@ -1057,7 +1089,7 @@ export async function reportProblem(id: string, now: Date = new Date(), viewer: 
   if (!base) return null;
   const where = { problem: { OR: [{ id: root }, { sameAsId: root }] }, takenBackAt: null, deliveredAt: { not: null } };
   const [notes, withWords] = await Promise.all([
-    prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, context: true, retried: true, sentryEventId: true, code: true } }),
+    prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, context: true, retried: true, sentryEventId: true, code: true, operation: true, failure: true, effect: true } }),
     prisma.brickReportNote.count({ where: { ...where, words: { not: '' } } }),
   ]);
   const occurrences = notes.map((note) => {
@@ -1074,6 +1106,9 @@ export async function reportProblem(id: string, now: Date = new Date(), viewer: 
       retried: note.retried,
       // Its own reason: one grouped in may have stopped for another
       code: note.code ?? base.code,
+      operation: reportTool(note.operation),
+      failure: note.failure,
+      stopped: note.effect === 'stopped' && context.run?.workedLater !== true,
       eventId: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? note.sentryEventId : null,
       eventUrl: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? eventUrl(note.sentryEventId) : null,
     };
@@ -1127,7 +1162,9 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
     await lockProblems(tx);
     const problem = await tx.brickReportProblem.findUnique({ where: { id }, select: { code: true, state: true, stateAt: true, issue: true, sameAsId: true, groupedFrom: true } });
     if (!problem) return false;
-    const held = await tx.brickReportNote.count({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, takenBackAt: null, deliveredAt: { not: null } } });
+    // Undo brings back what was grouped into this one, so its reports count even when this one has none of its own left
+    const under = move.to === 'new' && problem.state === 'same_as' ? await groupedUnder(tx, id, problem.sameAsId) : [];
+    const held = await tx.brickReportNote.count({ where: { problem: { OR: [{ id }, { sameAsId: id }, { id: { in: under } }] }, takenBackAt: null, deliveredAt: { not: null } } });
     if (held === 0) return false;
     const coded = problem.code !== '';
     const open = problem.state === 'new' || problem.state === 'working';
@@ -1150,7 +1187,7 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
       data = { state: 'new', stateAt: now, closedAt: problem.state === 'working' ? undefined : null, closedById: null, onItId: null, onItSince: null, sameAsId: null, groupedInto: null, groupedFrom: null, release: null, fixKind: null, liveAt: null, done: null, ignoredLevel: null, reopenedByNote: false };
       if (problem.state === 'same_as') {
         // Undo: what was grouped into this one comes back with it, and one that was being worked on still is, by the same person
-        await ungroupFollowers(tx, id, problem.sameAsId);
+        if (under.length > 0) await tx.brickReportProblem.updateMany({ where: { id: { in: under } }, data: { sameAsId: id } });
         if (problem.groupedFrom === 'working') data = { state: 'working', stateAt: now, closedAt: null, closedById: null, sameAsId: null, groupedInto: null, groupedFrom: null };
       }
     } else if (move.to === 'working') {
@@ -1187,6 +1224,9 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
     if (move.to === 'new' && problem.sameAsId) {
       await tx.brickReportNote.updateMany({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, reopened: true }, data: { reopened: false } });
       await fixedAgain(tx, problem.sameAsId, now);
+      // And it was last seen when its newest remaining report came, or it would never count as quiet
+      const left = await tx.brickReportNote.findFirst({ where: { problem: { OR: [{ id: problem.sameAsId }, { sameAsId: problem.sameAsId }] }, takenBackAt: null, deliveredAt: { not: null } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
+      if (left) await tx.brickReportProblem.update({ where: { id: problem.sameAsId }, data: { lastSeenAt: left.createdAt } });
     }
     // Closed: every note it holds now is from before this, so only notes that come after can bring it back and hold it
     if (CLOSING.includes(move.to)) await tx.brickReportNote.updateMany({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, reopened: true }, data: { reopened: false } });
@@ -1194,15 +1234,17 @@ export async function moveProblem(id: string, move: Move, actor: string | null, 
   });
 }
 
-/** Puts back under `id` everything that was grouped into it, or into something grouped into it, and has moved on with it to `root`. */
-async function ungroupFollowers(tx: Prisma.TransactionClient, id: string, root: string | null): Promise<void> {
-  if (!root) return;
+/** Everything that was grouped into `id`, or into something grouped into it, and has moved on with it to `root`. */
+async function groupedUnder(tx: Prisma.TransactionClient, id: string, root: string | null): Promise<string[]> {
+  if (!root) return [];
+  const found: string[] = [];
   let under = [id];
   while (under.length > 0) {
-    const next = await tx.brickReportProblem.findMany({ where: { sameAsId: root, groupedInto: { in: under }, id: { not: id } }, select: { id: true } });
+    const next = await tx.brickReportProblem.findMany({ where: { sameAsId: root, groupedInto: { in: under }, id: { notIn: [id, ...found] } }, select: { id: true } });
     under = next.map((one) => one.id);
-    if (under.length > 0) await tx.brickReportProblem.updateMany({ where: { id: { in: under } }, data: { sameAsId: id } });
+    found.push(...under);
   }
+  return found;
 }
 
 /** A level set by hand stays until "Back to automatic". An idea has none. */

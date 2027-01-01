@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ChevronDown, ChevronRight, Search, X } from 'lucide-react';
@@ -53,13 +53,20 @@ function Row({ row, ar, searching, selected, onUndo, busy }: { row: ProblemRow; 
  * Brick reports, the list (pictures "Find it" and "On a computer"): what Bricks hit, the most urgent first. Super admins only. Counts
  * only: no names and no chat words, and no screen says which Brick, owner, world or room sent a note.
  */
-export function ReportList({ box, selected, ar }: { box: ReturnType<typeof useInbox>; selected?: string | null; ar: boolean }) {
+export function ReportList({ box, selected, ar, onUndone }: { box: ReturnType<typeof useInbox>; selected?: string | null; ar: boolean; onUndone?: () => void }) {
   const { inbox, failed, reload } = box;
   const [view, setView] = useListView();
   const router = useRouter();
   const replacePage = useReplacePage();
   const [sheet, setSheet] = useState(false);
-  const [lookup, setLookup] = useState<'looking' | 'gone' | 'failed' | null>(null);
+  const [lookup, setLookup] = useState<'gone' | 'failed' | null>(null);
+  // The number being looked up. An answer for any other, or after the search changed or the list closed, is dropped
+  const looking = useRef<{ number: string } | null>(null);
+  useEffect(() => () => void (looking.current = null), []);
+  const forgetLookup = () => {
+    looking.current = null;
+    setLookup(null);
+  };
   const [busy, setBusy] = useState(false);
   const [undoFailed, setUndoFailed] = useState(false);
   const t = screenWords(ar);
@@ -73,20 +80,29 @@ export function ReportList({ box, selected, ar }: { box: ReturnType<typeof useIn
 
   /** A full report number opens that report, whatever tab and filters are on. */
   const openNumber = async (typed: string) => {
-    if (lookup === 'looking') return;
-    setLookup('looking');
+    const mine = { number: typed.trim() };
+    if (looking.current?.number === mine.number) return;
+    looking.current = mine;
+    setLookup(null);
+    const stale = () => looking.current !== mine;
+    const end = (how: 'gone' | 'failed') => {
+      looking.current = null;
+      setLookup(how);
+    };
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch(`/api/admin/brick-reports/report/${encodeURIComponent(typed.trim())}`);
+      const response = await authenticatedFetch(`/api/admin/brick-reports/report/${encodeURIComponent(mine.number)}`);
+      if (stale()) return;
       if (response.status === 401 || response.status === 403) return replacePage('/admin');
-      if (response.status === 404) return setLookup('gone');
+      if (response.status === 404) return end('gone');
       if (!response.ok) throw new Error('lookup');
       const found = (await response.json()) as { report: { reference: string } };
-      setLookup(null);
+      if (stale()) return;
+      looking.current = null;
       setView({ search: '' });
       router.push(`/admin/brick-reports/report/${found.report.reference}`);
     } catch {
-      setLookup('failed');
+      if (!stale()) end('failed');
     }
   };
 
@@ -96,6 +112,7 @@ export function ReportList({ box, selected, ar }: { box: ReturnType<typeof useIn
     setUndoFailed(false);
     if ((await moveProblem(id, { state: 'new' })) !== 'done') setUndoFailed(true);
     await reload();
+    onUndone?.();
     setBusy(false);
   };
 
@@ -127,7 +144,7 @@ export function ReportList({ box, selected, ar }: { box: ReturnType<typeof useIn
         <input
           value={view.search}
           onChange={(event) => {
-            setLookup(null);
+            forgetLookup();
             setView({ search: event.target.value });
           }}
           onPaste={(event) => {
@@ -146,7 +163,7 @@ export function ReportList({ box, selected, ar }: { box: ReturnType<typeof useIn
           enterKeyHint="search"
           data-testid="brick-reports-search"
         />
-        {view.search && <button type="button" aria-label={t.clearSearch} onClick={() => { setLookup(null); setView({ search: '' }); }}><X aria-hidden className="h-4 w-4" /></button>}
+        {view.search && <button type="button" aria-label={t.clearSearch} onClick={() => { forgetLookup(); setView({ search: '' }); }}><X aria-hidden className="h-4 w-4" /></button>}
       </form>
       {(lookup === 'gone' || lookup === 'failed') && <p role="alert" className={styles.sub}>{lookup === 'gone' ? t.noSuchReport : t.couldntCompleteThisAction}</p>}
       {undoFailed && <p role="alert" className={styles.sub}>{t.couldntCompleteThisAction}</p>}

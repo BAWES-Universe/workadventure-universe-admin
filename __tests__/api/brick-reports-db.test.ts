@@ -11,11 +11,21 @@ const mockUser: { current: { id: string; email?: string | null } | null } = { cu
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test' }));
 
+import * as Sentry from '@sentry/nextjs';
+import * as alerts from '@/lib/computer-alerts';
 import { prisma } from '@/lib/db';
 import { POST as work } from '@/app/api/bricks/reports/work/route';
 import { issuePreview } from '@/lib/report-codes';
 import { reportHeadline } from '@/lib/report-words';
 jest.mock('@/lib/github/api', () => ({ gitHubRequest: jest.fn() }));
+jest.mock('@sentry/nextjs', () => {
+  const real = jest.requireActual('@sentry/nextjs');
+  return { ...real, getClient: jest.fn(real.getClient) };
+});
+jest.mock('@/lib/computer-alerts', () => {
+  const real = jest.requireActual('@/lib/computer-alerts');
+  return { ...real, tellSentry: jest.fn(real.tellSentry) };
+});
 // The operator's connection is the real one (none, in these tests) unless a test gives them one
 jest.mock('@/lib/github/connection', () => {
   const real = jest.requireActual('@/lib/github/connection');
@@ -47,7 +57,7 @@ import {
   withdrawUndelivered,
 } from '@/lib/brick-reports';
 import { acknowledgeFix, claimFixNotice, LIVE_HOLD_MS, NOTICE_HOLD_MS } from '@/lib/report-delivery';
-import { DETAILS_KEPT_DAYS, forgetOldDetails, markOrbitFixesLive, ORBIT_HOLD_MS, sweepReports } from '@/lib/report-triage';
+import { DETAILS_KEPT_DAYS, forgetOldDetails, markOrbitFixesLive, ORBIT_HOLD_MS, sweepReports, tellAdmins } from '@/lib/report-triage';
 import { POST as sendNote } from '@/app/api/bricks/reports/route';
 import { POST as takeBack } from '@/app/api/me/brick-reports/take-back/route';
 import { POST as addWords } from '@/app/api/me/brick-reports/words/route';
@@ -1645,6 +1655,99 @@ run('Brick reports', () => {
     const before = await sent('v1.9.0');
     const marks = async () => (await prisma.brickReportNote.findMany({ where: { id: { in: [after, before] }, reopened: true }, select: { id: true } })).map((one) => one.id);
     expect(await marks()).toEqual([after]);
+  });
+
+  it('a report taken back while an older Orbit is still recording one leaves that one with its problem', async () => {
+    const [brick] = await freshPair();
+    const first = (await send(note(brick, 'older_insert'))).json;
+    const id = await problemOf(first.id);
+    const { area, operation, failure, kind, title, botId } = await prisma.brickReportNote.findUniqueOrThrow({ where: { id: first.id as string } });
+    let withdrawal!: Promise<unknown>;
+    let second = '';
+    await prisma.$transaction(async (tx) => {
+      // The lock and the insert of an older Orbit's recorder
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${kind}:${area}:${operation}:${failure}`}, 0))`;
+      second = (await tx.brickReportNote.create({ data: { problemId: id, botId, ref: ref(), kind, area, operation, failure, title, effect: 'stopped', retried: false, takeBackHash: ref(), takeBackSealed: 'x', day: new Date() }, select: { id: true } })).id;
+      notes.add(second);
+      withdrawal = takeBackReportNote(first.id as string, first.takeBackKey as string);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+    await withdrawal;
+    expect((await prisma.brickReportNote.findUniqueOrThrow({ where: { id: second } })).problemId).toBe(id);
+  });
+
+  it('counts an owner once, through their own Brick and through somebody else’s', async () => {
+    const [mine, theirs] = await freshPair();
+    const { uuid } = await prisma.user.findUniqueOrThrow({ where: { id: sara }, select: { uuid: true } });
+    const personKey = `person:${uuid}`;
+    const id = await problemOf((await send(note(mine, 'one_owner', { personKey }))).json.id);
+    await send(note(theirs, 'one_owner', { personKey }));
+    expect(await reportProblem(id)).toMatchObject({ times: 2, people: 1, stoppedPeople: 1 });
+  });
+
+  it('keeps three slowed people at Medium after their week', async () => {
+    const [brick] = await freshPair();
+    let id = '';
+    for (const who of ['a', 'b', 'c']) id = await problemOf((await send(note(brick, 'slow_week', { effect: 'slowed', personKey: `person:${who}-${tag}` }))).json.id);
+    expect((await reportProblem(id, new Date(Date.now() + 10 * 24 * 60 * 60 * 1000)))!.level).toBe('medium');
+  });
+
+  it('after Undo the problem left behind was last seen when its own newest report came, and one with only grouped reports can be undone', async () => {
+    const [brick] = await freshPair();
+    const make = async (step: string) => (await send(note(brick, step))).json.id as string;
+    const rootNote = await make('seen_root');
+    const memberNote = await make('seen_member');
+    const [root, member] = [await problemOf(rootNote), await problemOf(memberNote)];
+    expect(await moveProblem(member, { to: 'same_as', other: root }, boss)).toBe(true);
+    await make('seen_member');
+    expect(await moveProblem(member, { to: 'new' }, boss)).toBe(true);
+    const own = await prisma.brickReportNote.findUniqueOrThrow({ where: { id: rootNote } });
+    expect((await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: root } })).lastSeenAt).toEqual(own.createdAt);
+    // Grouped into `root`, its own report taken back, then grouped on: Undo brings it back with what is under it
+    const other = await problemOf(await make('seen_other'));
+    expect(await moveProblem(member, { to: 'same_as', other: root }, boss)).toBe(true);
+    await prisma.brickReportNote.updateMany({ where: { problemId: root }, data: { takenBackAt: new Date() } });
+    expect(await moveProblem(root, { to: 'same_as', other }, boss)).toBe(true);
+    expect(await moveProblem(root, { to: 'new' }, boss)).toBe(true);
+    expect((await prisma.brickReportProblem.findUniqueOrThrow({ where: { id: member } })).sameAsId).toBe(root);
+  });
+
+  it('a release an older Orbit marked with no kind waits to be live like the game’s', async () => {
+    const [brick] = await freshPair();
+    const sentWith = async (version: string) => (await send(note(brick, 'no_kind', { context: { gameVersion: version } }))).json.id as string;
+    const id = await problemOf(await sentWith('v1.9.0'));
+    expect(await setReportState(id, 'working', new Date(), { issue: 'https://github.com/BAWES-Universe/workadventure-universe/issues/1' })).toBe(true);
+    await prisma.brickReportProblem.update({ where: { id }, data: { state: 'fixed', release: 'v2.0.0' } });
+    const state = async () => (await prisma.brickReportProblem.findUniqueOrThrow({ where: { id } })).state;
+    await sentWith('v2.0.0');
+    expect(await state()).toBe('fixed');
+    await prisma.brickReportProblem.update({ where: { id }, data: { liveAt: new Date() } });
+    await sentWith('v1.9.0');
+    expect(await state()).toBe('fixed');
+    await sentWith('v2.0.0');
+    expect(await state()).toBe('new');
+  });
+
+  it('marks an alert told only once Sentry has it', async () => {
+    const [brick] = await freshPair();
+    const id = await problemOf((await send(note(brick, 'alert_kept', { context: { run: { unconfirmed: true } } }))).json.id);
+    const read = async () => (await prisma.brickReportProblem.findUniqueOrThrow({ where: { id } })).highToldAt;
+    await prisma.brickReportProblem.update({ where: { id }, data: { highToldAt: null } });
+    const client = jest.mocked(Sentry.getClient);
+    const real = client.getMockImplementation()!;
+    client.mockReturnValue({ getDsn: () => ({}) } as never);
+    const telling = jest.mocked(alerts.tellSentry);
+    telling.mockClear();
+    telling.mockRejectedValueOnce(new alerts.AlertNotDelivered()).mockResolvedValueOnce(undefined);
+    try {
+      await tellAdmins(new Date(), id);
+      expect(telling).toHaveBeenCalledTimes(1);
+      expect(await read()).toBeNull();
+      await tellAdmins(new Date(), id);
+      expect(await read()).not.toBeNull();
+    } finally {
+      client.mockImplementation(real);
+    }
   });
 
   it('brings an ignored problem back when it gets worse, not before', async () => {

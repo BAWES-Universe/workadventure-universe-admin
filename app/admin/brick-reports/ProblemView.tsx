@@ -43,7 +43,7 @@ export function levelLines(problem: ProblemDetail, ar: boolean): string[] {
 /** An issue that was opened but could not be linked, carried to the problem the view follows into, by that problem's id. */
 const unlinkedIssues = new Map<string, string>();
 
-export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChanged?: () => void; onGrouped?: (into: string) => void }) {
+export function ProblemView({ id, undone = 0, onChanged, onGrouped }: { id: string; undone?: number; onChanged?: () => void; onGrouped?: (into: string) => void }) {
   const replacePage = useReplacePage();
   const [problem, setProblem] = useState<ProblemDetail | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'gone' | 'failed'>('loading');
@@ -51,6 +51,14 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
   const [moveFailed, setMoveFailed] = useState(false);
   const [sheet, setSheet] = useState<Open>(null);
   const latest = useRef(0);
+  // An answer that arrives after the operator chose another problem must not move them off it
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const others = useInbox(sheet === 'same');
   const unlinkedIssue = useRef<string | null>(unlinkedIssues.get(id) ?? null);
 
@@ -75,7 +83,7 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
       setProblem(next);
       setState('ready');
       // It was moved into another problem: what is shown, and pressed, is that one
-      if (next.id && next.id !== id) {
+      if (next.id && next.id !== id && mounted.current) {
         if (unlinkedIssue.current) unlinkedIssues.set(next.id, unlinkedIssue.current);
         onGrouped?.(next.id);
       }
@@ -84,9 +92,10 @@ export function ProblemView({ id, onChanged, onGrouped }: { id: string; onChange
     }
   }, [id, replacePage, onGrouped]);
 
+  // Read again after an Undo in the list beside it, which can give this problem back what it held
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, undone]);
 
   const ar = useArabic();
   const t = screenWords(ar);

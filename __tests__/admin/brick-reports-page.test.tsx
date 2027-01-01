@@ -18,6 +18,7 @@ import BrickReportsPage from '@/app/admin/brick-reports/page';
 import BrickReportPage from '@/app/admin/brick-reports/[id]/page';
 import OneReportPage from '@/app/admin/brick-reports/report/[number]/page';
 import { forgetList } from '@/app/admin/brick-reports/list-data';
+import { ProblemView } from '@/app/admin/brick-reports/ProblemView';
 import type { Inbox, ProblemDetail, ProblemRow } from '@/lib/brick-reports';
 import { reportHeadline } from '@/lib/report-words';
 
@@ -94,6 +95,9 @@ const report = (over: Partial<ProblemDetail['occurrences'][number]> = {}): Probl
   reference: 'RC-1A2B3C4D',
   hour: '2026-11-26T08',
   code: 'page_read_failed',
+  operation: 'read_page',
+  failure: 'failed',
+  stopped: true,
   eventId: '0'.repeat(32),
   eventUrl: 'https://bawes-co.sentry.io/issues/?query=' + '0'.repeat(32),
   version: 'v1.44.3',
@@ -631,9 +635,9 @@ const cutOff = (over: Partial<ProblemDetail> = {}) =>
     times: 3,
     bricks: 2,
     occurrences: [
-      report({ code: 'make_artifact_cut_off', reference: 'RC-1A2B3C4D', model: 'model-a', ownKey: false, retried: true, version: 'v0.5.9', reply: { used: 8192, limit: 8192, thinking: 5900, by: 'universe' }, run: { ms: 41200, firstMs: 2300, before: ['read_page'] } }),
-      report({ code: 'make_artifact_cut_off', reference: 'RC-5E6F7A8B', model: 'model-a', ownKey: false, retried: true, version: 'v0.5.9', reply: { used: 8192, limit: 8192, thinking: 6000 } }),
-      report({ code: 'make_artifact_cut_off', reference: 'RC-9C0D1E2F', ownKey: true, retried: false, version: 'v0.5.8', reply: { used: 4000, limit: 4000 }, ai: { type: 'openai', custom: true } }),
+      report({ operation: 'make_artifact',  code: 'make_artifact_cut_off', reference: 'RC-1A2B3C4D', model: 'model-a', ownKey: false, retried: true, version: 'v0.5.9', reply: { used: 8192, limit: 8192, thinking: 5900, by: 'universe' }, run: { ms: 41200, firstMs: 2300, before: ['read_page'] } }),
+      report({ operation: 'make_artifact',  code: 'make_artifact_cut_off', reference: 'RC-5E6F7A8B', model: 'model-a', ownKey: false, retried: true, version: 'v0.5.9', reply: { used: 8192, limit: 8192, thinking: 6000 } }),
+      report({ operation: 'make_artifact',  code: 'make_artifact_cut_off', reference: 'RC-9C0D1E2F', ownKey: true, retried: false, version: 'v0.5.8', reply: { used: 4000, limit: 4000 }, ai: { type: 'openai', custom: true } }),
     ],
     ...over,
   });
@@ -654,7 +658,7 @@ describe('what the reports share', () => {
 
   it('counts a report grouped in for another reason as not reaching the limit, and says so on its own page', async () => {
     const mixed = cutOff();
-    mixed.occurrences[1] = report({ code: 'make_artifact_failed', reference: 'RC-5E6F7A8B' });
+    mixed.occurrences[1] = report({ operation: 'make_artifact', code: 'make_artifact_failed', reference: 'RC-5E6F7A8B' });
     fetchMock.mockImplementation(() => ok(mixed));
     render(<BrickReportPage />);
     expect((await screen.findByTestId('brick-report-share')).textContent).toContain('Reached the longest reply2 of 3');
@@ -705,7 +709,7 @@ describe('one report', () => {
   });
 
   it('says nothing about the work once a later try saved it, and can’t confirm a save that got no answer', async () => {
-    const problem = cutOff({ occurrences: [report({ code: 'make_artifact_cut_off', run: { workedLater: true } }), report({ reference: 'RC-5E6F7A8B', code: 'make_artifact_failed', run: { unconfirmed: true } })] });
+    const problem = cutOff({ occurrences: [report({ operation: 'make_artifact', code: 'make_artifact_cut_off', run: { workedLater: true } }), report({ operation: 'make_artifact', reference: 'RC-5E6F7A8B', code: 'make_artifact_failed', run: { unconfirmed: true } })] });
     expect(await open(problem)).not.toContain('The person’s work');
     cleanup();
     expect(await open({ ...problem, code: 'make_artifact_failed' }, 1)).toContain('The person’s workCouldn’t confirm what was saved');
@@ -716,5 +720,63 @@ describe('one report', () => {
     fetchMock.mockImplementation(() => ok({ error: 'Not found' }, 404));
     render(<OneReportPage />);
     expect(await screen.findByText('We couldn’t find this report. Check the number. It may also have been taken back.')).toBeTruthy();
+  });
+});
+
+describe('answers that arrive late, and a report’s own facts', () => {
+  const held = () => {
+    let answer!: (body: unknown) => void;
+    const response = new Promise((resolve) => (answer = (body) => resolve({ ok: true, status: 200, json: async () => body })));
+    return { response, answer };
+  };
+
+  it('does not move the operator off the problem they chose when an earlier one answers late', async () => {
+    const slow = held();
+    fetchMock.mockImplementation(() => slow.response);
+    const follow = jest.fn();
+    const view = render(<ProblemView id="p1" onGrouped={follow} />);
+    await act(async () => {});
+    view.unmount();
+    await act(async () => slow.answer(detail({ id: 'p9' })));
+    expect(follow).not.toHaveBeenCalled();
+  });
+
+  it('reads the open problem again after an Undo beside it', async () => {
+    let times = 6;
+    fetchMock.mockImplementation(() => ok(detail({ times })));
+    const view = render(<ProblemView id="p1" />);
+    await screen.findByTestId('brick-report-page');
+    const before = fetchMock.mock.calls.length;
+    times = 9;
+    await act(async () => view.rerender(<ProblemView id="p1" undone={1} />));
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBe(before + 1));
+  });
+
+  it('opens only the number asked last, whichever lookup answers first', async () => {
+    const first = held();
+    const second = held();
+    fetchMock.mockImplementation((url: string) => (url.includes('11111111') ? first.response : url.includes('22222222') ? second.response : ok(inbox([]))));
+    render(<BrickReportsPage />);
+    const box = await screen.findByTestId('brick-reports-search');
+    for (const number of ['RC-11111111', 'RC-22222222']) {
+      fireEvent.change(box, { target: { value: number } });
+      await act(async () => {
+        fireEvent.submit(box.closest('form')!);
+      });
+    }
+    await act(async () => second.answer({ report: report({ reference: 'RC-22222222' }) }));
+    await act(async () => first.answer({ report: report({ reference: 'RC-11111111' }) }));
+    expect(push.mock.calls).toEqual([['/admin/brick-reports/report/RC-22222222']]);
+  });
+
+  it('shows one report’s own effect, step and stop, not those of the problem it was grouped into', async () => {
+    params = { number: 'RC-1A2B3C4D' };
+    const one = report({ code: null, operation: 'make_artifact', failure: 'timed_out', stopped: false });
+    fetchMock.mockImplementation(() => ok({ problem: detail({ code: null, operation: 'make_artifact', failure: 'failed', stoppedWork: true, occurrences: [one] }), report: one }));
+    render(<OneReportPage />);
+    const text = (await screen.findByTestId('brick-report-one')).textContent ?? '';
+    expect(text).toContain('Work continued');
+    expect(text).not.toContain('Stopped work');
+    expect(screen.getByTestId('brick-report-technical').textContent).toContain('Timed out');
   });
 });

@@ -54,6 +54,7 @@ export type Work = 'nothing' | 'unconfirmed';
 export function personsWork(report: Pick<ReportFacts, 'run'>, code: string | null, operation: string, failure: string): Work | null {
   if (!WRITES.has(reportTool(operation)) || report.run?.workedLater) return null;
   if (report.run?.unconfirmed) return 'unconfirmed';
+  if (code?.endsWith('_unconfirmed')) return 'unconfirmed';
   if (isCutOff(code)) return 'nothing';
   return failure === 'timed_out' ? 'unconfirmed' : null;
 }

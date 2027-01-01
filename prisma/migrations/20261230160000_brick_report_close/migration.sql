@@ -60,9 +60,10 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
--- Whether a report from this game version can be one from after the fix: any, unless a named game release fixed it and the version is older
+-- Whether a report from this game version can be one from after the fix: any, unless a named game release fixed it and the version is older.
+-- A release with no kind is one an older Orbit marked, which is the game's
 CREATE FUNCTION "brick_report_has_fix"(fix_kind TEXT, release TEXT, version TEXT) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
-  SELECT CASE WHEN fix_kind = 'game' AND version ~ '^v?[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$' AND release ~ '^v?[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'
+  SELECT CASE WHEN COALESCE(fix_kind, 'game') = 'game' AND version ~ '^v?[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$' AND release ~ '^v?[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'
               THEN string_to_array(ltrim(version, 'v'), '.')::int[] >= string_to_array(ltrim(release, 'v'), '.')::int[]
               ELSE TRUE END
 $$;
@@ -82,7 +83,7 @@ BEGIN
      GROUP BY 1 ORDER BY 1
   LOOP
     SELECT "state", "reopened_by_note", "fix_kind", "release", "live_at" INTO held FROM "brick_report_problems" WHERE "id" = arrived.case_id FOR NO KEY UPDATE;
-    IF held."state" = 'fixed' AND (held."fix_kind" IS NULL OR held."fix_kind" = 'setting' OR (held."live_at" IS NOT NULL AND EXISTS (
+    IF held."state" = 'fixed' AND ((held."fix_kind" IS NULL AND held."release" IS NULL) OR held."fix_kind" = 'setting' OR (held."live_at" IS NOT NULL AND EXISTS (
           SELECT 1 FROM unnest(arrived.versions) AS v(version) WHERE "brick_report_has_fix"(held."fix_kind", held."release", v.version)))) THEN
       UPDATE "brick_report_problems"
          SET "state" = 'new', "came_back" = true, "reopened_by_note" = true, "state_at" = (now() AT TIME ZONE 'utc'), "last_seen_at" = arrived.latest, "live_at" = NULL
@@ -112,7 +113,7 @@ BEGIN
 END $$;
 CREATE TRIGGER "brick_report_unreleased_fix_holds" BEFORE UPDATE OF "state" ON "brick_report_problems"
     FOR EACH ROW WHEN (OLD."state" = 'fixed' AND NEW."state" = 'new' AND NEW."came_back" AND OLD."live_at" IS NULL
-        AND OLD."fix_kind" IN ('game', 'orbit') AND NEW."closed_at" IS NOT DISTINCT FROM OLD."closed_at")
+        AND (OLD."fix_kind" IN ('game', 'orbit') OR (OLD."fix_kind" IS NULL AND OLD."release" IS NOT NULL)) AND NEW."closed_at" IS NOT DISTINCT FROM OLD."closed_at")
     EXECUTE FUNCTION "brick_report_unreleased_fix_holds"();
 -- It counts only a problem's own reports before putting it back to Fixed: a report grouped into it may still hold it New. The
 -- withdrawal itself goes through

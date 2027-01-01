@@ -73,7 +73,7 @@ export default function BrickReportByNumberPage() {
   // This report's own reason: grouped in, it may not be the problem's
   const code = report.code ?? problem.code;
   const sentence = (code ? SO_NOT_FINISHED[code]?.[ar ? 1 : 0] : undefined) ?? (code ? reportSentence(wordsOf({ ...problem, code }), ar) : '');
-  const work = personsWork(report, code, problem.operation, problem.failure);
+  const work = personsWork(report, code, report.operation, report.failure);
   const used = replySentence(report, ar);
   const reply = report.reply;
   const whole = reply ? Math.max(reply.used, reply.thinking ?? 0) : 0;
@@ -83,7 +83,7 @@ export default function BrickReportByNumberPage() {
         <div className={styles.meta}>
           <b><bdi dir="ltr">{report.reference}</bdi></b>
           <span><bdi>{hourOf(report.hour, ar)}</bdi></span>
-          <span className={styles.chip} data-tone={problem.stoppedWork ? 'back' : undefined}>{problem.stoppedWork ? t.stoppedWork : t.workContinued}</span>
+          <span className={styles.chip} data-tone={report.stopped ? 'back' : undefined}>{report.stopped ? t.stoppedWork : t.workContinued}</span>
         </div>
         <h2 className={styles.title}>{code || ar ? reportHeadline(wordsOf({ ...problem, code }), ar) : problem.title}</h2>
         {sentence && <p>{sentence}</p>}

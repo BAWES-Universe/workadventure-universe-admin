@@ -55,7 +55,7 @@ export interface Rated {
   rising: boolean;
 }
 
-export function rate(reports: LevelReport[], problem: { kind: string; cameBack: boolean; firstSeenAt: Date; stoppedEver?: boolean }, now: Date): Rated {
+export function rate(reports: LevelReport[], problem: { kind: string; cameBack: boolean; firstSeenAt: Date; stoppedEver?: boolean; slowedEver?: boolean }, now: Date): Rated {
   const since = now.getTime() - WEEK;
   const week = reports.filter((r) => r.at.getTime() >= since);
   const lastWeek = reports.filter((r) => r.at.getTime() < since && r.at.getTime() >= since - WEEK).length;
@@ -77,7 +77,8 @@ export function rate(reports: LevelReport[], problem: { kind: string; cameBack: 
   if (problem.cameBack && stopped.size >= 2) return of('high', 'back');
   // Stopped work is never Low: `stoppedEver` speaks for reports older than the two weeks read here
   if (problem.stoppedEver || counted.stoppedReports > 0) return of('medium', 'stopped');
-  if (slowed.size >= 3) return of('medium', 'slowed');
+  // Like `stoppedEver`: only High is decided by the 7 days
+  if (slowed.size >= 3 || problem.slowedEver) return of('medium', 'slowed');
   return of('low', 'low');
 }
 

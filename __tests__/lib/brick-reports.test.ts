@@ -4,6 +4,7 @@
 import { areaName, reportHeadline, reportSentence } from '@/lib/report-words';
 import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, reporterStatus, reportTitle, tabOf } from '@/lib/brick-reports';
 import { versionAtLeast } from '@/lib/report-codes';
+import { personsWork } from '@/lib/report-facts';
 
 describe('cleaning a note', () => {
   it.each([
@@ -135,5 +136,11 @@ describe('report sentences', () => {
     // An App with no public name has its capital only at the start of a line
     expect(reportHeadline({ ...words, code: 'app_failed', tool: 'app', failure: 'failed', appName: null })).toBe('A step using an App failed');
     expect(reportHeadline({ ...words, code: 'app_http_400', tool: 'app', failure: 'failed', appName: null })).toBe('An App rejected the request');
+  });
+});
+
+describe('the person’s work', () => {
+  it('is unconfirmed when the reason code alone says so', () => {
+    expect(personsWork({ run: null }, 'make_artifact_unconfirmed', 'make_artifact', 'failed')).toBe('unconfirmed');
   });
 });
