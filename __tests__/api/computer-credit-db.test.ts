@@ -229,6 +229,54 @@ run('credit for computers, on the real books', () => {
       expect(after.leftMicros).toBe(BASE + 1_000_000 - 60_000);
     });
 
+    it('reserves two simultaneous jobs separately and draws their shared computer credit only once', async () => {
+      const first = await running('maya');
+      const second = await running('omar');
+      // Both jobs fit their own allowances. The shared gift can pay for only one ten-minute run.
+      const stretch = 60_000;
+      const shared = await createGiftFor({
+        what: 'gift', audience: { kind: 'people', userIds: [first.id, second.id] }, scope: 'computers',
+        amountMicros: stretch, shared: true, endsAt: new Date(NOW.getTime() + DAY).toISOString(),
+      }, issuer, NOW);
+      await ensureIssued(first.id, NOW);
+      const jobs = await Promise.all([job(first), job(second)]);
+      const ids = jobs.map(({ jobId }) => jobId);
+      const reservations = await prisma.meterReservation.findMany({ where: { jobId: { in: ids }, state: 'held' } });
+      expect(reservations.map((row) => row.jobId).sort()).toEqual([...ids].sort());
+      expect(reservations.map((row) => Number(row.amountMicros))).toEqual([stretch, stretch]);
+      const lots = await prisma.creditLot.findMany({ where: { programId: shared.programId } });
+      expect(lots.map((lot) => Number(lot.amountMicros))).toEqual([stretch]);
+
+      const end = new Date(NOW.getTime() + 10 * 60_000);
+      await Promise.all(ids.map((id) => finishJob(id, 'done', end)));
+      const draws = await prisma.creditAllocation.findMany({
+        where: { lotId: lots[0].id, state: 'settled' }, include: { hold: true },
+      });
+      // The clock starts when each machine is ready. If one runs for 599 seconds, the other can draw
+      // the last second of credit. Check the whole gift and reconcile each job to its own time event.
+      expect(draws.reduce((sum, row) => sum + Number(row.settledMicros), 0)).toBe(stretch);
+      expect(new Set(draws.map(({ hold }) => hold.jobKey)).size).toBe(draws.length);
+      for (const { hold, settledMicros } of draws) {
+        expect(ids).toContain(hold.jobKey);
+        expect(Number(settledMicros)).toBeGreaterThan(0);
+        expect(hold).toMatchObject({ state: 'settled', chargeClass: 'computer_job', customerMicros: settledMicros });
+      }
+      expect(await prisma.meterReservation.count({ where: { jobId: { in: ids }, state: 'held' } })).toBe(0);
+      const costs = await prisma.meterEvent.findMany({ where: { jobId: { in: ids }, kind: 'computer_time' } });
+      expect(costs.map((row) => row.jobId).sort()).toEqual([...ids].sort());
+      const balances = await Promise.all([month(first.id, end), month(second.id, end)]);
+      ids.forEach((id, index) => {
+        const event = costs.find((row) => row.jobId === id)!;
+        const draw = draws.find(({ hold }) => hold.jobKey === id);
+        const covered = Number(draw?.settledMicros ?? 0);
+        expect(event.personId).toBe([first.id, second.id][index]);
+        expect(event.costMicros).toBe(event.quantity * BigInt(100));
+        if (draw) expect(draw.hold).toMatchObject({ personId: event.personId, effectKey: event.eventId });
+        expect(covered).toBeLessThanOrEqual(Number(event.costMicros));
+        expect(balances[index]).toMatchObject({ creditMicros: 0, leftMicros: BASE - Number(event.costMicros) + covered });
+      });
+    });
+
     it('is one dollar for Apps and computers when it covers both: what Apps spent is gone for computers, and the other way round', async () => {
       const sara = await running();
       const { token } = await job(sara);
