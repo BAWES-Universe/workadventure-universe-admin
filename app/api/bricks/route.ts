@@ -5,6 +5,7 @@ import { listBricks, listDeletedBricks } from '@/lib/brick-default';
 import { removeGoneBricks } from '@/lib/brick-delete';
 import { makeBrickOnce, newBrickRequestSchema } from '@/lib/brick-make';
 import { sharedWithMe, type SharedWithMe } from '@/lib/brick-members';
+import { teamRoomsOf } from '@/lib/brick-team-room';
 import { BrickRequestKeyUsed, NewBricksLimit } from '@/lib/brick-new-limit';
 import { getBrickLimits } from '@/lib/bot-limits';
 import { corsHeaders } from '@/lib/cors';
@@ -26,7 +27,8 @@ export async function OPTIONS(request: NextRequest) {
  *
  * And those a team shares: `shared`, the Bricks others share with this person; `invites`, the ones waiting for their
  * answer, with who is in each; `ownShared`, how many people are in each of their own that is shared, by Brick id;
- * `former`, the ones they were in, whose chats stay theirs to read.
+ * `former`, the ones they were in, whose chats stay theirs to read. `teamChats`, the team chat room of each shared Brick
+ * they hold or are in, by Brick id, once it has one.
  */
 export async function GET(request: NextRequest) {
   try {
@@ -46,7 +48,13 @@ export async function GET(request: NextRequest) {
       return { shared: [], invites: [], ownShared: {}, former: [] };
     });
     const [bricks, deleted, limits, people] = await Promise.all([listBricks(owner.userId), listDeletedBricks(owner.userId, now), getBrickLimits(), sharing]);
-    return brickJson(request, { bricks, deleted, undoDays: limits.undoDays, shared: people.shared, invites: people.invites, ownShared: people.ownShared, former: people.former });
+    // Which rooms are team chats of theirs: without it the lists still show, only the chat tabs wait
+    const teamChats = await teamRoomsOf([...Object.keys(people.ownShared), ...people.shared.map((brick) => brick.id)]).catch((error): Record<string, string> => {
+      Sentry.captureException(error, { tags: { area: 'brick-people' } });
+      console.error('Error reading the team chats of a person:', error);
+      return {};
+    });
+    return brickJson(request, { bricks, deleted, undoDays: limits.undoDays, shared: people.shared, invites: people.invites, ownShared: people.ownShared, former: people.former, teamChats });
   } catch (error) {
     Sentry.captureException(error, { tags: { area: 'bricks' } });
     console.error('Error listing Bricks:', error);

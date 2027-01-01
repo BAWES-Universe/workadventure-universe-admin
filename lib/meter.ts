@@ -12,6 +12,7 @@ import { readMeterSettings, MEMBER_ALLOWANCE_LATER_KEY, basisOfCall, personKeyOf
 type Db = Pick<typeof prisma, 'meterEvent'>;
 
 const SETTING_KEY = 'meter';
+export const APP_AMOUNT_SINCE_KEY = 'appUseAmountSince';
 
 /** The meter's settings as a super admin saved them: empty where nothing was set. A read that fails is logged and reads as empty, so a reply never fails over the books. */
 export async function getMeterSettings(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<MeterSettings> {
@@ -57,6 +58,11 @@ export async function saveMeterSettings(change: Partial<MeterSettings>, userId: 
     }
     const value = next as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: SETTING_KEY }, create: { key: SETTING_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
+    // Kept when what each person gets for App uses becomes another amount: who ran out is only said under the amount saved now
+    if (Object.prototype.hasOwnProperty.call(change, 'appUseMemberCeilingMicros') && saved.appUseMemberCeilingMicros !== next.appUseMemberCeilingMicros) {
+      const at = new Date().toISOString();
+      await tx.appSetting.upsert({ where: { key: APP_AMOUNT_SINCE_KEY }, create: { key: APP_AMOUNT_SINCE_KEY, value: at, updatedById: userId }, update: { value: at, updatedById: userId } });
+    }
     return readMeterSettings(next);
   });
 }

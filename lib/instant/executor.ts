@@ -6,11 +6,15 @@ import type { InstantAdapter, InstantCall, InstantLog, ReadyMadeAdapter } from '
 import { reportInstantRunIn } from '@/lib/instant/report';
 import { monthOf } from '@/lib/meter-values';
 import { brickHasApp } from '@/lib/instant/asker';
+import { onBrickTeam } from '@/lib/brick-team-room';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
+import { noteStopped } from '@/lib/stops/noticed';
+import { toolSchemas } from '@/lib/instant/schema-cache';
 import { getInstantLimits, getInstantPause, pauseInstant } from '@/lib/instant/state';
 import {
   INSTANT_PROVIDER,
   admitInstantTool,
+  instantAppOf,
   argsFingerprint,
   customerChargeFor,
   owedForCharge,
@@ -70,8 +74,10 @@ function instantAdapter(adapter?: ReadyMadeAdapter | null): InstantAdapter | nul
 
 export interface RunInput {
   botId: string;
-  /** The person who asked and pays: the Brick's owner. Checked against the Brick here, whatever the caller did. */
+  /** The person who asked and pays: the Brick's owner, or whoever asked in its team chat. Checked against the Brick here, whatever the caller did. */
   personId: string;
+  /** Asked in the Brick's team chat: anyone in it may ask, pays for their own, and nobody's own Apps are used there. */
+  team?: boolean;
   tool: string;
   arguments: Record<string, unknown>;
   /** The bot server's own id for this call: a retry is the same call and never runs or pays twice. */
@@ -137,19 +143,24 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
   // ...but only to the one it belongs to: a saved run's answer never goes to someone else who sends the same Brick and call id
   if (known) return known.personId === input.personId ? describeKnown(known, { funds, adapter, now }) : refuse('not_owner');
 
-  // Instant is always the Brick's owner's own, on their own Brick: no room, owner is who asked, Brick not deleted
+  // Instant runs on a person's own Brick (no room, not deleted, switched on), for its owner or, asked in its team chat, for whoever
+  // in that chat asked
   const bot = await prisma.bot.findUnique({ where: { id: input.botId }, select: { roomId: true, ownerId: true, deletedAt: true, enabled: true } });
-  if (!bot || bot.roomId !== null || bot.deletedAt !== null || !bot.enabled || bot.ownerId !== input.personId) return refuse('not_owner');
+  if (!bot || bot.roomId !== null || bot.deletedAt !== null || !bot.enabled || !(input.team ? await onBrickTeam(input.botId, input.personId) : bot.ownerId === input.personId)) return refuse('not_owner');
 
   if (!instant) return refuse('not_set');
   const limits = await getInstantLimits();
   if (missingInstantLimits(limits).length > 0) return refuse('not_set');
-  if ((await getInstantPause()).paused) return refuse('paused');
+  if ((await getInstantPause()).paused) {
+    await noteStopped('instant', input.personId);
+    return refuse('paused');
+  }
 
   const admitted = admitInstantTool(input.tool, input.arguments);
   if (!admitted.ok) return refuse(admitted.reason);
-  // Research Apps are on for every Brick's owner by default; one whose own App of the same service is on for this Brick uses that instead
-  if (!(await brickHasApp(input.botId, admitted.toolkit))) return refuse('not_offered');
+  // Research Apps are on for every Brick's owner by default; one whose own App of the same service is on for this Brick uses that
+  // instead. A team chat uses nobody's own Apps, so there every App of the table is on
+  if (!(input.team ? instantAppOf(admitted.toolkit) !== null : await brickHasApp(input.botId, admitted.toolkit))) return refuse('not_offered');
   if (admitted.topMicros > (limits.maxRunMicros ?? 0)) return refuse('too_costly');
 
   // A rule the owner said in chat that says no is final, and nothing is held or sent
@@ -228,7 +239,10 @@ async function runInstantInner(input: RunInput, deps: Deps): Promise<InstantOutc
     }
     throw error;
   });
-  if (created.kind === 'refused') return created.outcome;
+  if (created.kind === 'refused') {
+    if (created.outcome.status === 'refused' && created.outcome.reason === 'paused') await noteStopped('instant', input.personId);
+    return created.outcome;
+  }
   if (created.kind === 'known') return created.run.personId === input.personId ? describeKnown(created.run, { funds, adapter, now }) : refuse('not_owner');
   let run = created.run;
 
@@ -407,6 +421,8 @@ async function finishCall(runId: string, call: InstantCall, ctx: Ctx): Promise<I
       case 'rejected': {
         // Refused before anything ran: nothing is charged to anyone
         const reason = reasonOfRejection(call.code, call.status);
+        // Read a fresh schema before offering a tool the provider just refused.
+        toolSchemas.delete(run.toolSlug);
         // The run says it failed first: the event is written from the run as it now stands
         await tx.instantRun.update({ where: { id: run.id }, data: { state: 'failed', reason, finishedAt: ctx.now, detail: { status: call.status, code: call.code } } });
         // Nothing ran, so there is no call fee either: it is settled at nothing owed

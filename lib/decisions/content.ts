@@ -7,7 +7,7 @@ import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
 import { notHeldSql, staleSql, stillEligibleSql } from '@/lib/discover';
 import { collectionSubject } from './collections';
 import { MAX_REF_CHARS, MAX_TEXT_CHARS } from './engine';
-import { htmlUnreadCause, markdownUnreadCause } from './page-words';
+import { htmlBringsUnreadWords, markdownBringsUnreadWords } from './page-words';
 import { DECISION_IMAGE_BYTES } from './provider-media';
 import type { GateCurrent, GateLoad, GatePurpose } from './subject-gate';
 import type { DecisionSubject, Modality } from './types';
@@ -128,7 +128,7 @@ async function published(key: string, size: number): Promise<string> {
   return text.replace(/^\uFEFF/, '');
 }
 
-type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'unread' | 'contains' | 'media'>;
+type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'contains' | 'media'>;
 // With `runs`, what stands in a <script> is read for keys as a program: there a name like "token" set to something worked out is no key
 function words(text: string, runs = false): Evidence {
   const truncated = text.length > MAX_TEXT_CHARS;
@@ -137,10 +137,9 @@ function words(text: string, runs = false): Evidence {
   const prose = runs ? bounded.replace(/(<script\b[^<>]*>)([\s\S]*?)(?=<\/script\b|$)/gi, (_all, open: string, body: string) => (code.push(body), open)) : bounded;
   // A potential credential is never sent. The normalizer forbids a pass over incomplete text.
   if (blocksSharing(findInText(prose, 'published')) || blocksSharing(findInText(code.join('\n'), 'published', { code: true }))) {
-    // Only that there may be one is kept, never what it was
-    return { text: '', textTruncated: true, unread: 'secret', contains: ['text'], media: [] };
+    return { text: '', textTruncated: true, contains: ['text'], media: [] };
   }
-  return { text: bounded, textTruncated: truncated, ...(truncated ? { unread: 'long' as const } : {}), contains: ['text'], media: [] };
+  return { text: bounded, textTruncated: truncated, contains: ['text'], media: [] };
 }
 
 async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
@@ -160,10 +159,7 @@ async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
   if (!file || !kind || !size || !Array.isArray(media)) throw new Error('invalid_version');
   // UTF-8 uses at most four bytes per scalar. Inline pictures, which are taken out before reading, get room of their own.
   const wordsShown = item.listing.line ? title + '\n' + item.listing.line : title;
-  if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) {
-    const shown = words(wordsShown);
-    return { ...shown, textTruncated: true, unread: shown.unread ?? 'long' };
-  }
+  if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) return { ...words(wordsShown), textTruncated: true };
   const body = await published(file, size);
   return pageEvidence(wordsShown, kind, body, file, media);
 }
@@ -211,8 +207,6 @@ function pageEvidence(title: string, kind: ArtifactKind, body: string, file: str
   if (/<audio\b|data:audio|\bnew\s+Audio\s*\(|createElement\s*\(\s*["'`]audio["'`]/i.test(text)) contains.add('audio');
   if (/<video\b|data:video|createElement\s*\(\s*["'`]video["'`]/i.test(text)) contains.add('video');
   const read = words(title + '\n' + text, kind === 'app' || kind === 'page');
-  const outside = kind === 'markdown' ? markdownUnreadCause(body, text.length) : htmlUnreadCause(body, text.length);
-  // One cause is told: a possible key first; then what the maker's Brick cannot fix (sound, video); then what it can
-  const unread = read.unread === 'secret' ? 'secret' : contains.has('audio') || contains.has('video') ? 'media' : outside ?? read.unread;
-  return { ...read, textTruncated: read.textTruncated || !!outside, ...(unread ? { unread } : {}), contains: [...contains] };
+  const unread = kind === 'markdown' ? markdownBringsUnreadWords(body, text.length) : htmlBringsUnreadWords(body, text.length);
+  return { ...read, textTruncated: read.textTruncated || unread, contains: [...contains] };
 }
