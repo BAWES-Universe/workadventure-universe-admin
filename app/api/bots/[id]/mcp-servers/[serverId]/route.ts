@@ -238,6 +238,7 @@ export async function PATCH(
     // Set when authConfig is a merge onto the stored OAuth config: the stored value it was
     // merged from, which the write is then guarded on.
     let mergedFrom: string | null = null;
+    let replacesOAuthTokens = false;
     if (validatedData.name !== undefined) updateData.name = validatedData.name;
     if (validatedData.serverUrl !== undefined) updateData.serverUrl = validatedData.serverUrl;
     // Determine effective auth type after update (existing + incoming changes)
@@ -263,6 +264,8 @@ export async function PATCH(
         );
       }
 
+      // Changing only the requested scopes keeps the person who signed in.
+      replacesOAuthTokens = parsedConfig.accessToken !== undefined || parsedConfig.refreshToken !== undefined;
       if (!(existing.authType === 'oauth' && existing.authConfig)) {
         // Full replacement (non-OAuth→OAuth or first-time OAuth) — require all standard fields
         const requiredFields = ['clientId', 'authorizeUrl', 'tokenUrl'];
@@ -436,10 +439,13 @@ export async function PATCH(
       }
       delete updateData.enabled;
       if ((validatedData.authType !== undefined && validatedData.authType !== existing.authType) ||
-          (effectiveAuthType !== 'oauth' && validatedData.authConfig)) {
+          replacesOAuthTokens || (effectiveAuthType !== 'oauth' && validatedData.authConfig)) {
         updateData.connectedById = userId;
       }
       const saved = await prisma.$transaction(async (tx) => {
+        // Keep the same order as removal, including edits that change only the grant.
+        await lockBotForApps(tx, botId);
+        await tx.$queryRaw`SELECT 1 AS one FROM "bot_mcp_servers" WHERE "id" = ${serverId} FOR UPDATE`;
         if (Object.keys(updateData).length > 0) {
           const result = await tx.appConnection.updateMany({
             where: { id: mapConnection.id, mapBotId: botId, authConfig: existing.authConfig, updatedAt: mapConnection.updatedAt },

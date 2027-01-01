@@ -108,6 +108,21 @@ run('paying and deleting for good', () => {
     expect(now.create_charge.does).toBe('asksFirst');
   });
 
+  it('follows repeated row changes until the person chooses Never for the individual action', async () => {
+    const { botId, serverId } = await oldGrant({ changeSetting: 'asksFirst', deleteSendSetting: 'asksFirst' });
+    const change = (changesThings: 'off' | 'rightAway') => saveServerSettings(botId, serverId, { changesThings }, { rows: true });
+    await change('off');
+    await change('rightAway');
+    expect((await views(botId, serverId)).trash_message.does).toBe('rightAway');
+    await change('off');
+    const trash = await prisma.botMcpTool.findFirstOrThrow({ where: { serverId, name: 'trash_message' } });
+    await setToolSetting(botId, serverId, trash.id, 'off');
+    await change('rightAway');
+    const now = await views(botId, serverId);
+    expect(now.update_page.does).toBe('rightAway');
+    expect(now.trash_message.does).toBe('off');
+  });
+
   it('lets an older page’s one Never turn paying and deleting off, and never turns it back on', async () => {
     const { botId, serverId } = await oldGrant({});
     await saveServerSettings(botId, serverId, { payDelete: 'asksFirst' });
@@ -139,6 +154,8 @@ run('paying and deleting for good', () => {
     expect(await listed()).toEqual({ lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst', payDelete: 'asksFirst' });
     const old = { lookUp: 'asksFirst', make: 'asksFirst', change: 'asksFirst', deleteSend: 'asksFirst' } as const;
     expect((await put({ audience: 'everyone', settings: { ...old, payDelete: 'off' } })).status).toBe(200);
+    expect((await put({ audience: 'onlyMe' })).status).toBe(200);
+    expect((await listed()).payDelete).toBe('off');
     expect((await put({ audience: 'onlyMe', settings: old })).status).toBe(200);
     expect((await listed()).payDelete).toBe('off');
     expect((await put({ audience: 'onlyMe', settings: { ...old, deleteSend: 'rightAway', payDelete: 'asksFirst' } })).status).toBe(200);

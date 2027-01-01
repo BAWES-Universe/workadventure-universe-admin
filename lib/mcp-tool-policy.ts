@@ -3,6 +3,7 @@ import { ensureAppActionTools, hasDuplicateActions, holdsAppActions, isAppAction
 import { changedLine, onlyReworded, owedCard, owesCard, visitorsUse, type Reopen } from '@/lib/tool-reopen';
 import { appSaysOf, keepOtherRows, TAP_CONNECTION_SELECT, viewOf, type ToolView } from '@/lib/app-actions/tap-facts';
 import { paysOrDeletes, type PayDeleteSetting, type Row } from '@/lib/app-actions/tap';
+import { effectiveSetting } from '@/lib/app-actions/sort';
 import { keepMovedTool, settleOwnAppTools, universeSortsTools } from '@/lib/app-own-tools';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
@@ -395,7 +396,10 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       };
       const suggestion = { suggestedHeading: tool.suggestedHeading ?? null, suggestionSource: tool.suggestionSource ?? null };
       const before = byName.get(tool.name);
-      const doing = tool.does ? { doesFingerprint: tool.does, inputNames: (tool.inputs ?? []).map((input) => input.name) } : {};
+      // An older service may omit the behavior summary. It only belongs to this version of the tool.
+      const doing = tool.does
+        ? { doesFingerprint: tool.does, inputNames: (tool.inputs ?? []).map((input) => input.name) }
+        : before && before.fingerprint !== tool.fingerprint ? { doesFingerprint: null, inputNames: [] } : {};
       if (!before) {
         await tx.botMcpTool.create({ data: { serverId, name: tool.name, fingerprint: tool.fingerprint, ...shown, ...suggestion, ...doing } });
         added.push(tool.name);
@@ -403,7 +407,8 @@ export async function syncCatalog(botId: string, serverId: string, body: z.infer
       }
       const onlyWords = before.fingerprint !== tool.fingerprint && onlyReworded(before, tool);
       // A change that closes it, on an action visitors could use: marked until the person who opened it has been shown the card
-      const closes = before.fingerprint !== tool.fingerprint && !onlyWords && forVisitors && !universeSorts && !!before.confirmedById && !!before.heading && before.setting !== 'off' && settingsOf(server)[before.heading as Heading] !== 'off';
+      const closes = before.fingerprint !== tool.fingerprint && !onlyWords && forVisitors && !universeSorts && !!before.confirmedById && !!before.heading
+        && effectiveSetting(before.setting as Setting | null, before.heading as Heading, settingsOf(server)) !== 'off';
       const mark = closes
         ? { reopenHeading: before.heading, reopenNote: changedLine(before, tool), reopenById: before.confirmedById }
         : // Still closed and changed again: still owed. Changed while open, nobody lost it
@@ -622,10 +627,12 @@ export async function closeTools(botId: string, serverId: string, seenRevision?:
     const server = await loadServer(tx, botId, serverId);
     if (kindOf(server) === 'appActions' || !server.bot?.roomId || server.legacyText) throw new BotSettingsError(409, 'This App can’t be kept to the people who manage the Brick here');
     if (seenRevision !== undefined && seenRevision !== server.policyRevision) throw new BotSettingsError(409, TOOL_CHANGED);
-    const closed = await tx.botMcpTool.updateMany({ where: { serverId, confirmedAt: { not: null } }, data: { confirmedAt: null, confirmedById: null } });
+    // A retained heading with no confirmation also tells a key App refresh to wait for a person's choice.
+    await tx.botMcpTool.updateMany({ where: { serverId, confirmedAt: { not: null } }, data: { confirmedAt: null, confirmedById: null } });
     // Nobody is asked to open again what a person has just closed
     await tx.botMcpTool.updateMany({ where: { serverId, reopenHeading: { not: null } }, data: { reopenHeading: null, reopenNote: null, reopenById: null } });
-    if (closed.count > 0) await tx.botMcpServer.update({ where: { id: serverId }, data: bump });
+    // An earlier card may still be open in chat even when every action is already waiting.
+    await tx.botMcpServer.update({ where: { id: serverId }, data: bump });
     return describe(tx, serverId);
   }, GRANT_WRITE);
 }

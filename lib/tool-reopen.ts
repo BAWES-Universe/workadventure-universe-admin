@@ -2,11 +2,12 @@ import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { paysOrDeletes } from '@/lib/app-actions/tap';
 import { lockGrant } from '@/lib/app-actions/grant';
+import { effectiveSetting } from '@/lib/app-actions/sort';
 import { BotActionError, readRequest } from '@/lib/bot-actions';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { assertOwnShare } from '@/lib/map-share';
 import { prisma } from '@/lib/db';
-import type { Heading } from '@/lib/mcp-tool-policy';
+import type { Heading, Setting } from '@/lib/mcp-tool-policy';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 
 /**
@@ -105,15 +106,15 @@ export async function visitorsUse(db: Db, botId: string, serverId: string): Prom
 async function owedRows(db: Db, serverId: string) {
   const marked = await db.botMcpTool.findMany({
     where: { serverId, confirmedAt: null, reopenHeading: { not: null }, suggestedHeading: { not: null }, OR: [{ setting: null }, { setting: { not: 'off' } }] },
-    select: { id: true, name: true, title: true, fingerprint: true, suggestedHeading: true, reopenHeading: true, reopenNote: true, reopenById: true },
+    select: { id: true, name: true, title: true, fingerprint: true, setting: true, suggestedHeading: true, reopenHeading: true, reopenNote: true, reopenById: true },
     orderBy: { name: 'asc' },
   });
   if (marked.length === 0) return [];
   const server = await db.botMcpServer.findUniqueOrThrow({ where: { id: serverId }, select: { lookUpSetting: true, makeSetting: true, changeSetting: true, deleteSendSetting: true } });
-  const settings: Record<Heading, string> = { looksUp: server.lookUpSetting, makesNew: server.makeSetting, changesThings: server.changeSetting, deletesOrSends: server.deleteSendSetting };
+  const settings = { looksUp: server.lookUpSetting, makesNew: server.makeSetting, changesThings: server.changeSetting, deletesOrSends: server.deleteSendSetting } as Record<Heading, Setting>;
   return marked
     .map((tool) => ({ ...tool, heading: stricterOf(tool.reopenHeading as Heading, tool.suggestedHeading as Heading) }))
-    .filter((tool) => settings[tool.heading] !== 'off');
+    .filter((tool) => effectiveSetting(tool.setting as Setting | null, tool.heading, settings) !== 'off');
 }
 
 export const owesCard = async (db: Db, serverId: string): Promise<boolean> => (await owedRows(db, serverId)).length > 0;
@@ -171,8 +172,14 @@ async function reopenRequest(botId: string, requestId: string) {
 
 /** The card reached the chat: it is no longer owed. One that changed again since keeps its mark, for its own card. */
 export async function reopenShown(botId: string, requestId: string): Promise<void> {
-  const { serverId, actions } = await reopenRequest(botId, requestId);
-  await prisma.botMcpTool.updateMany({ where: { serverId, server: { botId }, OR: actions.map(({ id, fingerprint }) => ({ id, fingerprint })) }, data: NOT_OWED });
+  const { request, serverId, actions } = await reopenRequest(botId, requestId);
+  await prisma.$transaction(async (tx) => {
+    await lockGrant(tx, serverId);
+    await tx.botMcpTool.updateMany({
+      where: { serverId, server: { botId, policyRevision: request.policyRevision }, OR: actions.map(({ id, fingerprint }) => ({ id, fingerprint })) },
+      data: NOT_OWED,
+    });
+  });
 }
 
 /**
@@ -190,18 +197,20 @@ export async function reopenTools(botId: string, requestId: string): Promise<{ o
   await assertOwnShare(botId, serverId, person.id);
   return prisma.$transaction(async (tx) => {
     await lockGrant(tx, serverId);
-    if (!(await tx.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { id: true } }))) return { opened: 0, stayed: actions.length };
+    const server = await tx.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { policyRevision: true } });
+    if (!server) return { opened: 0, stayed: actions.length };
+    const stillClosed = () => tx.botMcpTool.count({ where: { id: { in: actions.map((action) => action.id) }, serverId, confirmedAt: null } });
+    if (server.policyRevision !== request.policyRevision) return { opened: 0, stayed: await stillClosed() };
     let opened = 0;
     for (const action of actions) {
       const done = await tx.botMcpTool.updateMany({
-        where: { id: action.id, serverId, fingerprint: action.fingerprint, confirmedAt: null },
+        where: { id: action.id, serverId, fingerprint: action.fingerprint, confirmedAt: null, heading: null },
         data: { heading: action.heading, confirmedById: person.id, confirmedAt: new Date(), ...NOT_OWED },
       });
       opened += done.count;
     }
     if (opened > 0) await tx.botMcpServer.update({ where: { id: serverId }, data: { policyRevision: { increment: 1 } } });
     // One opened on the App's page meanwhile is open: only one that is still closed stayed
-    const stayed = await tx.botMcpTool.count({ where: { id: { in: actions.map((action) => action.id) }, serverId, confirmedAt: null } });
-    return { opened, stayed };
+    return { opened, stayed: await stillClosed() };
   });
 }

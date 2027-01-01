@@ -4,7 +4,7 @@
  */
 import { type BotMcpServer, type Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { canManageBotMcpServers } from '@/lib/bot-permissions';
+import { canManageThisBot } from '@/lib/bot-permissions';
 import { findUserByIdentifier } from '@/lib/user-identifier';
 import { looseName } from '@/lib/app-same';
 import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, worldAccessFor } from '@/lib/roles';
@@ -19,8 +19,8 @@ export interface MapBot {
   room: { name: string; world: { id: string; name: string; universeId: string; universe: { ownerId: string } } };
 }
 
-export async function mapBot(botId: string): Promise<MapBot | null> {
-  const bot = await prisma.bot.findUnique({
+export async function mapBot(botId: string, db: Prisma.TransactionClient = prisma): Promise<MapBot | null> {
+  const bot = await db.bot.findUnique({
     where: { id: botId },
     select: {
       id: true,
@@ -36,8 +36,8 @@ export async function mapBot(botId: string): Promise<MapBot | null> {
 }
 
 /** The roles of the universe a share can name, in their order. Everyone is its own choice, so it is not listed. */
-export async function shareRoles(universeId: string): Promise<Array<{ id: string; key: string; name: string }>> {
-  return prisma.role.findMany({
+export async function shareRoles(universeId: string, db: Prisma.TransactionClient = prisma): Promise<Array<{ id: string; key: string; name: string }>> {
+  return db.role.findMany({
     where: { universeId, key: { not: EVERYONE_KEY } },
     orderBy: { position: 'desc' },
     select: { id: true, key: true, name: true },
@@ -45,14 +45,14 @@ export async function shareRoles(universeId: string): Promise<Array<{ id: string
 }
 
 /** The roles this person holds where the Brick stands, as they count for its own permission rules. */
-async function rolesHeld(userId: string, bot: MapBot): Promise<Set<string>> {
+async function rolesHeld(userId: string, bot: MapBot, db: Prisma.TransactionClient): Promise<Set<string>> {
   const { world } = bot.room;
-  const member = await prisma.worldMember.findFirst({ where: { worldId: world.id, userId }, select: { tags: true } });
-  const { roles } = await worldAccessFor({ userId, worldId: world.id, universeId: world.universeId, worldTags: member?.tags ?? [] });
+  const member = await db.worldMember.findFirst({ where: { worldId: world.id, userId }, select: { tags: true } });
+  const { roles } = await worldAccessFor({ userId, worldId: world.id, universeId: world.universeId, worldTags: member?.tags ?? [] }, db);
   const held = new Set(roles.map((role) => role.id));
   // The universe's owner is its Admin, whether or not a row says so
   if (world.universe.ownerId === userId) {
-    const builtIn = await prisma.role.findMany({ where: { universeId: world.universeId, key: { in: [ADMIN_KEY, EDITOR_KEY] } }, select: { id: true } });
+    const builtIn = await db.role.findMany({ where: { universeId: world.universeId, key: { in: [ADMIN_KEY, EDITOR_KEY] } }, select: { id: true } });
     for (const role of builtIn) held.add(role.id);
   }
   return held;
@@ -88,13 +88,14 @@ export async function checkShare(
   row: Pick<BotMcpServer, 'botId' | 'audience' | 'audienceRoles'>,
   connectionOwnerId: string,
   input: { requesterKey?: string; forOwner?: boolean; listing?: boolean },
+  db: Prisma.TransactionClient = prisma,
 ): Promise<ShareVerdict> {
-  const bot = await mapBot(row.botId);
+  const bot = await mapBot(row.botId, db);
   if (!bot || !row.audience) return { allowed: false, reason: 'gone' };
-  const owner = await prisma.user.findUnique({ where: { id: connectionOwnerId }, select: { id: true, uuid: true, email: true, matrixChatId: true } });
-  if (!owner || !(await canManageBotMcpServers(owner.id, owner.email, bot))) return { allowed: false, reason: 'gone' };
+  const owner = await db.user.findUnique({ where: { id: connectionOwnerId }, select: { id: true, uuid: true, email: true, matrixChatId: true } });
+  if (!owner || !(await canManageThisBot(owner.id, owner.email, bot, { creatorPasses: false, db }))) return { allowed: false, reason: 'gone' };
   if (input.forOwner === true) return input.listing === true ? { allowed: true, ownerId: owner.id, askOwner: null } : { allowed: false, reason: 'not_owner' };
-  const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
+  const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey, db) : null;
   const signedIn = asker && !asker.isGuest ? asker : null;
   if (signedIn?.id === owner.id) return { allowed: true, ownerId: owner.id, askOwner: null };
 
@@ -102,9 +103,9 @@ export async function checkShare(
   if (row.audience === 'onlyMe') return { allowed: false, reason: 'not_owner' };
   if (row.audience === 'roles') {
     if (!signedIn) return { allowed: false, reason: 'not_owner' };
-    const held = await rolesHeld(signedIn.id, bot);
+    const held = await rolesHeld(signedIn.id, bot, db);
     const chosen = roleIdsOf(row.audienceRoles);
-    const match = (await shareRoles(bot.room.world.universeId)).find((role) => chosen.includes(role.id) && held.has(role.id));
+    const match = (await shareRoles(bot.room.world.universeId, db)).find((role) => chosen.includes(role.id) && held.has(role.id));
     if (!match) return { allowed: false, reason: 'not_owner' };
     roleName = match.name;
   }

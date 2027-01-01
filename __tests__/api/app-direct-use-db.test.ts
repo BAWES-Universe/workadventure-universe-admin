@@ -673,6 +673,39 @@ run('using a key app, in a real database', () => {
     expect((await keyAppsOf(roomBot))[0].payments).toBe(false);
   });
 
+  it('uses the current role membership when a shared call reaches its turn', async () => {
+    const id = await connectGateway(omar);
+    const role = await prisma.role.create({ data: { universeId, key: 'staff', name: 'Staff', permissions: BigInt(0), position: 10 } });
+    const member = await prisma.universeMember.create({ data: { universeId, userId: sara, roles: { create: { roleId: role.id, allWorlds: true } } } });
+    const grant = await prisma.botMcpServer.create({
+      data: { botId: roomBot, connectionId: id, name: 'Till', serverUrl: '', authType: 'none', connectedById: omar, audience: 'roles', audienceRoles: [role.id], lookUpSetting: 'rightAway' },
+    });
+    const { definitionHash } = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
+    const send = jest.fn(() => ({ status: 200 }));
+    mockSend.current = send;
+    let pending: ReturnType<typeof call> | undefined;
+    await prisma.$transaction(async (tx) => {
+      const key = `key-calls:${omar}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+      pending = call(roomBot, grant.id, definitionHash!);
+      // Wait for this call to finish its first checks before changing membership.
+      const deadline = Date.now() + 4_000;
+      while (true) {
+        const [waiter] = await tx.$queryRaw<{ waiting: boolean }[]>`
+          SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+            AND ((classid::bigint << 32) | objid::bigint) = hashtextextended(${key}, 0)) AS waiting`;
+        if (waiter.waiting) break;
+        if (Date.now() >= deadline) throw new Error('The shared call did not reach the owner lock');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await tx.universeMember.delete({ where: { id: member.id } });
+    }, { timeout: 10_000 });
+    const response = await pending!;
+    expect([response.status, await response.json()]).toEqual([403, { allowed: false, reason: 'not_owner' }]);
+    expect(send).not.toHaveBeenCalled();
+    expect(await prisma.appKeyCall.count({ where: { connectionId: id } })).toBe(0);
+  });
+
   it('calls straight through the library the same way, with no network in the check', async () => {
     await connectGateway();
     const [app] = await keyAppsOf(saraBrick);

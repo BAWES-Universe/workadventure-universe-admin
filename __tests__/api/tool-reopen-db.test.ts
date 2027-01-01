@@ -5,7 +5,9 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { claim, createRequest, decide } from '@/lib/bot-actions';
-import { closeTools, confirmTools, readServerTools, setToolSetting, syncCatalog } from '@/lib/mcp-tool-policy';
+import { closeTools, confirmTools, moveTool, readServerTools, saveServerSettings, setToolSetting, syncCatalog } from '@/lib/mcp-tool-policy';
+import { hashDefinition } from '@/lib/app-direct/definition';
+import { EXAMPLE_GATEWAY } from '../helpers/example-gateway';
 import { onlyReworded, REOPEN_CARD_MAX, reopenShown, reopenTools, type ToolBefore } from '@/lib/tool-reopen';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -112,6 +114,84 @@ run('an App of a room Brick that changes an action', () => {
       proposalKey: randomUUID(), requesterKey: person.uuid, conversationKey: `reopen:${serverId}`, connectionRef: serverId, toolName: 'universe.reopen',
       heading: 'changesThings', toolFingerprint: 'reopen', policyRevision, arguments: { actions },
     });
+
+  it('keeps a missing summary only for an unchanged version and learns the next version anew', async () => {
+    const { botId, serverId } = await opened();
+    const withoutSummary = { does: undefined, inputs: undefined };
+    await syncCatalog(botId, serverId, { tools: [tool(withoutSummary)] });
+    expect(await row(serverId)).toMatchObject({ doesFingerprint: 'k.d1', inputNames: ['title'] });
+    await syncCatalog(botId, serverId, { tools: [tool({ ...withoutSummary, fingerprint: 'f2' })] });
+    expect(await row(serverId)).toMatchObject({ doesFingerprint: null, inputNames: [], confirmedAt: null });
+    await confirmTools(botId, serverId, person.id);
+    // The summary of f1 cannot stand in for f2 when another version arrives.
+    const next = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f3' })] });
+    expect(next.changed).toEqual(['publish_song']);
+    expect((await row(serverId)).confirmedAt).toBeNull();
+  });
+
+  it.each(['asksFirst', 'off', null] as const)('uses the action choice %s when the heading is off', async (choice) => {
+    const { botId, serverId } = await opened();
+    await saveServerSettings(botId, serverId, { changesThings: 'off' });
+    await setToolSetting(botId, serverId, (await row(serverId)).id, choice);
+    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
+    const asks = choice === 'asksFirst';
+    expect((await row(serverId)).reopenHeading).toBe(asks ? 'changesThings' : null);
+    expect(!!saved.reopenOwed).toBe(asks);
+    expect(!!saved.reopen).toBe(asks);
+    if (!asks) return;
+    const { action } = await askCard(botId, serverId, saved.policyRevision, saved.reopen!.actions);
+    await decide(botId, action.id, { actorKey: person.uuid, revision: action.revision, decision: 'approve' });
+    await claim(botId, action.id);
+    expect(await reopenTools(botId, action.id)).toEqual({ opened: 1, stayed: 0 });
+    expect(await row(serverId)).toMatchObject({ setting: 'asksFirst', confirmedById: person.id });
+  });
+
+  it.each(['move', 'setting', 'managers'] as const)('keeps the later %s choice after a card was shown', async (change) => {
+    const { botId, serverId } = await opened();
+    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
+    const { action } = await askCard(botId, serverId, saved.policyRevision, saved.reopen!.actions);
+    await reopenShown(botId, action.id);
+    await decide(botId, action.id, { actorKey: person.uuid, revision: action.revision, decision: 'approve' });
+    await claim(botId, action.id);
+    const id = saved.tools[0].id;
+    if (change === 'move') await moveTool(botId, serverId, id, 'deletesOrSends', person.id);
+    if (change === 'setting') await setToolSetting(botId, serverId, id, 'off');
+    if (change === 'managers') await closeTools(botId, serverId, saved.policyRevision);
+    const before = await row(serverId);
+    expect(await reopenTools(botId, action.id)).toEqual({ opened: 0, stayed: 1 });
+    expect(await row(serverId)).toEqual(before);
+  });
+
+  it('keeps a new card due when an older one is reported shown', async () => {
+    const { botId, serverId } = await opened();
+    const saved = await syncCatalog(botId, serverId, { tools: [tool({ fingerprint: 'f2', does: 'k.d2' })] });
+    const { action } = await askCard(botId, serverId, saved.policyRevision, saved.reopen!.actions);
+    await setToolSetting(botId, serverId, saved.tools[0].id, 'asksFirst');
+    await reopenShown(botId, action.id);
+    expect((await readServerTools(botId, serverId)).reopenOwed).toBe(true);
+  });
+
+  it('keeps a managers-only key App closed through refreshes until each operation is confirmed', async () => {
+    const botId = (await prisma.bot.create({ data: { name: 'Brick', roomId: room, createdById: person.id, behaviorConfig: {} } })).id;
+    const connection = await prisma.appConnection.create({ data: {
+      ownerId: person.id, name: 'Example', serverUrl: EXAMPLE_GATEWAY.origin, source: 'direct', authType: 'none',
+      kind: 'direct', keyCipher: 'example', definition: EXAMPLE_GATEWAY, definitionHash: hashDefinition(EXAMPLE_GATEWAY),
+    } });
+    const serverId = (await prisma.botMcpServer.create({ data: { botId, name: 'Example', serverUrl: '', connectionId: connection.id, audience: 'everyone' } })).id;
+    const initial = await readServerTools(botId, serverId);
+    expect(initial.tools.map((each) => each.state)).toEqual(['confirmed', 'confirmed']);
+    const closed = await closeTools(botId, serverId, initial.policyRevision);
+    const read = await readServerTools(botId, serverId);
+    expect(read.policyRevision).toBe(closed.policyRevision);
+    expect(read.tools.map((each) => each.state)).toEqual(['notConfirmedYet', 'notConfirmedYet']);
+    // Simulate a definition refresh of one operation, with its sibling unchanged.
+    await prisma.botMcpTool.update({ where: { id: read.tools[0].id }, data: { fingerprint: 'previous' } });
+    const refreshed = await readServerTools(botId, serverId);
+    expect(refreshed.tools[0].fingerprint).toBe(initial.tools[0].fingerprint);
+    expect(refreshed.tools.map((each) => each.state)).toEqual(['notConfirmedYet', 'notConfirmedYet']);
+    await confirmTools(botId, serverId, person.id, [read.tools[0].id], refreshed.policyRevision);
+    expect((await readServerTools(botId, serverId)).tools.map((each) => each.state)).toEqual(['confirmed', 'notConfirmedYet']);
+  });
 
   it('owes the card until it is shown, through a read that could not make it', async () => {
     const { botId, serverId } = await opened();

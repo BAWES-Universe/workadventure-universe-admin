@@ -18,6 +18,32 @@ function fakeGitHub(routes: [string, string, number, unknown, Record<string, str
   return { impl, calls };
 }
 
+describe('final workflow check', () => {
+  it.each([
+    ['github_create_branch', { branch: 'work', from: 'main' }],
+    ['github_merge_pull_request', { number: 12 }],
+    ['github_write_files', { branch: 'main', message: 'Add', files: [{ path: 'note.txt', content: 'Hello' }] }],
+  ] as const)('finishes policy reads before checking the card for %s', async (name, args) => {
+    const github = fakeGitHub([
+      ['GET', '/repos/o/r/git/ref/heads/main', 200, { object: { sha: 'parent' } }],
+      ['GET', '/repos/o/r/git/commits/parent', 200, { tree: { sha: 'tree0' } }],
+      ['GET', '/repos/o/r/git/trees/tree0?recursive=1', 200, { tree: [] }],
+      ['POST', '/repos/o/r/git/trees', 201, { sha: 'tree1' }],
+      ['POST', '/repos/o/r/git/commits', 201, { sha: 'newCommit' }],
+    ]);
+    const order: string[] = [];
+    let approved = true;
+    const result = await runGitHubTool('fixture', name, { repo: 'o/r', ...args }, github.impl, {
+      beforeChange: async () => { order.push('policy'); approved = false; return null; },
+      stillApproved: async () => { order.push('card'); return approved; },
+    });
+    expect(order).toEqual(['policy', 'card']);
+    expect(result).toMatchObject({ isError: true, changedNothing: true });
+    expect(result.text).toContain('ran out before it could be made');
+    expect(github.calls.filter(({ url }) => url.includes('/git/refs') || url.endsWith('/merge'))).toEqual([]);
+  });
+});
+
 describe("the form GitHub's Create page is filled in with", () => {
   const manifest = buildManifest('https://orbit.example');
 

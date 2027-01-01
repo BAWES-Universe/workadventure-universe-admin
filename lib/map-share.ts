@@ -177,7 +177,7 @@ export async function setShare(botId: string, userId: string, connectionId: stri
         const shown = tapSetting(null, before.payDelete, before.settings.deletesOrSends);
         payDeleteSetting = await keepOtherRows(tx, existing.id, before, after, { payDelete: settings.payDelete !== shown, changesThings: settings.change !== before.settings.changesThings });
       }
-    } else {
+    } else if (!existing || lent) {
       payDeleteSetting = settings?.payDelete ?? null;
     }
     const data = {

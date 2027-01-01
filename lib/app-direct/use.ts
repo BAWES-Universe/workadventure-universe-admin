@@ -120,6 +120,10 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     if (row.audience !== null) {
       const grant = await tx.botMcpServer.findUniqueOrThrow({ where: { id: row.id }, include: { connection: true } });
       if (grant.audience !== row.audience || JSON.stringify(grant.audienceRoles) !== JSON.stringify(row.audienceRoles)) return 'gone' as const;
+      // Membership may have changed while this call waited, even when the selected roles are unchanged.
+      const shared = await checkShare(grant, ownerId, { requesterKey: input.requesterKey, forOwner: input.forOwner }, tx);
+      if (!shared.allowed) return shared.reason;
+      if (!!shared.askOwner !== !!verdict.askOwner) return 'not_owner' as const;
       const refused = await ownerRefuses(tx, grant);
       if (refused) return refused;
     }

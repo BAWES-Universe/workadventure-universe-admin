@@ -25,6 +25,23 @@ beforeEach(() => {
   });
 });
 
+it.each([
+  ['en-US', 'Apps', 'Custom Apps you add here belong to this Brick only.', 'Add a custom App', 'App URL'],
+  ['ar-SA', 'التطبيقات', 'التطبيقات المخصصة التي تضيفها هنا تخص هذا Brick وحده.', 'إضافة تطبيق مخصص', 'رابط التطبيق'],
+])('shows the Apps heading, scope and custom link in %s', async (language, title, scope, add, label) => {
+  const prior = document.documentElement.lang;
+  document.documentElement.lang = language;
+  try {
+    render(<BotApps params={Promise.resolve({ id: 'synthetic' })} />);
+    expect(await screen.findByRole('heading', { name: title })).toBeInTheDocument();
+    expect(screen.getByText(scope)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: add }));
+    expect(within(await screen.findByRole('dialog')).getByLabelText(label)).toBeInTheDocument();
+  } finally {
+    document.documentElement.lang = prior;
+  }
+});
+
 it('keeps the live directory read-only and edits only this bot’s own App without copying saved credentials', async () => {
   render(<BotApps params={Promise.resolve({ id: 'synthetic' })} />);
   await screen.findByText('Rain');
@@ -43,7 +60,7 @@ it('discards a key when the URL changes and never sends a personal connection ID
   render(<BotApps params={Promise.resolve({ id: 'synthetic' })} />);
   fireEvent.click(await screen.findByRole('button', { name: 'Add a custom App' }));
   const dialog = within(screen.getByRole('dialog'));
-  const address = dialog.getByLabelText('MCP server URL');
+  const address = dialog.getByLabelText('App URL');
   fireEvent.change(address, { target: { value: 'https://one.example.test' } });
   fireEvent.click(dialog.getByRole('button', { name: 'Continue' }));
   fireEvent.click(await dialog.findByRole('button', { name: 'Key or token' }));
@@ -66,7 +83,7 @@ it('asks for the first add again when its answer never came, then saves what was
   render(<BotApps params={Promise.resolve({ id: 'synthetic' })} />);
   fireEvent.click(await screen.findByRole('button', { name: 'Add a custom App' }));
   const dialog = within(screen.getByRole('dialog'));
-  fireEvent.change(dialog.getByLabelText('MCP server URL'), { target: { value: 'https://two.example.test' } });
+  fireEvent.change(dialog.getByLabelText('App URL'), { target: { value: 'https://two.example.test' } });
   fireEvent.click(dialog.getByRole('button', { name: 'Continue' }));
   fireEvent.click(await dialog.findByRole('button', { name: 'Key or token' }));
   fireEvent.change(dialog.getByLabelText('Key'), { target: { value: 'first-marker' } });

@@ -108,7 +108,7 @@ export async function keepOtherRows(
     },
   });
   const says = await appSaysOf(tx, server);
-  const pin = (id: string, setting: string) => tx.botMcpTool.update({ where: { id }, data: { setting, settingByPerson: true } });
+  const pin = (id: string, setting: string, settingByPerson: boolean) => tx.botMcpTool.update({ where: { id }, data: { setting, settingByPerson } });
   const tools = server.tools.map((tool) => ({ tool, was: viewOf(tool, before.settings, before.payDelete, says(tool)) }));
   // Tap tools that follow the row: no choice of their own
   const following = tools.filter(({ tool, was }) => was.tap && !(tool.settingByPerson && tool.setting !== null));
@@ -116,13 +116,15 @@ export async function keepOtherRows(
   if (!named.payDelete && following.some(({ tool, was }) => viewOf(tool, after.settings, row, says(tool)).setting !== was.setting)) {
     const own = following.find(({ tool }) => (tool.heading ?? tool.suggestedHeading) === 'deletesOrSends');
     row ??= (own?.was.setting as PayDeleteSetting | undefined) ?? tapSetting(null, null, before.settings.deletesOrSends);
-    for (const { tool, was } of following) if (was.setting !== row) await pin(tool.id, was.setting!);
+    for (const { tool, was } of following) if (was.setting !== row) await pin(tool.id, was.setting!, true);
   }
   for (const { tool, was } of tools) {
     if (was.tap || was.row !== 'changesThings' || (tool.heading ?? tool.suggestedHeading) !== 'deletesOrSends') continue;
+    // A tool may match the row by coincidence. Only row saves, never a person's own choice, follow the next change.
+    if (tool.settingByPerson && tool.setting !== null) continue;
     const effective = tool.setting ?? before.settings.deletesOrSends;
     const next = named.changesThings && effective === before.settings.changesThings ? after.settings.changesThings : effective;
-    if (next !== (tool.setting ?? after.settings.deletesOrSends)) await pin(tool.id, next);
+    if (next !== (tool.setting ?? after.settings.deletesOrSends)) await pin(tool.id, next, false);
   }
   return row;
 }

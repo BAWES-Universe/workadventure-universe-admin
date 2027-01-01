@@ -144,7 +144,10 @@ const asksToBePaid = (list: readonly string[]): boolean =>
 /** Trash and labels can be brought back: "Change things", not deleting for good. */
 function takesBack(list: readonly string[]): boolean {
   if (list.some((word) => SENDS.has(word) || PAYS.has(word))) return false;
-  if (list.includes('LABEL') || list.includes('LABELS')) return true;
+  // The action changes a label itself. A label used to select files or messages says nothing about what happens to them.
+  const action = list.findIndex((word) => DELETES.has(word) || PLAIN_VERBS.has(word) || word === 'TAKE');
+  if (action >= 0 && /^LABELS?$/.test(list[action + 1] ?? '') &&
+      !list.slice(action + 2).some((word) => DELETES.has(word) || word === 'AND' || word === 'THEN')) return true;
   return list.includes('TRASH') && !list.some((word) => word === 'EMPTY' || word === 'DELETE' || word === 'DELETES' || word === 'PURGE' || word === 'PERMANENTLY' || word === 'REMOVE' || word === 'REMOVES');
 }
 
@@ -173,15 +176,15 @@ export interface ToolFacts {
 
 /** Whether a tool pays or deletes for good: it only ever runs on a tap. */
 export function paysOrDeletes(tool: ToolFacts): boolean {
+  if (tool.deleteRequest) return true;
   const list = actionWords(tool.name, tool.app);
   if (list.includes('TRASH') && list.includes('EMPTY')) return true;
   if (readsByName(list)) return false;
-  if (tool.readOnly && !tool.deleteRequest && !list.some((word) => DELETES.has(word) || PAYS_FOR_SURE.has(word))) return false;
+  if (tool.readOnly && !list.some((word) => DELETES.has(word) || PAYS_FOR_SURE.has(word))) return false;
   if (takesBack(list) || asksToBePaid(list)) return false;
   if (list.some((word) => DELETES.has(word) || PAYS.has(word))) return true;
   if (list.some((word) => BUYING_VERBS.has(word)) && list.some((word) => BOUGHT.has(word))) return true;
   if (list.some((word) => SENDS.has(word))) return false;
-  if (tool.deleteRequest) return true;
   if (!!tool.description && STRONG_WORDS.some((pattern) => pattern.test(tool.description!))) return true;
   // "Update page", labelled destructive because it overwrites, is not deleting: the person keeps what they chose for it
   return !!tool.destructive && !(list.some((word) => PLAIN_VERBS.has(word)) && !DELETING_TEXT.test(`${list.join(' ').toLowerCase()} ${tool.description ?? ''}`));

@@ -64,6 +64,24 @@ describe('what pays or deletes for good', () => {
     for (const name of ['TRASH_MESSAGE', 'DELETE_LABEL', 'REMOVE_LABEL', 'REMOVE_MEMBER']) expect(showsAsChange(name)).toBe(true);
     for (const name of ['SEND_EMAIL', 'DELETE_FILE', 'EMPTY_TRASH', 'SHARE_LABEL']) expect(showsAsChange(name)).toBe(false);
   });
+
+  it('uses the operation method even when the name describes a lookup', () => {
+    for (const name of ['LIST_FILES', 'getPayment', 'SEARCH_LABELS']) {
+      expect(paysOrDeletes({ name, deleteRequest: true })).toBe(true);
+      expect(paysOrDeletes({ name, readOnly: true })).toBe(false);
+    }
+  });
+
+  it('distinguishes a label change from a label filter', () => {
+    for (const name of ['DELETE_FILES_BY_LABEL', 'DELETE_MESSAGES_WITH_LABELS', 'PURGE_THREADS_MATCHING_LABEL', 'REMOVE_FILES_BY_LABEL']) {
+      expect(paysOrDeletes({ name })).toBe(true);
+      expect(showsAsChange(name)).toBe(false);
+    }
+    for (const name of ['DELETE_LABEL_BY_ID', 'REMOVE_LABEL_FROM_THREAD', 'ADD_LABEL_TO_EMAIL']) {
+      expect(paysOrDeletes({ name, destructive: true })).toBe(false);
+      expect(showsAsChange(name)).toBe(true);
+    }
+  });
 });
 
 describe('every choice made before, on every heading', () => {
