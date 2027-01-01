@@ -4,6 +4,7 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { AGENT37_API } from '@/lib/agent37/client';
 import type { ItemId, OtherJob, Unit } from './values';
+import { listConnections } from '@/lib/decisions/connections';
 
 /**
  * What is left at each paid service Universe really uses, read from the service itself (provider docs read 22 and 23 Dec 2026).
@@ -146,6 +147,12 @@ export async function servicesInUse(env: NodeJS.ProcessEnv = process.env): Promi
     if (voice.id === speaker?.id || voice.id === listener?.id) continue;
     const job: OtherJob = voice.speech && voice.recognition ? 'voice_other' : voice.speech ? 'speaking_other' : 'listening_other';
     addOther(job, voice.id, (item) => voiceRow(item, voice));
+  }
+  // The decision models the automatic checks run on have keys of their own: one in use with a balance to read is a row too
+  const deciding = new Set((await listConnections()).filter((connection) => connection.company === 'deepseek' && connection.usedBy.length).map((connection) => connection.id));
+  if (deciding.size) {
+    const rows = await prisma.decisionConnection.findMany({ where: { id: { in: [...deciding] } }, select: { id: true, apiKeyEncrypted: true }, orderBy: { createdAt: 'asc' } });
+    for (const connection of rows) addOther('checks_other', connection.id, (item) => deepSeekRow(item, connection.apiKeyEncrypted));
   }
   if (env.COMPOSIO_API_KEY?.trim()) services.push({ item: 'apps_service', source: null, key: null, base: '', kind: 'counted' });
   if (env.ARTIFACTS_S3_BUCKET?.trim()) {

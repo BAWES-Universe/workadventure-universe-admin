@@ -61,6 +61,7 @@ run('the Budget page and its warnings', () => {
     await prisma.budgetWarning.deleteMany();
     await prisma.budgetReading.deleteMany();
     await prisma.meterEvent.deleteMany();
+    await prisma.decisionMonth.deleteMany();
     await prisma.guestBrickReply.deleteMany({ where: { guestKey: tag } });
     await prisma.meterReservation.deleteMany();
     await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-settled', 'budget-soniox-key'] } } });
@@ -333,6 +334,14 @@ run('the Budget page and its warnings', () => {
     // The same dollar under a new key: nothing was added, so it is still running out
     await with_('rotated-key', at(0.1));
     expect(await openWarnings()).toEqual(['machines:urgent']);
+    // A cent more under a new key is the same money
+    left = 1.01;
+    await with_('rotated-again', at(0.15));
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+    // A cent more under a new key is the same money
+    left = 1.01;
+    await with_('rotated-again', at(0.15));
+    expect(await openWarnings()).toEqual(['machines:urgent']);
     left = 100;
     await with_('another-account', at(0.2));
     expect(await openWarnings()).toEqual([]);
@@ -399,6 +408,52 @@ run('the Budget page and its warnings', () => {
     await slow;
     expect(await prisma.budgetWarning.count({ where: { closedAt: null } })).toBe(0);
     expect(await openNotices(people.boss.id)).toEqual([]);
+  });
+
+  it('counts what the automatic checks cost, and does not call a voice check unpriced', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await used('model_call', 'chat', 'universe-ai', 1_000_000, at(-0.05));
+    await used('model_call', 'chat', 'voice-check', null, at(-0.05));
+    await prisma.decisionMonth.upsert({ where: { id: 'all' }, create: { id: 'all', period: '2031-03', committedMicros: BigInt(2_000_000) }, update: { period: '2031-03', committedMicros: BigInt(2_000_000) } });
+    const { month } = await readBudgetState({ now, services: [] });
+    expect(month.areas.find((area) => area.key === 'chat')).toMatchObject({ micros: 1_000_000, sure: 'Measured', unpriced: 0 });
+    expect(month.areas.find((area) => area.key === 'checks')).toMatchObject({ micros: 2_000_000, sure: 'Estimated' });
+    expect(month).toMatchObject({ spentMicros: 3_000_000, incomplete: false, estimated: true });
+    // Another month's sum is not this month's
+    await prisma.decisionMonth.update({ where: { id: 'all' }, data: { period: '2031-02' } });
+    expect((await readBudgetState({ now, services: [] })).month.areas.map((area) => area.key)).not.toContain('checks');
+  });
+
+  it('writes again after a database clock that was ahead is put right', async () => {
+    await prisma.appSetting.create({ data: { key: 'budget-settled', value: { began: '2999-01-01T00:00:00.000000' } } });
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 1.5);
+    left = 1;
+    await check(now);
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+  });
+
+  it('counts what the automatic checks cost, and does not call a voice check unpriced', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await used('model_call', 'chat', 'universe-ai', 1_000_000, at(-0.05));
+    await used('model_call', 'chat', 'voice-check', null, at(-0.05));
+    await prisma.decisionMonth.upsert({ where: { id: 'all' }, create: { id: 'all', period: '2031-03', committedMicros: BigInt(2_000_000) }, update: { period: '2031-03', committedMicros: BigInt(2_000_000) } });
+    const { month } = await readBudgetState({ now, services: [] });
+    expect(month.areas.find((area) => area.key === 'chat')).toMatchObject({ micros: 1_000_000, sure: 'Measured', unpriced: 0 });
+    expect(month.areas.find((area) => area.key === 'checks')).toMatchObject({ micros: 2_000_000, sure: 'Estimated' });
+    expect(month).toMatchObject({ spentMicros: 3_000_000, incomplete: false, estimated: true });
+    // Another month's sum is not this month's
+    await prisma.decisionMonth.update({ where: { id: 'all' }, data: { period: '2031-02' } });
+    expect((await readBudgetState({ now, services: [] })).month.areas.map((area) => area.key)).not.toContain('checks');
+  });
+
+  it('writes again after a database clock that was ahead is put right', async () => {
+    await prisma.appSetting.create({ data: { key: 'budget-settled', value: { began: '2999-01-01T00:00:00.000000' } } });
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 1.5);
+    left = 1;
+    await check(now);
+    expect(await openWarnings()).toEqual(['machines:urgent']);
   });
 
   it('says it again when a topped-up service runs short again', async () => {
@@ -570,6 +625,7 @@ run('the Budget page and its warnings', () => {
     await used('computer_time', 'computer', null, 29_990_000, at(-8));
     expect((await readBudgetState({ now, services: [] })).limits[0].outlook).toMatchObject({ out: true });
     await prisma.meterEvent.deleteMany();
+    await prisma.decisionMonth.deleteMany();
     for (let index = -8; index < 0; index++) await used('computer_time', 'computer', null, 500_000, at(index));
     await prisma.meterReservation.create({ data: { reservationKey: randomUUID(), personKey: `person:${people.other.id}`, personId: people.other.id, botId: 'brick-1', amountMicros: 26_000_000, state: 'held', expiresAt: at(0.01) } as never });
     const state = await readBudgetState({ now, services: [] });
@@ -711,6 +767,24 @@ run('the Budget page and its warnings', () => {
     const empty = answering(() => ({ is_available: false, balance_infos: [{ currency: 'USD', total_balance: '0.00' }] }));
     await lookAt(now, [chat], empty);
     expect((await say(now))[0]).toBe('**Chat and computer AI: used up.**');
+  });
+
+  it('shows the account an automatic check runs on, once the check uses it', async () => {
+    const connection = await prisma.decisionConnection.create({ data: { company: 'deepseek', model: `checks-${tag}`, name: 'Checks', url: 'https://api.deepseek.com/chat/completions', apiKeyEncrypted: encryptApiKey('key-checks'), keyLast4: 'ecks', priceIn: 1, priceOut: 1, termsSeen: '2026-12-23' } });
+    const rows = async () => (await servicesInUse({} as NodeJS.ProcessEnv)).filter((entry) => entry.item.startsWith('checks_other:'));
+    const slot = await prisma.decisionSlot.findUnique({ where: { slot: 'voice-check' } });
+    const revision = await prisma.decisionRevision.create({ data: { slot: 'voice-check', number: 9_001, state: 'Live', providerId: connection.id, protocol: 'structured-chat', model: connection.model, policyVersion: 'test' } });
+    try {
+      // Added and not used: nothing runs dry that anyone would miss
+      expect(await rows()).toEqual([]);
+      await prisma.decisionSlot.upsert({ where: { slot: 'voice-check' }, create: { slot: 'voice-check', liveRevisionId: revision.id }, update: { liveRevisionId: revision.id } });
+      expect((await rows()).map((entry) => [entry.source, entry.kind, entry.nth])).toEqual([['deepseek', 'balance', 1]]);
+    } finally {
+      if (slot) await prisma.decisionSlot.update({ where: { slot: 'voice-check' }, data: { liveRevisionId: slot.liveRevisionId } });
+      else await prisma.decisionSlot.deleteMany({ where: { slot: 'voice-check' } });
+      await prisma.decisionRevision.delete({ where: { id: revision.id } });
+      await prisma.decisionConnection.delete({ where: { id: connection.id } });
+    }
   });
 
   it('gives every other paid account a row and a warning of its own, named by what it does', async () => {

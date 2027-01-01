@@ -79,10 +79,10 @@ export function toTell<T extends { id: string; item: string; urgentAt: Date | nu
 
 function noticeWords(facts: WarningFacts, ar: boolean) {
   if (ar) {
-    const next = facts.fix === 'topup' ? 'اضغط لإضافة رصيد.' : 'اضغط لتغيير الحد.';
+    const next = facts.fix === 'topup' ? 'اضغط لإضافة رصيد.' : facts.locked ? 'اضغط لعرضها.' : 'اضغط لتغيير الحد.';
     return { title: warningTitle(facts, 'ar'), body: `${warningBody(facts, 'ar', 'UTC')} ${next}` };
   }
-  return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : 'Tap to change the limit.'}` };
+  return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : facts.locked ? 'Tap to see it.' : 'Tap to change the limit.'}` };
 }
 
 async function close(warningId: string, now: Date, db?: Pick<Prisma.TransactionClient, 'budgetWarning' | 'userNotice'>): Promise<void> {
@@ -110,7 +110,7 @@ export async function settleShares(shares: ShareRow[], now: Date): Promise<void>
   const month = monthOf(now);
   // The old one is closed and the new one opened together: a check running beside this one never finds neither and says a quiet step
   const start = async (row: ShareRow, share: 50 | 75 | 100, quiet: number, instead?: string) => {
-    const facts: WarningFacts = { item: row.item, fix: 'limit', days: null, out: share === 100, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: month.end.toISOString(), share, quiet, used: row.used, ceiling: row.ceiling, measure: row.measure, atLeast: row.atLeast };
+    const facts: WarningFacts = { item: row.item, fix: 'limit', days: null, out: share === 100, percentLeft: null, remaining: null, unit: null, renewsAt: null, runsOutAt: null, resetsAt: month.end.toISOString(), share, quiet, used: row.used, ceiling: row.ceiling, measure: row.measure, atLeast: row.atLeast, locked: row.locked };
     try {
       await prisma.$transaction(async (tx) => {
         if (instead) await close(instead, now, tx);
@@ -141,7 +141,7 @@ export async function settleShares(shares: ShareRow[], now: Date): Promise<void>
     }
     // Use that dipped under the step already said leaves its words as they were said
     if (row.reached < share) continue;
-    const facts: WarningFacts = { ...before, share: row.reached as 50 | 75 | 100, out: row.reached === 100, used: row.used, ceiling: row.ceiling, atLeast: row.atLeast };
+    const facts: WarningFacts = { ...before, share: row.reached as 50 | 75 | 100, out: row.reached === 100, used: row.used, ceiling: row.ceiling, atLeast: row.atLeast, locked: row.locked };
     await prisma.budgetWarning.update({ where: { id: current.id }, data: { facts: facts as unknown as Prisma.InputJsonValue } });
   }
 }
@@ -150,7 +150,9 @@ function anotherRicherAccount(before: WarningFacts, after: WarningFacts): boolea
   if (!before.account || !after.account || before.account === after.account) return false;
   // Another currency or measure cannot be the same money
   if (before.unit !== after.unit) return true;
-  return typeof before.room === 'number' && typeof after.room === 'number' && after.room > before.room;
+  if (typeof before.room !== 'number' || typeof after.room !== 'number' || after.room <= before.room) return false;
+  // A cent more under a new key is the same money: the rise is worth a day of use, as in `toppedUp`
+  return !(before.room > 0 && before.days && ((after.room - before.room) / before.room) * before.days < 1);
 }
 
 /** Opens, raises and closes warnings to match the figures. */
@@ -239,6 +241,11 @@ export async function checkAfterSave(): Promise<void> {
 
 const SETTLED_SETTING = 'budget-settled';
 
+async function clock(db: Pick<Prisma.TransactionClient, '$queryRaw'>): Promise<string> {
+  const [row] = await db.$queryRaw<{ at: string }[]>`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') AS at`;
+  return row.at;
+}
+
 /** This server's checks settle in turn, so only one of them at a time holds or waits for the database lock below. */
 const turns = globalThis as unknown as { budgetSettling?: Promise<unknown> };
 
@@ -252,7 +259,9 @@ async function inTurn(began: string, settle: () => Promise<void>): Promise<void>
       async (lock) => {
         await lock.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${SETTLED_SETTING}, 0))`;
         const last = await lock.appSetting.findUnique({ where: { key: SETTLED_SETTING } });
-        if (((last?.value as { began?: string } | null)?.began ?? '') > began) return;
+        const theirs = (last?.value as { began?: string } | null)?.began ?? '';
+        // One that is ahead of the database's clock itself is from a clock since put right, and is not believed
+        if (theirs > began && theirs <= (await clock(lock))) return;
         await settle();
         await lock.appSetting.upsert({ where: { key: SETTLED_SETTING }, create: { key: SETTLED_SETTING, value: { began } }, update: { value: { began } } });
       },
@@ -268,7 +277,7 @@ export async function checkBudget(options: { now?: Date; force?: boolean; read?:
   const now = options.now ?? new Date();
   if (!options.force && !(await claimCheck(now))) return false;
   // The database's clock, so two servers' checks are put in the same order
-  const [{ began }] = await prisma.$queryRaw<{ began: string }[]>`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') AS began`;
+  const began = await clock(prisma);
   const state = await (options.read ?? readBudgetState)({ now });
   await inTurn(began, async () => {
     await settleWarnings(state, await getWarnSettings(), now);

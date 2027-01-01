@@ -8,7 +8,7 @@ import { getInstantLimits, getInstantPause, saveInstantLimits } from '@/lib/inst
 import { exposureIn } from '@/lib/instant/executor';
 import { instantRetryAt } from '@/lib/instant/recover';
 import { prisma } from '@/lib/db';
-import { INSTANT_PRICE_VERSION, INSTANT_PRICES_READ_ON, checkInstantLimits, instantCatalog, instantLimitViews, missingInstantLimits } from '@/lib/instant/values';
+import { INSTANT_PRICE_VERSION, INSTANT_PRICES_READ_ON, checkInstantLimits, instantCatalog, instantLimitViews, missingInstantLimits, type InstantLimits } from '@/lib/instant/values';
 
 export const runtime = 'nodejs';
 

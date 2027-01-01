@@ -35,6 +35,8 @@ const AREAS: Record<AreaKey, { title: string; arabic: string; limit: string }> =
   instant: { title: 'Instant Apps', arabic: 'التطبيقات الفورية', limit: 'exposureCeilingMicros' },
   speech: { title: 'Speech', arabic: 'الصوت', limit: 'speechCeilingSeconds' },
   files: { title: 'Files we keep', arabic: 'الملفات المحفوظة', limit: 'storageMicrosPerGbMonth' },
+  // Their own screen, on Universe AI: they have no limit among the others
+  checks: { title: 'Automatic checks', arabic: 'الفحوص التلقائية', limit: '' },
 };
 
 /** The viewer's own clock: "4:05 PM" today, the day before that. */
@@ -164,6 +166,7 @@ function areaContext(area: AreaRow, report: BudgetReport, limit: BudgetLimit | u
   if (area.key === 'chat') return <Sub><Words>{ar ? 'استخدام عادل لكل شخص' : 'Fair usage for each person'}</Words></Sub>;
   if (area.key === 'instant') return <Sub><Words>{ar ? 'لها حدود خاصة بها' : 'Has its own limits'}</Words></Sub>;
   if (area.key === 'files') return <Sub><Words>{ar ? 'تتكرر التكلفة شهريًا' : 'Goes on every month'}</Words></Sub>;
+  if (area.key === 'checks') return <Sub><Words>{ar ? 'فحوص الصوت وصفحات المجتمع' : 'Voice and community page checks'}</Words></Sub>;
   if (area.key === 'speech') {
     const hours = (seconds: number) => (seconds / 3600).toLocaleString('en', { maximumFractionDigits: 1 });
     const { used, ceiling } = report.speechSeconds;
@@ -239,7 +242,7 @@ function Month({ report }: { report: BudgetReport }) {
           const share = limit && limit.ceiling ? (area.key === 'speech' ? report.speechSeconds.used / limit.ceiling : limit.counted / limit.ceiling) : null;
           const { title, arabic, limit: opens } = AREAS[area.key];
           return (
-            <RowLink key={area.key} href={limitHref(opens)} testId={`budget-area-${area.key}`}>
+            <RowLink key={area.key} href={area.key === 'checks' ? '/admin/ai-providers' : limitHref(opens)} testId={`budget-area-${area.key}`}>
               <div className={styles.rowText}>
                 <Title>
                   {ar ? arabic : title}

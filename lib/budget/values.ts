@@ -215,6 +215,8 @@ export interface WarningFacts {
   used?: number;
   ceiling?: number;
   measure?: 'usd' | 'seconds';
+  /** A share of a budget that Orbit cannot change. */
+  locked?: boolean;
   /** Steps up to this one are not said: they had been passed already when the limit was raised. */
   quiet?: number;
   /** Some use this month has no price, so `used` is the least it can be. */
@@ -222,7 +224,7 @@ export interface WarningFacts {
 }
 
 /** Another paid account that is switched on: one row each, told apart by a mark of the provider. */
-export type OtherJob = 'chat_ai_other' | 'speaking_other' | 'listening_other' | 'voice_other';
+export type OtherJob = 'chat_ai_other' | 'speaking_other' | 'listening_other' | 'voice_other' | 'checks_other';
 export type Job = 'speaking' | 'listening' | 'voice' | 'chat_ai' | 'machines' | 'apps_service' | 'files_service' | 'limit_computers' | 'limit_apps' | 'limit_speech' | ShareItem | OtherJob;
 export type ItemId = Exclude<Job, OtherJob> | `${OtherJob}:${string}`;
 
@@ -243,6 +245,7 @@ export const ITEM_NAMES: Record<Job, [string, string]> = {
   // The shared limits go by the names the Limits page gives them, in both kinds of warning
   limit_apps: ['Apps', 'التطبيقات'],
   limit_speech: ['Voice', 'الصوت'],
+  checks_other: ['Automatic checks', 'الفحوص التلقائية'],
   share_computers: ['Computers', 'أجهزة الكمبيوتر'],
   share_apps: ['Apps', 'التطبيقات'],
   share_speech: ['Voice', 'الصوت'],

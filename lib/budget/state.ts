@@ -5,6 +5,7 @@ import { getMeterSettingsStrict } from '@/lib/meter';
 import { INSTANT_ROUTE, sureOf, type Sure } from '@/lib/meter-costs';
 import { monthOf, type MeterSettings } from '@/lib/meter-values';
 import { getAppLimitPace, getAppUseReport } from '@/lib/app-use-report';
+import { hasOwnVersions } from '@/lib/app-routes/own-versions';
 import { USUAL_CALL_ROOM_MICROS, envelopeIn, storageMonthMicros } from '@/lib/meter-allowance';
 import { PLATFORM_ACCOUNT_ID, monthKeyOf, rolloutThisMonth } from '@/lib/credit-funding';
 import { servedVoiceLimits } from '@/lib/voice-limits';
@@ -54,7 +55,7 @@ export interface LimitRow {
   room?: number | null;
 }
 
-export type AreaKey = 'chat' | 'computers' | 'apps' | 'instant' | 'speech' | 'files';
+export type AreaKey = 'chat' | 'computers' | 'apps' | 'instant' | 'speech' | 'files' | 'checks';
 
 export interface AreaRow {
   key: AreaKey;
@@ -104,6 +105,8 @@ export interface ShareRow {
   reached: ShareStep | 0;
   /** Some use this month has no price, so `used` is the least it can be. */
   atLeast?: boolean;
+  /** Set on the funding account itself, so Limits shows it and cannot change it. */
+  locked?: boolean;
 }
 
 /** Too little left for a call of the usual size: the same test that turns new computer work away. */
@@ -158,7 +161,7 @@ export async function sharedLimits(now: Date = new Date()): Promise<ShareRow[]> 
     ...shareRow('share_computers', 'usd', Math.max(0, envelope.totalMicros - envelope.reservedMicros), computers, computers !== null && computersOut(envelope, computers), unpricedComputer > 0),
     ...shareRow('share_apps', 'usd', apps.everyone.usedMicros, apps.everyone.limitMicros, apps.everyone.atLimit, appPace.unpriced > 0),
     ...shareRow('share_speech', 'seconds', apps.speech.usedSeconds, speech, speech !== null && speechOut(apps.speech.usedSeconds, voice.limits.replySeconds, speech)),
-    ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut),
+    ...shareRow('share_gifts', 'usd', rollout.issuedMicros, gifts, giftsOut).map((row) => (rollout.accountBudgetMicros === null ? row : { ...row, locked: true })),
   ];
 }
 
@@ -254,21 +257,30 @@ const AREA = Prisma.sql`CASE
 
 type Pace = { used: number; unpriced: number; firstAt: Date | null };
 
+/** A voice check's line carries no price because its cost is kept with the other automatic checks' (`decision_month`), and added from there. */
+const PRICE_NOT_ELSEWHERE = Prisma.sql`COALESCE(route, '') <> 'voice-check'`;
+
+/** What the automatic checks (voice and community pages) have cost in the month of `now`, counted at the most until the charge is known. */
+async function checksSpent(now: Date): Promise<number> {
+  const rows = await prisma.$queryRaw<{ spent: bigint }[]>`SELECT committed_micros AS spent FROM decision_month WHERE period = ${now.toISOString().slice(0, 7)}`;
+  return rows.reduce((sum, row) => sum + Number(row.spent), 0);
+}
+
 async function monthState(now: Date, settings: MeterSettings): Promise<{ month: MonthState; paceByArea: Map<AreaKey, Pace> }> {
   const month = monthOf(now);
   const since = new Date(now.getTime() - PACE_DAYS * DAY_MS);
-  const [groups, recent, firsts, guests, guestRecent, guestFirst, kept] = await Promise.all([
+  const [groups, recent, firsts, guests, guestRecent, guestFirst, kept, checks] = await Promise.all([
     prisma.$queryRaw<Group[]>(Prisma.sql`
       SELECT ${AREA} AS area,
         COALESCE(SUM(cost_micros), 0)::bigint AS ours,
         (COUNT(*) FILTER (WHERE basis = 'measured' AND cost_micros IS NOT NULL))::int AS measured,
         (COUNT(*) FILTER (WHERE basis = 'estimated' AND cost_micros IS NOT NULL))::int AS estimated,
-        (COUNT(*) FILTER (WHERE cost_micros IS NULL))::int AS unpriced
+        (COUNT(*) FILTER (WHERE cost_micros IS NULL AND ${PRICE_NOT_ELSEWHERE}))::int AS unpriced
       FROM meter_events
       WHERE payer_kind = 'universe' AND kind <> 'stored_bytes' AND occurred_at >= ${month.start} AND occurred_at < ${month.end}
       GROUP BY 1`),
     prisma.$queryRaw<{ area: AreaKey; used: bigint; unpriced: number }[]>(Prisma.sql`
-      SELECT ${AREA} AS area, COALESCE(SUM(cost_micros), 0)::bigint AS used, (COUNT(*) FILTER (WHERE cost_micros IS NULL))::int AS unpriced
+      SELECT ${AREA} AS area, COALESCE(SUM(cost_micros), 0)::bigint AS used, (COUNT(*) FILTER (WHERE cost_micros IS NULL AND ${PRICE_NOT_ELSEWHERE}))::int AS unpriced
       FROM meter_events WHERE payer_kind = 'universe' AND kind <> 'stored_bytes' AND occurred_at >= ${since} AND occurred_at <= ${now}
       GROUP BY 1`),
     prisma.$queryRaw<{ area: AreaKey; first: Date }[]>(Prisma.sql`
@@ -287,6 +299,7 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
         WHERE kind = 'stored_bytes' AND payer_kind = 'universe' AND bot_id IS NOT NULL
         ORDER BY bot_id, occurred_at DESC, recorded_at DESC
       ) latest`),
+    checksSpent(now),
   ]);
   const byArea = new Map(groups.map((group) => [group.area, group]));
   const bytes = kept[0]?.bytes ?? BigInt(0);
@@ -310,6 +323,9 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
       : { key: 'files', micros: storageMonthMicros(bytes, settings), sure: 'Estimated', unpriced: 0 },
   );
 
+  // A row of their own, only once they have cost something
+  if (checks > 0) areas.push({ key: 'checks', micros: checks, sure: 'Estimated', unpriced: 0 });
+
   const paceByArea = new Map<AreaKey, Pace>();
   for (const key of ['chat', 'computers', 'apps', 'instant', 'speech'] as const) {
     const group = recent.find((row) => row.area === key);
@@ -332,14 +348,17 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
   // The pace of everything that adds up; kept files are already in the month's figure whole
   const firstEver = [...paceByArea.values()].reduce<Date | null>((first, area) => (area.firstAt && (!first || area.firstAt < first) ? area.firstAt : first), null);
   const pace = paceOfUse([...paceByArea.values()].reduce((sum, area) => sum + area.used, 0), firstEver, now, MIN_FORECAST_DAYS);
-  const forecastMicros = pace === null || spentMicros === null ? null : Math.round(spentMicros + pace * ((month.end.getTime() - now.getTime()) / DAY_MS));
+  // The checks keep one sum for the month and no days, so their pace is the month's own average, once there are days enough to average
+  const daysIn = (now.getTime() - month.start.getTime()) / DAY_MS;
+  const checksPace = checks > 0 && daysIn >= MIN_FORECAST_DAYS ? checks / daysIn : 0;
+  const forecastMicros = pace === null || spentMicros === null ? null : Math.round(spentMicros + (pace + checksPace) * ((month.end.getTime() - now.getTime()) / DAY_MS));
   return {
     month: {
       start: month.start.toISOString(),
       end: month.end.toISOString(),
       spentMicros,
       forecastMicros,
-      forecastPartial: incomplete || [...paceByArea.values()].some((area) => area.unpriced > 0),
+      forecastPartial: incomplete || [...paceByArea.values()].some((area) => area.unpriced > 0) || (checks > 0 && !checksPace),
       estimated: areas.some((area) => area.sure === 'Estimated' && (area.micros ?? 0) > 0),
       incomplete,
       areas,
@@ -347,6 +366,9 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
     paceByArea,
   };
 }
+
+/** App steps cost nothing, and no App runs on a version of our own with a price of its own. */
+const appsFree = (settings: MeterSettings) => settings.appUseMicros === 0 && !hasOwnVersions();
 
 function limitRow(item: LimitRow['item'], input: { used: number; counted: number; held?: number; ceiling: number | null; pace: number | null; unpriced?: boolean; now: Date; out?: boolean; free?: boolean }): LimitRow {
   const { ceiling, now } = input;
@@ -403,7 +425,7 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
       now,
       out: settings.poolCeilingMicros !== null && computersOut(envelope, settings.poolCeilingMicros),
     }),
-    limitRow('limit_apps', { used: apps.everyone.usedMicros, counted: apps.everyone.usedMicros, ceiling: apps.everyone.limitMicros, pace: paceOfUse(appPace.used, appPace.firstAt, now), unpriced: appPace.unpriced > 0, now, out: apps.everyone.atLimit, free: settings.appUseMicros === 0 }),
+    limitRow('limit_apps', { used: apps.everyone.usedMicros, counted: apps.everyone.usedMicros, ceiling: apps.everyone.limitMicros, pace: paceOfUse(appPace.used, appPace.firstAt, now), unpriced: appPace.unpriced > 0, now, out: apps.everyone.atLimit, free: appsFree(settings) }),
     limitRow('limit_speech', {
       used: apps.speech.usedSeconds,
       counted: apps.speech.usedSeconds,
@@ -422,7 +444,7 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
     speechSeconds: { used: apps.speech.usedSeconds, ceiling: settings.speechCeilingSeconds },
     // Their own reads failing leaves the balances and the days-left warnings working
     // Leave historical use on the Limits page. Only the warnings end when App steps become free.
-    shares: await sharedLimits(now).then((shares) => settings.appUseMicros === 0 ? shares.filter((share) => share.item !== 'share_apps') : shares).catch((error) => {
+    shares: await sharedLimits(now).then((shares) => appsFree(settings) ? shares.filter((share) => share.item !== 'share_apps') : shares).catch((error) => {
       // Reported, since the check carries on: the 50%, 75% and 100% warnings would otherwise stop unseen
       Sentry.captureException(error, { tags: { area: 'budget' } });
       console.error('[Budget] The shared limits could not be read:', error instanceof Error ? error.name : 'unknown');
@@ -432,13 +454,13 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
   };
 }
 
-/** What a row says if it is warned about. */
 /** When it runs out, or null when that is further off than a date can hold: a balance that has barely moved gives millions of days. */
 function runsOutOn(days: number, now: Date): string | null {
   const at = new Date(now.getTime() + days * DAY_MS);
   return Number.isNaN(at.getTime()) ? null : at.toISOString();
 }
 
+/** What a row says if it is warned about. */
 export function factsOf(row: ServiceRow | LimitRow, now: Date): WarningFacts {
   const out = row.outlook.out;
   const days = row.outlook.days;
