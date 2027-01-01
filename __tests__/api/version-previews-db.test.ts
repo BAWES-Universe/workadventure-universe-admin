@@ -197,6 +197,87 @@ run('pictures and origins, in a real database', () => {
     });
   });
 
+  describe('the Brick’s offered description', () => {
+    const seen = async (id: string, number: number) => (await editVersionPicture(id, number, viewer(), {}, ctx())) as { line: string | null; suggestion?: string };
+    const lines = async (id: string) =>
+      (await prisma.artifactVersion.findMany({ where: { artifactId: id }, orderBy: { number: 'asc' } })).map((v) => v.line);
+
+    it('replaces its own words, and is only offered beside the owner’s', async () => {
+      const { id } = await page(['card', 'link'], { line: 'Fly over islands.' });
+      await change(id, { line: 'Land on islands.' });
+      expect(await version(id, 2)).toMatchObject({ line: 'Land on islands.', lineEdited: false, lineSuggestion: null });
+
+      await editVersionPicture(id, 2, viewer(), { line: 'My words.' }, ctx());
+      await change(id, { line: 'Land on ten islands.' });
+      expect(await version(id, 3)).toMatchObject({ line: 'My words.', lineEdited: true, lineSuggestion: 'Land on ten islands.', lineSuggestionSeen: false });
+      expect(await seen(id, 3)).toMatchObject({ line: 'My words.', suggestion: 'Land on ten islands.' });
+      // Only its owner is told of it
+      expect(await editVersionPicture(id, 3, viewer(), {}, ctx())).toHaveProperty('suggestion');
+      // A later change with no new words keeps the offer
+      await change(id);
+      expect(await seen(id, 4)).toMatchObject({ suggestion: 'Land on ten islands.' });
+    });
+
+    it('is shown once, and the same words sent again are not a new offer', async () => {
+      const { id } = await page(['card', 'link'], { line: 'My words.', lineEdited: true });
+      await change(id, { line: 'Its words.' });
+      await editVersionPicture(id, 2, viewer(), { seenSuggestion: 'Its words.' }, ctx());
+      expect(await seen(id, 2)).not.toHaveProperty('suggestion');
+      await change(id, { line: 'Its words.' });
+      expect(await seen(id, 3)).not.toHaveProperty('suggestion');
+      await change(id, { line: 'Other words.' });
+      expect(await seen(id, 4)).toMatchObject({ suggestion: 'Other words.' });
+    });
+
+    it.each([false, true])('goes with the owner’s words to a restored version, seen: %s', async (acknowledged) => {
+      const { id } = await page(['card', 'link'], { line: 'My words.', lineEdited: true });
+      await change(id, { line: 'Its words.' });
+      if (acknowledged) await editVersionPicture(id, 2, viewer(), { seenSuggestion: 'Its words.' }, ctx());
+      await restoreVersion(id, 1, viewer(), ctx());
+      expect(await version(id, 3)).toMatchObject({ line: 'My words.', lineSuggestion: 'Its words.', lineSuggestionSeen: acknowledged });
+      await change(id, { line: 'Its words.' });
+      expect(await version(id, 4)).toMatchObject({ lineSuggestion: 'Its words.', lineSuggestionSeen: acknowledged });
+    });
+
+    it('is marked seen on a version being saved at the same moment', async () => {
+      const { id } = await page(['card', 'link'], { line: 'My words.', lineEdited: true });
+      await change(id, { line: 'Its words.' });
+      const latest = await version(id, 2);
+      let saved: Promise<unknown> = Promise.resolve();
+      // As a change saves: it moves the artifact on first, then writes the version with what it read
+      await prisma.$transaction(async (tx) => {
+        await tx.artifact.update({ where: { id }, data: { latestVersion: 3 } });
+        saved = editVersionPicture(id, 2, viewer(), { seenSuggestion: 'Its words.' }, ctx());
+        await new Promise((done) => setTimeout(done, 500));
+        await tx.artifactVersion.create({ data: { ...latest, id: undefined, number: 3, fileKey: `${latest.fileKey}-3`, play: latest.play as object, media: latest.media as object, pictures: latest.pictures as object } });
+      });
+      await saved;
+      expect(await version(id, 3)).toMatchObject({ lineSuggestion: 'Its words.', lineSuggestionSeen: true });
+    });
+
+    it('is taken with Use, and a cleared description stays cleared until then', async () => {
+      const { id } = await page(['card', 'link'], { line: 'Fly over islands.' });
+      await editVersionPicture(id, 1, viewer(), { line: null }, ctx());
+      await change(id, { line: 'Land on islands.' });
+      expect(await seen(id, 2)).toMatchObject({ line: null, suggestion: 'Land on islands.' });
+      const used = await editVersionPicture(id, 2, viewer(), { line: 'Land on islands.' }, ctx());
+      expect(used).toMatchObject({ line: 'Land on islands.' });
+      expect(used).not.toHaveProperty('suggestion');
+    });
+
+    it('never brings replaced words back by publishing or restoring another version', async () => {
+      const { id } = await page(['card', 'link'], { line: 'Old words.' });
+      await publishArtifact(id, viewer(), { version: 1 }, ctx());
+      await change(id, { line: 'Draft words.' });
+      // Share shows the published version; its draft takes the owner's words too
+      await editVersionPicture(id, 1, viewer(), { line: 'My words.' }, ctx());
+      expect(await lines(id)).toEqual(['My words.', 'My words.']);
+      await publishArtifact(id, viewer(), {}, ctx());
+      await restoreVersion(id, 1, viewer(), ctx());
+      expect(await lines(id)).toEqual(['My words.', 'My words.', 'My words.']);
+    });
+  });
+
   it('a team copy that is put back gets its picture after all', async () => {
     const universe = await prisma.universe.create({ data: { name: 'Studio', slug: `studio-${tag}`, ownerId: owner.id } });
     const item = await prisma.libraryItem.create({
@@ -227,6 +308,34 @@ run('pictures and origins, in a real database', () => {
     await backfillPreviews();
     expect(await still(target)).toMatchObject({ state: 'waiting' });
   }, 20000);
+
+  it('a picture still being drawn with the old words is asked for again, before it is known to be made of words', async () => {
+    const { id } = await page(['card', 'link'], { line: 'Old' });
+    await change(id);
+    const target = (await version(id, 1)).id;
+    await prisma.previewJob.updateMany({ where: { target }, data: { state: 'waiting', tries: 0 } });
+    const job = await claimPreview('still', target);
+    // The words are edited on the other version, and this one takes them
+    await editVersionPicture(id, 2, viewer(), { line: 'New' }, ctx());
+    await finishPreview(job!, true);
+    expect(await still(target)).toMatchObject({ state: 'waiting', tries: 0, lease: null });
+  });
+
+  it('a card saved as words while the new words are being written is drawn again', async () => {
+    const { id } = await page(['card', 'link'], { line: 'Old' });
+    await change(id);
+    const target = (await version(id, 1)).id;
+    let edited: Promise<unknown> = Promise.resolve();
+    // As a finished try saves: the card and that it is done land while the edit is under way
+    await prisma.$transaction(async (tx) => {
+      await tx.artifactVersion.update({ where: { id: target }, data: { blank: true } });
+      await tx.previewJob.updateMany({ where: { target }, data: { state: 'done' } });
+      edited = editVersionPicture(id, 2, viewer(), { line: 'New' }, ctx());
+      await new Promise((done) => setTimeout(done, 500));
+    });
+    await edited;
+    expect(await still(target)).toMatchObject({ state: 'waiting', tries: 0 });
+  });
 
   it('a try that was overtaken by a new ask cannot finish it', async () => {
     const { id } = await page(['card', 'link'], { blank: true, line: 'Old' });
