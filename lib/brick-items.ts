@@ -1300,8 +1300,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // A page of ones that only wait never stands in front of the rest: those looked at are left out and the next page is read
   const looked: string[] = [];
   const waitingOwners = new Set<string>();
+  // The number for this whole ask, taken once: each page works through some of it
+  let asked = roomLeft(limit, worked);
   for (;;) {
-    const size = roomLeft(limit, worked);
+    const size = asked;
     const queued = await prisma.brickItemRun.findMany({ where: { state: 'queued', id: { notIn: looked }, ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: [{ claimedAt: 'asc' }, { id: 'asc' }], take: size, select: { id: true, itemId: true } });
     const before = worked;
     for (const { id, itemId } of queued) {
@@ -1360,8 +1362,9 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         console.error('[BrickItems] Could not hand out a run that was asked for:', error instanceof Error ? error.message : 'unknown');
       }
     }
-    // The last page, or one that used the room of this ask
-    if (queued.length < size || worked - before >= size) break;
+    asked -= worked - before;
+    // The last page, or the number of this ask is used
+    if (queued.length < size || asked <= 0) break;
   }
 
   // A wait for usage ends before its window does when there is room again: extra usage was given, the allowance went up, or the Brick moved

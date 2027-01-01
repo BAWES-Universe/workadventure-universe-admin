@@ -460,6 +460,26 @@ run('a reply holds its place while it is being made', () => {
       expect(await askedFor([other])).toEqual([{ state: 'claimed' }]);
     });
 
+    it('hands out no more than its batch in one ask, however many waiting runs lie between', async () => {
+      // Runs left over by other cases are not part of this one
+      await prisma.brickItemRun.updateMany({ where: { state: { in: ['queued', 'claimed'] } }, data: { state: 'dropped', finishedAt: at(HOUR) } });
+      const busy = await person('rpbatchbusy');
+      await used(busy, 27);
+      const others: Person[] = [];
+      for (let index = 0; index < 6; index += 1) others.push(await person(`rpbatch${index}`));
+      const asked: string[] = [];
+      const order = [busy, others[0], others[1], others[2], busy, others[3], others[4], others[5]];
+      for (const [index, who] of order.entries()) {
+        const item = await watch(who, `Run ${index}`);
+        const answer = await changeItem(who.brickId, item, { userId: who.uuid, action: 'run' }, at(HOUR + index * SEC));
+        if (!answer.ok) throw new Error(answer.error);
+        asked.push(item);
+      }
+      expect(await allowed(busy, '$taking', at(HOUR + 30 * SEC))).toBe(true);
+      await claimWork(at(HOUR + MIN), 4);
+      expect(await prisma.brickItemRun.count({ where: { itemId: { in: asked }, manual: true, state: 'claimed' } })).toBe(4);
+    });
+
     it('counts a look let in a moment before the window was begun in that window', async () => {
       const who = await person('rpearlylook');
       const item = await watch(who, 'Flight');
