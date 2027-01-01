@@ -35,8 +35,8 @@ export class WebsiteError extends Error {
 
 export type WebsitePayer = 'universe-ai' | 'own-key';
 
-/** Only retention has a starting value. The owner supplies both reply limits. */
-export const WEBSITE_STARTS = { keepMonths: 12 } as const;
+/** The owner can change the per-visitor window. The payer and site-wide limit have no defaults. */
+export const WEBSITE_STARTS = { perVisitorReplies: 20, perVisitorSeconds: 240, keepMonths: 12 } as const;
 
 // Technical bounds on what one request may carry, never a usage limit. The origins go into one response header: servers
 // commonly refuse a header line past 8 KB (nginx large_client_header_buffers)
@@ -310,8 +310,8 @@ export async function saveWebsite(botId: string, ownerId: string, change: Websit
   if ((change.payer !== undefined || totalChanged) && (change.payer ?? current?.payer) && (replies === null || hours === null)) {
     throw new WebsiteError('Say how many replies all visitors may get together.', 400, 'total_needed');
   }
-  const perReplies = change.perVisitorReplies ?? current?.perVisitorReplies;
-  const perSeconds = change.perVisitorSeconds ?? current?.perVisitorSeconds;
+  const perReplies = change.perVisitorReplies ?? (current ? current.perVisitorReplies : WEBSITE_STARTS.perVisitorReplies);
+  const perSeconds = change.perVisitorSeconds ?? (current ? current.perVisitorSeconds : WEBSITE_STARTS.perVisitorSeconds);
   if ((change.payer ?? current?.payer) || change.perVisitorReplies !== undefined || change.perVisitorSeconds !== undefined) {
     if (!perReplies || !perSeconds) throw new WebsiteError('Set both the replies per visitor and the seconds.', 400, 'visitor_needed');
   }
@@ -333,7 +333,7 @@ export async function saveWebsite(botId: string, ownerId: string, change: Websit
 
   return prisma.websiteBrick.upsert({
     where: { botId },
-    create: { ...(data as Prisma.WebsiteBrickUncheckedCreateInput), botId, siteKey: newSiteKey() },
+    create: { ...WEBSITE_STARTS, ...(data as Prisma.WebsiteBrickUncheckedCreateInput), botId, siteKey: newSiteKey() },
     update: data,
   });
 }
@@ -399,8 +399,8 @@ export async function websiteView(botId: string, ownerId: string, orbit: string,
     payer: (website?.payer ?? null) as WebsitePayer | null,
     keyId: website?.keyId ?? null,
     keys,
-    perVisitorReplies: website?.perVisitorReplies ?? null,
-    perVisitorSeconds: website?.perVisitorSeconds ?? null,
+    perVisitorReplies: website ? website.perVisitorReplies : WEBSITE_STARTS.perVisitorReplies,
+    perVisitorSeconds: website ? website.perVisitorSeconds : WEBSITE_STARTS.perVisitorSeconds,
     totalReplies: website?.totalReplies ?? null,
     totalHours: website?.totalHours ?? null,
     fileMbPerVisitor: website?.fileMbPerVisitor ?? null,

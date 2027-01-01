@@ -6198,9 +6198,9 @@ model WebsiteBrick {
   // universe-ai | own-key. Empty until the owner picks: nothing is answered, and nothing is spent, before that.
   payer              String?  @db.VarChar(20)
   keyId              String?  @map("key_id") @db.VarChar(100)
-  // Replies one visitor gets in a window. Both numbers come from the owner.
-  perVisitorReplies  Int?     @map("per_visitor_replies")
-  perVisitorSeconds  Int?     @map("per_visitor_seconds")
+  // The owner can change the per-visitor limit. Existing incomplete settings stay inactive.
+  perVisitorReplies  Int?     @default(20) @map("per_visitor_replies")
+  perVisitorSeconds  Int?     @default(240) @map("per_visitor_seconds")
   // Replies all visitors get together in a window, and apart from them requests for a person. The owner types it when they
   // pick who pays: without it visitors are not answered.
   totalReplies       Int?     @map("total_replies")

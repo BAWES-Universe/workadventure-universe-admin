@@ -177,11 +177,13 @@ run('a Brick on its owner’s website, in a real database', () => {
     const made = await saveWebsite(brickId, sara.id, { sites: [SITE] });
     expect(made.payer).toBeNull();
     expect(made.siteKey).toMatch(/^pub_/);
-    expect(made).toMatchObject({ filesOn: false, perVisitorReplies: null, perVisitorSeconds: null, keepMonths: 12, totalReplies: null, totalHours: null });
+    expect(made).toMatchObject({ filesOn: false, perVisitorReplies: 20, perVisitorSeconds: 240, keepMonths: 12, totalReplies: null, totalHours: null });
     expect((await websiteView(brickId, sara.id, 'https://universe.example')).problem).toBe('no-payer');
     expect(await publicConfig(made.siteKey, SITE)).toBeNull();
     await expect(startVisitor({ siteKey: made.siteKey, site: SITE, lang: 'en', ip: '203.0.113.1' })).rejects.toMatchObject({ status: 404 });
     await expect(saveWebsite(brickId, sara.id, { payer: 'universe-ai' })).rejects.toMatchObject({ code: 'total_needed' });
+    // A saved incomplete pair is different from first setup. Do not silently fill it on edit.
+    await prisma.websiteBrick.update({ where: { botId: brickId }, data: { perVisitorReplies: null, perVisitorSeconds: null } });
     await expect(saveWebsite(brickId, sara.id, { payer: 'universe-ai', totalReplies: 100, totalHours: 24 })).rejects.toMatchObject({ code: 'visitor_needed' });
     await expect(saveWebsite(brickId, sara.id, { perVisitorReplies: 2 })).rejects.toMatchObject({ code: 'visitor_needed' });
     await expect(saveWebsite(brickId, sara.id, { perVisitorSeconds: 60 })).rejects.toMatchObject({ code: 'visitor_needed' });
@@ -928,13 +930,33 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(text.split('\n').filter((line) => /URGENT|refund|Verify/.test(line)).every((line) => line.startsWith('> '))).toBe(true);
   });
 
-  it('starts with both limits, payer, chat, and file settings empty, and keeps incomplete sites closed', async () => {
+  it('uses the editable visitor window on first save and preserves subsequent owner changes', async () => {
+    await prisma.websiteBrick.deleteMany({ where: { botId: brickId } });
+    const made = await saveWebsite(brickId, sara.id, { sites: [SITE], payer: 'universe-ai', totalReplies: 100, totalHours: 24 });
+    expect(made).toMatchObject({ perVisitorReplies: 20, perVisitorSeconds: 240 });
+    expect(await saveWebsite(brickId, sara.id, { perVisitorReplies: 7 })).toMatchObject({ perVisitorReplies: 7, perVisitorSeconds: 240 });
+    await saveWebsite(brickId, sara.id, { perVisitorSeconds: 90 });
+    await saveWebsite(brickId, sara.id, { companyName: 'Example' });
+    expect(await websiteView(brickId, sara.id, 'https://universe.example')).toMatchObject({
+      perVisitorReplies: 7, perVisitorSeconds: 90, totalReplies: 100, totalHours: 24,
+    });
+  });
+
+  it('uses the same visitor defaults for a database insert without selecting a payer or total', async () => {
+    await prisma.websiteBrick.deleteMany({ where: { botId: brickId } });
+    const row = await prisma.websiteBrick.create({ data: { botId: brickId, siteKey } });
+    expect(row).toMatchObject({ perVisitorReplies: 20, perVisitorSeconds: 240, payer: null, totalReplies: null, totalHours: null });
+  });
+
+  it('leaves the total, payer, chat and file settings empty, and keeps incomplete sites closed', async () => {
     await prisma.websiteBrick.update({ where: { botId: brickId }, data: { perVisitorReplies: null, perVisitorSeconds: null } });
     expect(await publicConfig(siteKey, SITE)).toBeNull();
-    expect((await websiteView(brickId, sara.id, 'https://universe.example')).problem).toBe('no-total');
+    expect(await websiteView(brickId, sara.id, 'https://universe.example')).toMatchObject({
+      saved: true, problem: 'no-total', perVisitorReplies: null, perVisitorSeconds: null,
+    });
     await prisma.websiteBrick.deleteMany({ where: { botId: brickId } });
     expect(await websiteView(brickId, sara.id, 'https://universe.example')).toMatchObject({
-      payer: null, keyId: null, perVisitorReplies: null, perVisitorSeconds: null, totalReplies: null, totalHours: null,
+      saved: false, payer: null, keyId: null, perVisitorReplies: 20, perVisitorSeconds: 240, totalReplies: null, totalHours: null,
       filesOn: false, fileMbPerVisitor: null, fileMbTotal: null, pages: [], notes: [], instructions: '',
     });
   });
