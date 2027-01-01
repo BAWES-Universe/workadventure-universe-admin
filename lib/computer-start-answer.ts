@@ -29,6 +29,19 @@ export function issuedOfKey(startKey: string): Date | null {
   return Number.isNaN(issued.getTime()) ? null : issued;
 }
 
+/** The header with the most, in milliseconds, that the sender's clock (the one its keys are timed on) can be ahead of ours. */
+export const START_CLOCK_AHEAD_HEADER = 'x-computer-clock-ahead';
+
+/**
+ * The EARLIEST the person can have asked, on ORBIT's clock (#1114). The key's time is on the sender's clock, which may be minutes off; the sender bounds how far ahead that clock is from the `Date` of answers we
+ * gave it (stamped before they reached it, so the delay on the way only loosens the bound). Never later than the ask, however slow this start was to arrive. Null when either is missing: then no job is taken to
+ * have ended before they asked.
+ */
+export function askedOnOurClock(issued: Date | null, ahead: string | null): Date | null {
+  if (!issued || !ahead || !/^-?\d{1,12}$/.test(ahead)) return null;
+  return new Date(issued.getTime() - Number(ahead));
+}
+
 /** The answer of a start as the bot server reads it (every refusal is HTTP 200 `{ ok: false, reason }`). One place, so a refusal kept on its attempt is the same body when it is given again. */
 export function startAnswerBody(started: Started): Record<string, unknown> {
   // `continued`: the job carries on in the conversation of the job the header named ("try again"); absent, it is a fresh job (none was named)

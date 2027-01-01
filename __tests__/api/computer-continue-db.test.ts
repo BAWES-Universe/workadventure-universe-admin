@@ -122,6 +122,15 @@ run('"try again" carries on in the same conversation (piece 8), in a real databa
   });
 
   describe('a continuation is a NEW job: its own reservation, receipt and key, in the old job’s conversation', () => {
+    it('carries the files of the job it carries on, each as a file added to the new one', async () => {
+      const { sara, jobId: old } = await failedAsOurs('c-files');
+      await prisma.computerJobInput.create({ data: { jobId: old, botFileId: 'chat-song', name: 'song.mp3', bytes: 4_073_297, state: 'removed' } });
+      const again = await tryAgain(sara, old, minutes(6));
+      expect(again.ok).toBe(true);
+      if (!again.ok) return;
+      expect(await prisma.computerJobInput.findMany({ where: { jobId: again.job.id }, select: { botFileId: true, name: true, state: true, added: true } })).toEqual([{ botFileId: 'chat-song', name: 'song.mp3', state: 'pending', added: true }]);
+    });
+
     it('after a failure of ours, "try again" makes a new job linked to the old one, with the old conversation, a reservation of its own, and the answer says it carried on', async () => {
       const { sara, jobId: old } = await failedAsOurs('c-new');
       const before = { events: await timeEvents(old), rooms: await roomsOf(old), row: await jobOf(old) };

@@ -19,7 +19,7 @@ import { seedGiveBackLimits, clearGiveBackLimits } from '../helpers/give-back-li
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { ackStart, earlierUnconfirmedStart, giveComputer, startJob, startedJobFor } from '@/lib/computer';
+import { ackStart, earlierUnconfirmedStart, giveComputer, issuedOfKey, startJob, startedJobFor } from '@/lib/computer';
 import { lockPerson } from '@/lib/computer-giveback';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -63,7 +63,7 @@ async function owner(name = 'sara') {
 }
 /** One start the way the game makes it when it acks: under its key, in the direct chat it began in, read-only so two may run side by side. */
 const start = (sara: { id: string; brickId: string }, title: string, startKey: string, acks = true, at: Date = NOW) =>
-  startJob({ botId: sara.brickId, personId: sara.id, title, writes: false, startKey, acks, origin: { kind: 'dm', ref: `!chat-${tag}:example.test` } }, at);
+  startJob({ botId: sara.brickId, personId: sara.id, title, writes: false, startKey, acks, asked: issuedOfKey(startKey), origin: { kind: 'dm', ref: `!chat-${tag}:example.test` } }, at);
 
 run('a start whose answer the game never confirmed, in a real database', () => {
   beforeAll(() => {
@@ -159,16 +159,67 @@ run('a start whose answer the game never confirmed, in a real database', () => {
     expect(await jobsOf(sara.id)).toBe(2);
   });
 
-  it('names the OLDEST unconfirmed job, whatever its status, even one that is over', async () => {
+  /** A moment after any key this test makes: the job ended after the next ask was sent. */
+  const afterTheAsk = () => new Date(Date.now() + 60_000);
+
+  it('a job that was over before they asked holds nothing back, though it ran and nobody ever acked it: the new ask starts (#1114)', async () => {
+    for (const status of ['done', 'failed', 'stopped']) {
+      const sara = await owner(`dead-${status}`);
+      const first = keyOf();
+      const a = await start(sara, 'Try running the repos', first);
+      if (!a.ok) throw new Error('no');
+      await prisma.computerJob.update({ where: { id: a.job.id }, data: { status, endedBy: status === 'done' ? null : 'error', endedAt: new Date(Date.now() - 24 * 60 * 60_000), startedAt: NOW, secondsRun: 40, stretchStarted: null } });
+      const next = await start(sara, 'Make a reel from the song', keyOf());
+      expect(next).toMatchObject({ ok: true });
+      expect(next.ok && next.job.id).not.toBe(a.job.id);
+      // The dead job's own key still answers the dead job: a replay starts nothing
+      const replay = await start(sara, 'Try running the repos', first);
+      expect(replay.ok ? replay.job.id : a.job.id).toBe(a.job.id);
+      expect(await jobsOf(sara.id)).toBe(2);
+    }
+  });
+
+  it('a key that says nothing of when they asked is held back by a finished job as before', async () => {
+    const sara = await owner();
+    const a = await start(sara, 'Visa form', keyOf());
+    if (!a.ok) throw new Error('no');
+    await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'done', endedAt: new Date(Date.now() - 60_000), startedAt: NOW } });
+    expect(await start(sara, 'Another', 'untimed-key-0001')).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id } });
+  });
+
+  it('names the OLDEST unconfirmed job, whatever its status, even one that ended after they asked', async () => {
     const sara = await owner();
     const k1 = keyOf();
     const a = await start(sara, 'Visa form', k1);
     if (!a.ok) throw new Error('no');
-    await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'done', endedAt: NOW, startedAt: NOW } });
+    await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'done', endedAt: afterTheAsk(), startedAt: NOW } });
     expect(await start(sara, 'Another', keyOf())).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id, status: 'done', state: 'done', attempt: k1 } });
     // Only the person's own and only this Brick's: another person's start, and another Brick of the same person, are not blocked
     const omar = await owner('omar');
     expect(await start(omar, 'Visa form', keyOf())).toMatchObject({ ok: true });
+  });
+
+  it('a start that broke and never ran holds nothing back: the next new start is made, though nobody ever acked the broken one', async () => {
+    for (const status of ['failed', 'stopped']) {
+      const sara = await owner();
+      const a = await start(sara, 'Rave page', keyOf());
+      if (!a.ok) throw new Error('no');
+      // As a broken start leaves it: over, no time on the machine, nothing ever sent to the agent, never acked
+      await prisma.computerJob.update({ where: { id: a.job.id }, data: { status, endedBy: status === 'failed' ? 'error' : 'person', endedAt: NOW, startedAt: NOW, secondsRun: 0, stretchStarted: null, stepDone: 0, firstTurnSentAt: null } });
+      expect(await start(sara, 'Another', keyOf())).toMatchObject({ ok: true });
+      expect(await jobsOf(sara.id)).toBe(2);
+    }
+  });
+
+  it('a job that ended after they asked, and did run, still holds that start back until it is told', async () => {
+    // (a pause moves the seconds run into the seconds billed)
+    for (const ran of [{ secondsRun: 40 }, { secondsBilled: 40 }, { stepDone: 1 }, { firstTurnSentAt: NOW }, { turnSeenAt: NOW }]) {
+      const sara = await owner();
+      const a = await start(sara, 'Visa form', keyOf());
+      if (!a.ok) throw new Error('no');
+      await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'failed', endedBy: 'error', endedAt: afterTheAsk(), startedAt: NOW, secondsRun: 0, stretchStarted: null, stepDone: 0, firstTurnSentAt: null, ...ran } });
+      expect(await start(sara, 'Another', keyOf())).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id, state: 'ended' } });
+    }
   });
 
   it('names the oldest of several unconfirmed jobs (they can exist when the game acked none of them across a rollback)', async () => {

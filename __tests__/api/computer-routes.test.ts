@@ -524,7 +524,8 @@ describe('the bot server’s calls', () => {
       const response = await startRoute(asBot('/x', { body: { userId: 'wa-sara', title: 'another' }, headers: { 'X-Computer-Start-Attempt': KEY, 'X-Computer-Start-Acks': '1' } }), params);
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ ok: false, reason: 'earlier', job: earlier });
-      expect(lib.earlierUnconfirmedStart).toHaveBeenLastCalledWith(BRICK, 'u-sara', KEY);
+      // No clock sent: nothing says when they asked
+      expect(lib.earlierUnconfirmedStart).toHaveBeenLastCalledWith(BRICK, 'u-sara', KEY, null);
       expect(rules.ownerSpendAllowed).not.toHaveBeenCalled();
       expect(lib.startJob).not.toHaveBeenCalled();
       // Nothing earlier: the spend rule is asked as before, and a start that does not ack never looks for one

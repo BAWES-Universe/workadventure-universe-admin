@@ -53,7 +53,7 @@ const wipe = async () => {
 };
 
 // Round 8, A2: a start that acks carries its issue time (the moment of the message) in its key
-const key = () => `t${Date.now().toString(36)}-${randomUUID().replace(/-/g, '')}`;
+const key = (at = Date.now()) => `t${at.toString(36)}-${randomUUID().replace(/-/g, '')}`;
 const jobsOf = (sara: Owner) => prisma.computerJob.findMany({ where: { personId: sara.id }, orderBy: { createdAt: 'asc' }, select: { id: true, startKey: true, startAckedAt: true, status: true } });
 const roomsOf = (sara: Owner) => prisma.meterReservation.findMany({ where: { personId: sara.id }, select: { reservationKey: true, jobId: true } });
 const attemptOf = (sara: Owner, startKey: string) => prisma.computerStartAttempt.findUniqueOrThrow({ where: { botId_personId_startKey: { botId: sara.brickId, personId: sara.id, startKey } } });
@@ -111,32 +111,72 @@ run('finding 1 (GPT round 6): one request, one job, through every retry, in a re
     expect(await jobsOf(sara)).toHaveLength(1);
   });
 
-  it('#1114 REPRO: an unacknowledged terminal job currently takes the answer to a fresh request', async () => {
+  it('#1114: a request sent after an unacknowledged job had ended starts its own job', async () => {
     const sara = await owner('lost-ack');
     const keyA = key();
     const a = await post(sara, keyA, 'Prepare the preview');
     expect(a).toMatchObject({ ok: true, job: { status: 'running' } });
     // The start reply was lost. No acknowledgement, even though the job ran to completion.
-    await finishJob(a.job.id, 'done', new Date());
+    await finishJob(a.job.id, 'done', new Date(Date.now() - 60_000));
     expect(await jobsOf(sara)).toEqual([{ id: a.job.id, startKey: keyA, startAckedAt: null, status: 'done' }]);
     expect((await look(sara, keyA)).started).toMatchObject({ id: a.job.id, status: 'done' });
     const keyB = key();
-    const b = await post(sara, keyB, 'Check the schedule');
-    // Characterization only. The desired fresh-start assertion (b.ok === true, b.job.id !== a.job.id)
-    // fails here. Changing which keys may start work requires a separate #1114 decision.
+    const b = await post(sara, keyB, 'Check the schedule', ahead());
+    expect(b).toMatchObject({ ok: true, job: { status: 'running' } });
+    expect(b.job.id).not.toBe(a.job.id);
+    // Replays start nothing: each key answers its own job
+    expect((await post(sara, keyB, 'Check the schedule')).job.id).toBe(b.job.id);
+    expect((await post(sara, keyA, 'Prepare the preview')).job.id).toBe(a.job.id);
+    expect(await jobsOf(sara)).toHaveLength(2);
+    expect(await roomsOf(sara)).toHaveLength(2);
+  });
+
+  it('#1114: a request sent while the unacknowledged job was still on is answered with it, though it has ended since', async () => {
+    const sara = await owner('lost-ack-twice');
+    const keyA = key();
+    const a = await post(sara, keyA, 'Prepare the preview');
+    // Sent before the job ended: it may be the same ask sent twice, so no second job is paid for
+    const keyB = key();
+    await finishJob(a.job.id, 'done', new Date(Date.now() + 1000));
+    const b = await post(sara, keyB, 'Check the schedule', ahead());
     expect(b).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id, status: 'done', state: 'done', attempt: keyA } });
     expect(await attemptOf(sara, keyB)).toMatchObject({ state: 'answered', jobId: a.job.id });
     expect(await post(sara, keyB, 'Check the schedule')).toEqual(b);
     expect(await jobsOf(sara)).toHaveLength(1);
     expect(await roomsOf(sara)).toHaveLength(1);
-    // An ack for B cannot confirm A. Only a real ack for A unblocks a later, distinct request.
+    // An ack for B cannot confirm A. Only a real ack for A unblocks it.
     expect(await ackStart(sara.brickId, sara.id, keyB)).toBe(false);
     expect(await ackStart(sara.brickId, sara.id, keyA)).toBe(true);
     expect((await post(sara, keyB, 'Check the schedule')).job.id).toBe(a.job.id);
-    const c = await post(sara, key(), 'Check the schedule');
-    expect(c).toMatchObject({ ok: true, job: { status: 'running' } });
-    expect(c.job.id).not.toBe(a.job.id);
-    expect(await roomsOf(sara)).toHaveLength(2);
+  });
+
+  // The key's time is on the sender's clock, the job's end on ours. The sender bounds how far ahead its clock can be: its lead, plus the way our last answer took to reach it
+  const ahead = (off = 0) => ({ 'x-computer-clock-ahead': String(off + 500) });
+
+  it.each([['ahead', 4 * 60_000], ['behind', -4 * 60_000]])('#1114: a sender whose clock is minutes %s is read by its clock, not ours', async (_way, off) => {
+    const sara = await owner(`skew-over-${off > 0 ? 'a' : 'b'}`);
+    const a = await post(sara, key(Date.now() + off), 'Prepare the preview', ahead(off));
+    expect(a).toMatchObject({ ok: true });
+    await finishJob(a.job.id, 'done', new Date(Date.now() - 60_000));
+    // Sent after it ended: its own job
+    const b = await post(sara, key(Date.now() + off), 'Check the schedule', ahead(off));
+    expect(b).toMatchObject({ ok: true });
+    expect(b.job.id).not.toBe(a.job.id);
+
+    // Sent while it was on, and it ended before this arrived: answered with it, whatever the sender's clock says
+    const omar = await owner(`skew-on-${off > 0 ? 'a' : 'b'}`);
+    const first = await post(omar, key(Date.now() + off), 'Prepare the preview', ahead(off));
+    const asked = key(Date.now() + off - 20_000);
+    await finishJob(first.job.id, 'done', new Date(Date.now() - 10_000));
+    expect(await post(omar, asked, 'Check the schedule', ahead(off))).toMatchObject({ ok: false, reason: 'earlier', job: { id: first.job.id } });
+  });
+
+  it('#1114: a sender that does not bound its clock is answered with the finished job, as before', async () => {
+    const sara = await owner('no-bound');
+    const a = await post(sara, key(), 'Prepare the preview');
+    await finishJob(a.job.id, 'done', new Date(Date.now() - 60_000));
+    expect(await post(sara, key(), 'Check the schedule')).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id } });
+    expect(await jobsOf(sara)).toHaveLength(1);
   });
 
   it('1a REPRO through the route pre-check: B gets `earlier A`; A is acknowledged and finished; B is resent with the SAME key: no second job, one reservation, B answers A’s job', async () => {
