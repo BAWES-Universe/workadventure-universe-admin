@@ -227,3 +227,36 @@ it('sends anyone who is not a super admin away', async () => {
   render(<StatusPage />);
   await waitFor(() => expect(replaced).toHaveBeenCalledWith('/admin'));
 });
+
+it('says when the next try is, and "later today" once the "tomorrow" it promised has come', async () => {
+  jest.useFakeTimers({ now: new Date(2027, 0, 2, 9, 0) });
+  try {
+    const retried = { ...stop, after: 'It tries again every 5 minutes and starts by itself.', retryAt: new Date(2027, 0, 2, 9, 5).toISOString() };
+    const resting = { ...stop, key: 'instant-price', title: 'Tavily search is resting', who: '1 person. Their Brick uses something else for now.', after: 'It tries again tomorrow. Still too much? Then after 7 days, then 30.', tomorrowAt: new Date(2027, 0, 2, 22, 0).toISOString(), action: null, link: null };
+    fetchMock.mockImplementation(() => answer({ checkedAt: new Date().toISOString(), stops: [retried, resting], working: [] }));
+    render(<StatusPage />);
+    expect(await screen.findByText(/It tries again every 5 minutes and starts by itself\. Next try after 9:05/)).toBeVisible();
+    expect(screen.getByText('It tries again later today. Still too much? Then after 7 days, then 30.')).toBeVisible();
+    expect(screen.getByText(resting.who)).toBeVisible();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('gives up on a button press that never answers, says so, and reads the status again', async () => {
+  jest.useFakeTimers();
+  try {
+    fetchMock.mockImplementation((_url: string, init?: { method?: string; signal?: AbortSignal }) =>
+      init?.method === 'POST'
+        ? new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
+        : Promise.resolve(answer({ checkedAt: new Date().toISOString(), stops: [stop], working })));
+    render(<StatusPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again now' }));
+    await act(() => jest.advanceTimersByTimeAsync(60_000));
+    expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ variant: 'error' }));
+    expect(screen.getByRole('button', { name: 'Try again now' })).toBeEnabled();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method !== 'POST').length).toBeGreaterThan(1);
+  } finally {
+    jest.useRealTimers();
+  }
+});

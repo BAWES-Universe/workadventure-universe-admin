@@ -8,7 +8,7 @@ import { personKeyOf } from '@/lib/meter-values';
 import { keepResult, keptBytes as keptResultBytes, openResult, purgeOrphanedResults, removeResultsOf, resultsOfSource } from '@/lib/owned-results';
 import { firstReadNotAllowed } from '@/lib/workbench/policy';
 import { noteStopped } from '@/lib/stops/noticed';
-import { STATE_LOCK, getCodeJobLimits, getCodeJobPause, pauseCodeJobs } from '@/lib/workbench/state';
+import { STATE_LOCK, codeJobPauseNow, getCodeJobLimits, getCodeJobPause, pauseCodeJobs } from '@/lib/workbench/state';
 import { getOutputStore, type OutputStore } from '@/lib/workbench/store';
 import {
   CELL_WAIT_GRACE_SECONDS,
@@ -165,7 +165,7 @@ export async function startCodeJob(input: StartInput, deps: Deps = {}): Promise<
   if (!bot || bot.roomId !== null || bot.deletedAt !== null || bot.ownerId !== input.personId) return refuse('not_owner');
   const limits = filledLimits(await getCodeJobLimits());
   if (!limits) return refuse('not_set');
-  if ((await getCodeJobPause()).paused) {
+  if ((await codeJobPauseNow(new Date(), await getCodeJobPause())).paused) {
     await noteStopped('code-jobs', input.personId);
     return refuse('paused');
   }
@@ -236,7 +236,11 @@ export async function startCodeJob(input: StartInput, deps: Deps = {}): Promise<
       }
       throw error;
     });
-  if (admitted.kind === 'refused') return admitted.outcome;
+  if (admitted.kind === 'refused') {
+    // Stopped while this ask was being read: this person met the stop too
+    if (admitted.outcome.status === 'refused' && admitted.outcome.reason === 'paused') await noteStopped('code-jobs', input.personId);
+    return admitted.outcome;
+  }
   if (admitted.kind === 'known') return { status: 'existing', job: await viewOf(admitted.row) };
 
   const work = runJob(admitted.row, { request: request.value, files: files.files, read: input.read, toolkit: input.toolkit, price }, { adapter, store: deps.store ?? getOutputStore(), now });

@@ -2,19 +2,18 @@ import { prisma } from '@/lib/db';
 
 /** Who has met a stop, so the Status page can say how many people it reaches. */
 
-export type StopKey = 'instant' | 'code-jobs' | 'computer-route' | 'apps' | 'computers';
+export type StopKey = 'instant' | 'instant-price' | 'code-jobs' | 'computer-route' | 'apps' | 'computers';
 
 /** Keeps that this person met the stop just now. Never a reason their request fails or waits. */
 export async function noteStopped(key: StopKey, personId: string, now: Date = new Date()): Promise<void> {
   try {
-    // At most one write a minute for a person, however often their Brick asks
+    // Written every time: a throttle here would drop a person who met a new stop just after an older one
     await prisma.$transaction(
       async (tx) => {
         await tx.$executeRaw`SET LOCAL statement_timeout = '2s'`;
         await tx.$executeRaw`
           INSERT INTO "stop_seen" ("stop_key", "person_id", "last_at") VALUES (${key}, ${personId}, ${now})
-          ON CONFLICT ("stop_key", "person_id") DO UPDATE SET "last_at" = EXCLUDED."last_at"
-          WHERE "stop_seen"."last_at" < ${new Date(now.getTime() - 60_000)}`;
+          ON CONFLICT ("stop_key", "person_id") DO UPDATE SET "last_at" = GREATEST("stop_seen"."last_at", EXCLUDED."last_at")`;
       },
       { maxWait: 2000, timeout: 3000 },
     );

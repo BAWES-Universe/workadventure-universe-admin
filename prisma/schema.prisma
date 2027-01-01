@@ -4932,6 +4932,8 @@ model InstantRun {
   argsHash          String    @map("args_hash") @db.VarChar(64)
   // Which version of the trusted price table bounded this run
   priceVersion      String    @map("price_version") @db.VarChar(40)
+  /// How many priced units the run could cost at most; null on a run from before they were kept
+  units             Int?
   // The trusted top price of the run, all fees included, and what was held from the person's credit for it
   topMicros         BigInt    @map("top_micros")
   holdMicros        BigInt    @map("hold_micros")

@@ -58,6 +58,19 @@ function clock(at: string | null, ar: boolean): string | null {
   return when.toDateString() === new Date().toDateString() ? time : `${when.toLocaleDateString(locale, { day: 'numeric', month: 'short' })}${ar ? '،' : ','} ${time}`;
 }
 
+/** "tomorrow" was said for a day that may since have come, in the viewer's own time. */
+function afterWords(stop: Pick<Stop, 'after' | 'tomorrowAt'>, ar: boolean, now = new Date()): string {
+  if (!stop.tomorrowAt || new Date(stop.tomorrowAt).toDateString() !== now.toDateString()) return stop.after;
+  return ar ? stop.after.replace('غدًا', 'في وقت لاحق اليوم') : stop.after.replace('tomorrow', 'later today');
+}
+
+/** What happens next, with the time of the next try when there is one. */
+function nextWords(stop: Stop, ar: boolean): string {
+  const retry = clock(stop.retryAt, ar);
+  if (!retry) return afterWords(stop, ar);
+  return ar ? `${stop.after} المحاولة التالية بعد ${retry}.` : `${stop.after} Next try after ${retry}.`;
+}
+
 function peopleWords(people: number, ar: boolean): string {
   if (ar) {
     if (!people) return 'لا أحد حتى الآن.';
@@ -126,7 +139,7 @@ function StopCard({ stop, busy, run }: { stop: Stop; busy: string | null; run: (
       <dl className="grid min-w-0 gap-3 sm:grid-cols-3 sm:gap-6">
         <Column label={ar ? 'من يتأثر' : 'Who notices'}>{stop.who ?? peopleWords(stop.people, ar)}</Column>
         <Column label={ar ? 'كيفية إصلاح المشكلة' : 'What fixes it'}>{fixWords(stop, ar)}</Column>
-        <Column label={ar ? 'ما يحدث بعد ذلك' : 'After that'}>{stop.after}</Column>
+        <Column label={ar ? 'ما يحدث بعد ذلك' : 'After that'}>{nextWords(stop, ar)}</Column>
       </dl>
       <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap">
         {stop.link &&
@@ -233,9 +246,11 @@ function StatusView({ ar, lang, dir }: ReturnType<typeof useAdminLanguage>) {
     // Whatever was asked before this is out of date from now
     acting.current = true;
     const mine = ++latest.current;
+    const giveUp = new AbortController();
+    const limit = setTimeout(() => giveUp.abort(), GIVE_UP_MS);
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch(statusUrl(ar), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: stop.key, action }) });
+      const response = await authenticatedFetch(statusUrl(ar), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: stop.key, action }), signal: giveUp.signal });
       const next = response.ok ? readStatus(await response.json()) : null;
       if (!next) throw new Error('action');
       if (mine === latest.current) show(next);
@@ -245,6 +260,7 @@ function StatusView({ ar, lang, dir }: ReturnType<typeof useAdminLanguage>) {
       acting.current = false;
       void load();
     } finally {
+      clearTimeout(limit);
       acting.current = false;
       setBusy(null);
     }

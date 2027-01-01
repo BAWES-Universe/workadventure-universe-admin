@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { getAdapter } from '@/lib/app-adapter';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { checkPriceDrift, type DriftReport } from '@/lib/instant/drift';
+import { instantPauseNow } from '@/lib/instant/recover';
 import { evaluatePause, lateRunsDueWhere, reconcileRun, sweepGoodwill, type GoodwillSweep } from '@/lib/instant/executor';
 import { getInstantFunds, type InstantFunds } from '@/lib/instant/funds';
 import { denyInstantOnSessions, type SessionSweep } from '@/lib/instant/sessions';
@@ -40,6 +41,8 @@ export async function sweepInstant(deps: { funds?: InstantFunds; adapter?: Ready
   const funds = deps.funds ?? getInstantFunds();
   const adapter = deps.adapter === undefined ? getAdapter() : deps.adapter;
   const now = deps.now ?? new Date();
+  // A stop whose wait is over is tried again here as well as on the next ask. First, so a fault this very pass finds is never lifted by it
+  await instantPauseNow(now, adapter).catch((error) => console.error('[Instant] Could not try to come back:', error instanceof Error ? error.message : 'unknown'));
   const open = await prisma.instantRun.findMany({
     where: {
       OR: [

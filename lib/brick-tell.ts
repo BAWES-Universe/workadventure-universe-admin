@@ -37,9 +37,9 @@ const BRICKS_TRIED = 10;
 /** A person's own Brick that can speak to them. */
 const OWN_BRICK = { roomId: null, deletedAt: null, enabled: true } as const;
 
-export async function tellPerson(input: TellInput): Promise<void> {
+export async function tellPerson(input: TellInput, db: Prisma.TransactionClient = prisma): Promise<void> {
   const card = input.card ? { ...input.card, buttons: input.card.buttons.slice(0, 2) } : undefined;
-  await prisma.brickTelling.createMany({
+  await db.brickTelling.createMany({
     data: [{ userId: input.userId, key: input.key.slice(0, 200), text: input.text.slice(0, 1000), card: card as Prisma.InputJsonValue | undefined, expiresAt: input.expiresAt }],
     skipDuplicates: true,
   });
@@ -53,9 +53,9 @@ export async function tellingState(userId: string, key: string): Promise<Telling
 }
 
 /** Takes back what was not said yet, when it is no longer true. */
-export async function withdrawTellings(keys: string[]): Promise<void> {
+export async function withdrawTellings(keys: string[], db: Prisma.TransactionClient = prisma): Promise<void> {
   if (keys.length === 0) return;
-  await prisma.brickTelling.updateMany({ where: { key: { in: keys }, saidAt: null, failedWhy: null }, data: { failedWhy: 'stale' } });
+  await db.brickTelling.updateMany({ where: { key: { in: keys }, saidAt: null, failedWhy: null }, data: { failedWhy: 'stale' } });
 }
 
 export interface Telling {
@@ -70,7 +70,13 @@ export interface Telling {
 /** What was said, or never can be, is kept this long (the usual 90 days for a log of notices). */
 const KEPT_MS = 90 * 24 * 60 * 60_000;
 
-/** What is to be said now, oldest first. One with nobody to say it to yet (no chat address, no Brick) waits. */
+/**
+ * What is to be said now, oldest first. One with nobody to say it to yet (no chat address, no Brick) waits.
+ *
+ * One stays listed until `keepTelling` confirms it, so the same one can be handed out twice. Whoever sends it must use its `id` as the
+ * chat's transaction id (the bot server sends `tell-<id>`, and after an unsure send tries only the same Brick), so a lost confirmation
+ * never makes it two messages.
+ */
 export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise<Telling[]> {
   await prisma.brickTelling.updateMany({ where: { saidAt: null, failedWhy: null, expiresAt: { lte: now } }, data: { failedWhy: 'stale' } });
   await prisma.brickTelling.deleteMany({ where: { createdAt: { lt: new Date(now.getTime() - KEPT_MS) }, OR: [{ saidAt: { not: null } }, { failedWhy: { not: null } }] } });

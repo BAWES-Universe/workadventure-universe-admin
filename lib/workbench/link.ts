@@ -3,7 +3,7 @@ import { getAdapter } from '@/lib/app-adapter';
 import { linkJson } from '@/lib/app-adapter/link-json';
 import type { LinkAnswer } from '@/lib/app-adapter/types';
 import { cancelCodeJob, getCodeJob, startCodeJob, type JobView, type ReadRunner } from '@/lib/workbench/executor';
-import { getCodeJobLimits, getCodeJobPause } from '@/lib/workbench/state';
+import { codeJobPauseNow, getCodeJobLimits, getCodeJobPause } from '@/lib/workbench/state';
 import { BATCH_TOOL, type CodeJobReason, CODE_JOB_TOOLS, SANDBOX_TOOLS, TOOL_CANCEL, TOOL_RESULT, TOOL_START, filledLimits } from '@/lib/workbench/values';
 
 /**
@@ -76,7 +76,8 @@ export function codeJobTools(): { name: string; description: string; inputSchema
 export async function codeJobsAvailable(): Promise<boolean> {
   if (!getAdapter()?.workbench) return false;
   if (!filledLimits(await getCodeJobLimits())) return false;
-  return !(await getCodeJobPause()).paused;
+  // Asking is also what lets a stop they made themselves lift once its wait is over
+  return !(await codeJobPauseNow(new Date(), await getCodeJobPause())).paused;
 }
 
 const reply = (id: unknown, body: Record<string, unknown>): LinkAnswer => ({
