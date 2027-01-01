@@ -8,11 +8,14 @@ jest.mock('@/lib/session-store', () => ({
   sessionStore: { createSession: jest.fn(async () => ({ sessionId: `orb_sess_v2_${'a'.repeat(64)}`, expiresAt: 123456 })) },
 }));
 jest.mock('@/lib/db', () => ({
-  prisma: { user: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn() } },
+  prisma: { user: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn() }, $queryRaw: jest.fn().mockResolvedValue([]), $executeRaw: jest.fn(), $transaction: jest.fn() },
 }));
 
 describe('/api/auth/login', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (prisma.$transaction as jest.Mock).mockImplementation((work) => work(prisma));
+  });
 
   it('returns only the opaque v2 session contract', async () => {
     const user = { id: '1', uuid: 'user-123', email: 'test@example.com', name: 'Custom Name' };
