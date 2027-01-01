@@ -5,7 +5,16 @@ const mockApprove = jest.fn();
 const mockOpen = jest.fn();
 const mockWork = jest.fn<Promise<boolean>, unknown[]>(async () => true);
 const mockRedeem = jest.fn();
-jest.mock('@/lib/db', () => ({ prisma: { user: { findUnique: jest.fn(async () => ({ email: 'a@example.test' })) } } }));
+const mockPairing = jest.fn();
+const mockStartSignIn = jest.fn();
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    user: { findUnique: jest.fn(async () => ({ email: 'a@example.test' })) },
+    brickDevicePairing: { findUnique: (...args: unknown[]) => mockPairing(...args) },
+  },
+}));
+jest.mock('@/lib/brick-device/limits', () => ({ withinLimits: jest.fn(async () => true) }));
+jest.mock('@/lib/brick-device/fresh-sign-in', () => ({ startSignIn: (...args: unknown[]) => mockStartSignIn(...args) }));
 jest.mock('@/lib/brick-api', () => ({ brickOwner: (...args: unknown[]) => mockOwner(...args) }));
 jest.mock('@/lib/auth-token', () => ({ getSessionId: () => 'session', getSessionData: (...args: unknown[]) => mockSession(...args) }));
 jest.mock('@/lib/brick-device/pairing', () => ({
@@ -23,6 +32,8 @@ jest.mock('@/lib/brick-device/turns', () => ({
 import { NextRequest } from 'next/server';
 import { fromGateway, gatewayRoute, answer } from '@/lib/brick-device/http';
 import { mayLinkDevice } from '@/lib/brick-device/allowed';
+import { digestOf } from '@/lib/brick-device/crypto';
+import { POST as signInStart } from '@/app/api/me/devices/confirm/route';
 import { POST as approve } from '@/app/api/me/devices/pairing/approve/route';
 import { POST as open } from '@/app/api/me/devices/pairing/open/route';
 import { POST as redeem } from '@/app/api/devices/turns/redeem/route';
@@ -144,6 +155,44 @@ describe('who may link', () => {
     expect(mayLinkDevice({ id: 'u1', email: 'a@example.test' })).toBe(true);
     expect(mayLinkDevice({ id: 'u2', email: null })).toBe(true);
     expect(mayLinkDevice({ id: 'u3', email: 'b@example.test' })).toBe(false);
+  });
+});
+
+describe('an account that isn’t a test account', () => {
+  const body = { secret: 's'.repeat(43) };
+  const stale = { authTime: Math.floor(Date.now() / 1000) - 25 * 3600 };
+  const device = { publicKey: 'a sealed device’s key', algorithm: 'PS256' };
+
+  beforeEach(() => {
+    process.env.BRICK_DEVICE_TEST_ACCOUNTS = '';
+    mockSession.mockResolvedValue(stale);
+    mockPairing.mockReset().mockResolvedValue(device);
+    mockStartSignIn.mockReset().mockResolvedValue('https://sign-in.example.test');
+  });
+
+  it('is not sent to sign in while its device’s key is not listed', async () => {
+    process.env.BRICK_DEVICE_SEALED_KEYS = digestOf('another key');
+    const response = await signInStart(request({}, body));
+    expect(response.status).toBe(403);
+    expect(mockStartSignIn).not.toHaveBeenCalled();
+    await open(request({}, body));
+    expect(mockOpen).toHaveBeenCalled();
+  });
+
+  it('signs in again for a listed key', async () => {
+    process.env.BRICK_DEVICE_SEALED_KEYS = digestOf(device.publicKey);
+    const response = await signInStart(request({}, body));
+    expect(await response.json()).toEqual({ url: 'https://sign-in.example.test' });
+    expect(mockPairing).toHaveBeenCalledWith(expect.objectContaining({ where: { secretDigest: digestOf(body.secret) } }));
+    const opened = await open(request({}, body));
+    expect(await opened.json()).toMatchObject({ code: 'sign_in_again' });
+    expect(mockOpen).not.toHaveBeenCalled();
+  });
+
+  it('is refused the sign-in without the link’s secret', async () => {
+    process.env.BRICK_DEVICE_SEALED_KEYS = digestOf(device.publicKey);
+    expect((await signInStart(request({}, {}))).status).toBe(403);
+    expect(mockPairing).not.toHaveBeenCalled();
   });
 });
 

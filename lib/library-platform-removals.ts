@@ -2,7 +2,7 @@ import * as Sentry from '@sentry/nextjs';
 import { artifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
 import { mayManage } from '@/lib/library';
-import { pageHash, shutOut } from '@/lib/library-service';
+import { inLibrary, pageHash, shutOut } from '@/lib/library-service';
 import { ADMIN_KEY } from '@/lib/roles';
 
 /**
@@ -39,7 +39,10 @@ export async function removeForUniverse(
   { files = artifactFiles, now = new Date() }: { files?: { get(key: string): Promise<string> }; now?: Date } = {},
 ): Promise<{ unread: number } | null> {
   const { hashes: contentHashes, unread } = await pagesOf(itemId, files);
-  return prisma.$transaction(async (tx) => {
+  const at = await prisma.libraryItem.findUnique({ where: { id: itemId }, select: { universeId: true } });
+  if (!at) return null;
+  // Under the Library's lock, as every write to it: a copy being added or brought back has either landed or will see this removal
+  return inLibrary(at.universeId, async (tx) => {
     // Locked first: the mark and the withdrawal are written together, as the database asks
     const [copy] = await tx.$queryRaw<{ withdrawn: boolean }[]>`SELECT (withdrawn_at IS NOT NULL) AS withdrawn FROM library_items WHERE id = ${itemId} AND platform_removed_at IS NULL FOR UPDATE`;
     if (!copy) return null;
