@@ -9,7 +9,7 @@ import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
-import { monthOf, personKeyOf } from '@/lib/meter-values';
+import { personKeyOf } from '@/lib/meter-values';
 import { priceCall } from '@/lib/composio-rates';
 import { readComposioBilling } from '@/lib/composio-billing';
 import { truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
@@ -18,7 +18,6 @@ import { answerCodeJobCall, boundAppAnswer, isCodeJobTool, sandboxRefusal, withC
 import { touchesSandbox } from '@/lib/workbench/values';
 import { getGitHubApp } from '@/lib/github/app';
 import { appCallIsPaused } from '@/lib/capability-pause';
-import { noteStopped } from '@/lib/stops/noticed';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
 import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
@@ -372,32 +371,21 @@ async function appIsOn(toolkit: string): Promise<boolean> {
   return (await resolveOnApp(toolkit)) !== null;
 }
 
-/** Why the month's spending stop held a use back (lib/app-use-cap.ts). */
-export type AppStop = 'person' | 'month' | 'not_set';
-
-/**
- * What a person is told when the month's spending stop holds a use back: which limit it was (their own share, the one everyone shares,
- * or one nobody has set), when it comes back, that nothing was asked of the App, and what still works.
- */
-export function appStoppedWords(why: AppStop | 'paused', now: Date = new Date()): string {
-  const still = 'Still working: Apps you connected with your own key, and chat with me.';
-  if (why === 'not_set') return `Apps that Universe pays for aren’t set up yet, so nothing was done. ${still}`;
-  // A Limit of nothing never comes back by itself, so no date is promised
-  if (why === 'paused') return `Apps that Universe pays for are off right now, so nothing was done. ${still}`;
-  const name = (date: Date, options: Intl.DateTimeFormatOptions) => date.toLocaleDateString('en-GB', { ...options, timeZone: 'UTC' });
-  const month = name(now, { month: 'long' });
-  const used = why === 'person' ? `Your App allowance for ${month} is used up.` : `The App allowance everyone shares is used up for ${month}.`;
-  return `${used} It comes back on ${name(monthOf(now).end, { day: 'numeric', month: 'long' })}. Nothing was done. ${still}`;
-}
+/** What a person is told when the month's spending stop holds a use back: plain words, and nothing was asked of the App. */
+export const APP_STOPPED_WORDS = 'Apps are resting right now: the month’s limit for using them has been reached. Nothing was done. Try again later.';
 
 /** What a person is told when the check of the limits could not be made (the books did not answer): not the limit's words, since no limit was reached. Nothing was done; asking again works. */
 export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
 
 /** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
-const heldWords = (stopped: AppStop | 'busy' | 'paused'): string => (stopped === 'busy' ? APP_BUSY_WORDS : appStoppedWords(stopped));
+const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
 
 export type ReadyMadeLinkOutcome =
-  | { status: 'done'; answer: LinkAnswer }
+  /**
+   * `dispatch: 'refused'`: Orbit made this answer itself and nothing went to the App, so the bot server can record the call as not
+   * sent rather than failed (game #2250). Only Orbit's own stops set it; an answer that came from the link never does.
+   */
+  | { status: 'done'; answer: LinkAnswer; dispatch?: 'refused' }
   | { status: 'off' | 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'refused' | 'paused' };
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -416,10 +404,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   const method = typeof input.message.method === 'string' ? input.message.method : '';
   if (!LINK_METHODS.has(method)) return { status: 'refused' };
   // The team paused Apps: a call (a use) is refused before it is counted or sent. Opening a session and listing what an App can do are not uses.
-  if (method === 'tools/call' && (await appCallIsPaused(input.botId, input.callId))) {
-    await noteStopped('apps', input.ownerId);
-    return { status: 'paused' };
-  }
+  if (method === 'tools/call' && (await appCallIsPaused(input.botId, input.callId))) return { status: 'paused' };
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'ready_made' } });
   if (!connection || !connection.providerToolkit) return { status: 'gone' };
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
@@ -462,11 +447,11 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
       });
       return { status: 'done', answer };
     }
-    if (touchesSandbox(params.name, params.arguments)) return { status: 'done', answer: sandboxRefusal(input.message.id) };
+    if (touchesSandbox(params.name, params.arguments)) return { status: 'done', answer: sandboxRefusal(input.message.id), dispatch: 'refused' };
     // An action that is Off for this Brick, alone or anywhere in a batch: nothing of the call runs and nothing is counted
     if (judge) {
       const off = offActions(judge, actionsOfCall(params.name, params.arguments));
-      if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)) };
+      if (off.length > 0) return { status: 'done', answer: refusalAnswer(input.message.id, offWords(off, bot.name, connection.name)), dispatch: 'refused' };
     }
     // A connection that names no account (an App that needs no sign-in, or one made while it needed none): its link runs only the App's
     // own actions, as a use does (see runReadyMade), alone or in a batch, before anything is counted or sent. The link's two look-ups
@@ -475,17 +460,17 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     if (!LINK_LOOKUPS.has(params.name) && route.provider !== 'universe' && !connection.providerAccountId) {
       const named = toolsOfCall(params.name, params.arguments);
       const refused = await notActionsOfApp(toolkit, named.length > 0 ? named : [params.name]);
-      if (refused) return { status: 'done', answer: refusalAnswer(input.message.id, refused) };
+      if (refused) return { status: 'done', answer: refusalAnswer(input.message.id, refused), dispatch: 'refused' };
       // Made while the App needed no sign-in, and the App needs one now: never run with no account (see runReadyMade), the person connects again.
       // Read from the database now, never what this process kept (up to 30 seconds old): a kept "no sign-in" would run it with no account
       if ((await resolveAppNow(toolkit))?.connect !== 'none') {
         await signInNowNeeded(connection);
-        return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS) };
+        return { status: 'done', answer: refusalAnswer(input.message.id, SIGN_IN_NEEDED_WORDS), dispatch: 'refused' };
       }
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
-    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.paused ? 'paused' : written.stopped) };
+    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped), dispatch: 'refused' };
     if (!written.recorded) return { status: 'already_asked' };
   }
   try {
@@ -508,7 +493,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
 }
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
-function stoppedAnswer(id: unknown, why: AppStop | 'busy' | 'paused'): LinkAnswer {
+function stoppedAnswer(id: unknown, why: string): LinkAnswer {
   const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
@@ -608,10 +593,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   // The team paused Apps: nothing is counted or sent
-  if (await appCallIsPaused(input.botId, input.callId)) {
-    await noteStopped('apps', input.ownerId);
-    return { status: 'paused' };
-  }
+  if (await appCallIsPaused(input.botId, input.callId)) return { status: 'paused' };
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'ready_made' } });
   if (!connection || !connection.providerToolkit) return { status: 'gone' };
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
@@ -654,7 +636,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: appStoppedWords(written.paused ? 'paused' : written.stopped), stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {

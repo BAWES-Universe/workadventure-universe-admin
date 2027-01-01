@@ -18,7 +18,13 @@ import { ACCESS_META_KEY, accessCase, accessWords, cleanRepo, connectionKind, RE
  * app (POST /api/ready-made/link), and Orbit runs the tool with the person's own token, which never leaves Orbit.
  */
 
-export type GitHubLinkOutcome = { status: 'done'; answer: LinkAnswer } | { status: 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'refused' };
+export type GitHubLinkOutcome =
+  /**
+   * `dispatch: 'refused'`: Orbit stopped the call before GitHub was asked anything about it, so the bot server can record it as not
+   * sent rather than failed (game #2250). A stop made after GitHub was read (a workflow check) or by the tool itself is not marked.
+   */
+  | { status: 'done'; answer: LinkAnswer; dispatch?: 'refused' }
+  | { status: 'gone' | 'not_owner' | 'already_asked' | 'unavailable' | 'refused' };
 
 const METHODS = new Set(['initialize', 'notifications/initialized', 'tools/list', 'tools/call']);
 
@@ -236,7 +242,7 @@ export async function linkGitHub(
       if (!input.callId) return { status: 'refused' };
       // Off for this Brick: nothing runs, nothing is kept, and the Brick is told so it can say it and offer what it may do
       const verdict = judge!.judge(params.name);
-      if (verdict.setting === 'off') return { status: 'done', answer: refusalAnswer(id, offWords([verdict], bot.name, 'GitHub')) };
+      if (verdict.setting === 'off') return { status: 'done', answer: refusalAnswer(id, offWords([verdict], bot.name, 'GitHub')), dispatch: 'refused' };
       const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
       // The token first: when none can be had (or the owner must sign in again) nothing runs and nothing is kept, so the same call
       // may be asked again once it can work. A key saved for just this repository is used for it, whatever the sign-in's state
@@ -253,10 +259,10 @@ export async function linkGitHub(
           fetchImpl,
         );
         const text = why.card ? why.words : `Universe can no longer read the key the person saved for ${cleanRepo(repo)}, so nothing was sent to GitHub. Tell them in one short line that it has to be saved again, or removed to use their GitHub sign-in.`;
-        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text }], isError: true, ...(why.card ? { _meta: { [ACCESS_META_KEY]: why.card } } : {}) }) };
+        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text }], isError: true, ...(why.card ? { _meta: { [ACCESS_META_KEY]: why.card } } : {}) }), dispatch: 'refused' };
       }
       if (token.status === 'reconnect') {
-        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }) };
+        return { status: 'done', answer: rpc(id, { content: [{ type: 'text', text: 'GitHub needs the owner to sign in again (Apps, GitHub, Reconnect).' }], isError: true }), dispatch: 'refused' };
       }
       if (!(await firstTime({ botId: input.botId, ownerId: input.ownerId, connectionId: input.connectionId, callId: input.callId, tool: params.name }))) {
         return { status: 'already_asked' };

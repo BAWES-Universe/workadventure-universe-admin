@@ -82,6 +82,10 @@ async function run(sql: string, values: unknown[], lockKey?: string, via?: Pool)
   }
 }
 
+// Whether an opening may count its person in Discover (lib/discover-counts): the page is on Discover at that moment.
+const onDiscover = (artifact: string) => `EXISTS (SELECT 1 FROM discover_items i JOIN discover_listings l ON l.item_id = i.id
+  WHERE i.artifact_id = ${artifact} AND i.on_discover AND l.state = 'on_discover' AND l.listed_at IS NOT NULL)`;
+
 // One lock per App version: every quota below is per App version (or narrower), so one key covers them all.
 const lockOf = (artifactId: string, version: number) => `artifact-facts:${artifactId}:${version}`;
 
@@ -152,7 +156,7 @@ export async function recordSave(event: ArtifactEvent, userId: string, occurredA
 }
 
 /** Called after the response. The viewer is always the Orbit account, never a guest identifier or a Brick id. */
-export async function recordFact(event: ArtifactEvent, userId: string | null, occurredAt: number, via?: Pool): Promise<void> {
+export async function recordFact(event: ArtifactEvent, userId: string | null, occurredAt: number, via?: Pool, fromChat = false): Promise<void> {
   if (!('artifactId' in event)) return;
   const at = new Date(occurredAt).toISOString();
   const base = [event.artifactId, event.version, userId, at];
@@ -191,14 +195,15 @@ export async function recordFact(event: ArtifactEvent, userId: string | null, oc
     case 'artifact_opened': {
       const person = event.viewer === 'guest' || event.viewer === 'brick' ? null : userId;
       sweepSometimes();
+      // The receipt can have stored this opening first: it could not know about the chat, so that is filled in here.
       await write(
-        `INSERT INTO artifact_facts (id, action, artifact_id, version, user_id, occurred_at, surface, viewer)
-           SELECT $1::text, 'open', $2::text, $3::int, $4::text, $5::timestamp, $6::text, $7::text
+        `INSERT INTO artifact_facts AS f (id, action, artifact_id, version, user_id, occurred_at, surface, viewer, public_open)
+           SELECT $1::text, 'open', $2::text, $3::int, $4::text, $5::timestamp, $6::text, $7::text, NOT $9::boolean AND ${onDiscover('$2')}
            WHERE (SELECT count(*) FROM artifact_facts
                   WHERE artifact_id = $2 AND version = $3 AND action = 'open'
                     AND occurred_at >= date_trunc('minute', $5::timestamp) AND occurred_at < date_trunc('minute', $5::timestamp) + interval '1 minute') < $8::int
-           ON CONFLICT (id) DO NOTHING`,
-        [event.openingId, event.artifactId, event.version, person, at, event.surface, event.viewer, OPEN_ROWS_PER_MINUTE],
+           ON CONFLICT (id) DO UPDATE SET public_open = EXCLUDED.public_open WHERE f.action = 'open' AND f.public_open IS NULL`,
+        [event.openingId, event.artifactId, event.version, person, at, event.surface, event.viewer, OPEN_ROWS_PER_MINUTE, fromChat],
         lockOf(event.artifactId, event.version), via,
       );
       return;

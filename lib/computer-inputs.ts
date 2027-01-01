@@ -9,7 +9,7 @@ const REMOVE_MS = 30_000;
 /** The whole sweep stops at this time (only what is not tried yet is left, for the next job's end): the end of a job and a bring never wait for a backlog on a machine that does not answer. */
 export const SWEEP_BUDGET_MS = 15_000;
 
-const LEFT = ['pending', 'copying', 'copied', 'failed'];
+const LEFT = ['pending', 'copying', 'copied', 'failed', 'removing', 'dropped'];
 
 /**
  * A database step held to the time that is left: its answer if it comes in time, else nothing (a step that fails or does not answer in time is "not done", never an answer). The step is given as a function and only

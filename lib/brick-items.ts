@@ -414,31 +414,6 @@ export async function holdOwnBrick(tx: Tx, botId: string, ownerId: string): Prom
   return found.length === 1;
 }
 
-export const slowerCheckSchema = z.object({
-  action: z.literal('slowHeld'),
-  waitId: z.string().datetime(),
-  minutes: z.union([z.literal(480), z.literal(720), z.literal(1440)]),
-}).strict();
-
-/** Change only the interval following this wait. The delivery, next check and account-bound Go on stay intact. */
-export async function slowHeldCheck(ownerId: string, botId: string, id: string, input: z.infer<typeof slowerCheckSchema>, now = new Date()): Promise<{ ok: true; item: ItemView } | Refused> {
-  const limits = await getBrickLimits();
-  return prisma.$transaction(async (tx): Promise<{ ok: true; item: ItemView } | Refused> => {
-    if (!(await holdOwnBrick(tx, botId, ownerId))) return { ok: false, status: 404, error: 'Brick not found' };
-    const row = await lockedItem(tx, { id, ownerId, botId });
-    if (!row || row.state === 'deleted') return { ok: false, status: 404, error: 'Not found' };
-    const cadence = readCadence(row.cadence);
-    if (row.state !== 'on' || row.kind !== 'watch' || row.heldSince?.toISOString() !== input.waitId ||
-        !row.nextDueAt || row.nextDueAt <= now || row.heldNoUsage || cadence?.type !== 'every' || input.minutes <= cadence.minutes) {
-      return { ok: false, status: 409, code: 'wrong_state', error: 'This check can no longer be slowed from this message' };
-    }
-    const next = { type: 'every' as const, minutes: input.minutes };
-    const problem = cadenceProblem('watch', next, row.timeZone, now, limits.shortestRepeat, row.waitingFor);
-    if (problem) return problem;
-    return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id }, data: { cadence: next } })) };
-  });
-}
-
 /** Gives the checks a goal set the goal's own change (pause, resume, done, delete), in the same transaction. */
 async function moveChecks(tx: Tx, goalId: string, from: ItemState[], data: Prisma.BrickItemUpdateManyMutationInput, now: Date, recompute: boolean, onlyPausedBy?: string[]) {
   const checks = await tx.brickItem.findMany({ where: { parentId: goalId, state: { in: from }, ...(onlyPausedBy ? { pausedBy: { in: onlyPausedBy } } : {}) } });
@@ -930,6 +905,7 @@ const NO_USAGE = 'Your account has no Universe AI usage right now';
 const NO_SENDER = 'Waiting for a bot server that can send it';
 const NO_ROOM = 'There was no room in the usage for goals and tasks';
 const NO_HOURS = 'It was outside the hours of the check';
+const TIMED_OUT = 'It did not finish in time';
 
 /** Outside a check's hours: the `failureNoticeAt` that has the retry rule (`retry` ms after it) hand the notice out when they next begin. */
 function noticeWaits(cadence: Cadence | null, timeZone: string, now: Date, retry: number): Date | null {
@@ -1425,18 +1401,21 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           if (!run.manual && !run.itemReminder && readCadence(item.cadence)?.type === 'once') await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now } });
           return null;
         }
+        // An explicit refusal after a successful call ends this occurrence. A delivery only needs reporting, so it can still be recovered.
+        const refused = !run.deliveredEventId && (run.error === TIMED_OUT || run.error === NO_ROOM || run.error === NO_USAGE);
         // Handing it out again would do the work again: a check that keeps to hours is not started outside them (the next one in hours
         // covers the gap). One the owner asked for, an item reminder, and one whose message already went out (it only needs closing) go on.
         const hours = readCadence(item.cadence);
-        if (hours && hasHours(hours) && run.attempts < MAX_TRIES && !run.manual && !run.itemReminder && !run.deliveredEventId && !withinHours(hours, item.timeZone, now)) {
+        if (!refused && hours && hasHours(hours) && run.attempts < MAX_TRIES && !run.manual && !run.itemReminder && !run.deliveredEventId && !withinHours(hours, item.timeZone, now)) {
           await keepCarried(tx, run, run.item);
           // Why it was put down is kept: the next check takes it back as this same run, so a message it may have sent is never said twice
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_HOURS, finishedAt: now } });
           return null;
         }
-        if (run.attempts >= MAX_TRIES) {
+        if (refused || run.attempts >= MAX_TRIES) {
+          const error = (refused && run.error) || TIMED_OUT;
           await keepCarried(tx, run, run.item);
-          await tx.brickItemRun.update({ where: { id }, data: { state: 'failed', error: 'It did not finish in time', finishedAt: now } });
+          await tx.brickItemRun.update({ where: { id }, data: { state: 'failed', error, finishedAt: now } });
           // An unspent reminder stays due for a fresh claim. It cannot finish a check or change its cadence.
           if (run.itemReminder) return null;
           // Given up with no report, so no report can say "tell the person": the notice goes out with this call (and again until it is
@@ -1448,7 +1427,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           await tx.brickItem.update({ where: { id: run.itemId }, data: { failuresInRow: { increment: 1 }, lastRunAt: now, ...(tell ? { tellRunId: id, failureNoticeAt: later ?? now } : {}), ...(!run.manual && endsOnFailure(item) ? endedOneOff(now) : {}) } });
           if (!tell || later) return null;
           const owner = await tx.user.findUnique({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
-          return owner ? ({ notice: { runId: id, itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, error: 'It did not finish in time' } } satisfies { notice: FailedNotice }) : null;
+          return owner ? ({ notice: { runId: id, itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, error } } satisfies { notice: FailedNotice }) : null;
         }
         // Who pays may have changed since it was first handed out (the own key went Down). One not yet said asks the model again, so
         // it is checked like a new one; one already said is only reported, and is handed out as it is.
@@ -1478,7 +1457,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           // Once a run has used Universe AI it stays counted, whoever pays for a later try
           universeAi = universeAi || onUniverse;
         }
-        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease, universeAi, universeAttempt }, include: RUN_INCLUDE });
+        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease, universeAi, universeAttempt, error: null }, include: RUN_INCLUDE });
       });
       if (again && 'notice' in again) failed.push(again.notice);
       else if (again) out.push(claimedOf(again));
@@ -1965,8 +1944,11 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
   if (run.attempts !== attempt) return { ok: false, reason: 'stale' };
   // Past its lease (the longest-run setting) a try has given the run up: it takes no new outside step, whether or not another try has
   // been handed the run yet. Its report is still taken while it is the latest try, so what it already did is on record, never done twice.
-  if (run.leaseUntil <= now) return { ok: false, reason: 'expired' };
   const { item } = run;
+  if (run.leaseUntil <= now) {
+    if (!run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) await refuseStartedRun(prisma, runId, attempt, item, TIMED_OUT, now);
+    return { ok: false, reason: 'expired' };
+  }
   // A run the owner asked for on an item they paused themselves may go on: they asked for it. Any other pause stops it, as does a change.
   if (item.state === 'paused' && !(run.manual && manualMayRun(item))) return { ok: false, reason: 'paused' };
   if (item.state === 'done' && !run.itemReminder) return { ok: false, reason: 'done' };
@@ -1990,6 +1972,24 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
 /** How soon an item whose run could not be admitted late is looked at again. */
 const LATE_ADMISSION_RETRY = 5 * MINUTE;
 
+/**
+ * A worker refused another step stops without reporting. If a call already succeeded, replay would run and count it again.
+ * Keep the refusal on this try for the usual failure and notice handling at the next poll. A late report or delivery still wins.
+ * An outage without a refusal, or a refusal before any successful step, keeps the usual retry.
+ */
+async function refuseStartedRun(tx: Tx, runId: string, attempt: number, item: Pick<ItemRow, 'botId' | 'ownerId'>, error: typeof TIMED_OUT | typeof NO_ROOM | typeof NO_USAGE, now: Date) {
+  const started = await tx.botsAiUsage.findFirst({
+    where: { brickRunId: runId, botId: item.botId, talkedPersonId: item.ownerId, channel: 'task', error: false, greeting: false, imageRead: false },
+    select: { id: true },
+  });
+  if (!started) return false;
+  const result = await tx.brickItemRun.updateMany({
+    where: { id: runId, attempts: attempt, state: 'claimed', error: null, deliveredEventId: null },
+    data: { error, ...(error === TIMED_OUT ? {} : { leaseUntil: now }) },
+  });
+  return result.count > 0;
+}
+
 /** The checks a claim makes for a run on Universe AI, for a try handed out as running on its owner's own key: taken on, or dropped. */
 async function admitOnUniverse(runId: string, attempt: number, item: { id: string; ownerId: string }, now: Date): Promise<RunCheck> {
   const [limits, universe] = await Promise.all([getBrickLimits(), getUniverseAiReplyLimits()]);
@@ -2004,7 +2004,10 @@ async function admitOnUniverse(runId: string, attempt: number, item: { id: strin
     // Looked at again under the lock: it may have been handed out again, or its item changed, while this waited
     if (run.attempts !== attempt) return { ok: false as const, reason: 'stale' as const };
     // The locks may have taken a while: the lease is measured against the time it is now
-    if (run.leaseUntil.getTime() <= now.getTime() + (Date.now() - asked)) return { ok: false as const, reason: 'expired' as const };
+    if (run.leaseUntil.getTime() <= now.getTime() + (Date.now() - asked)) {
+      await refuseStartedRun(tx, runId, attempt, locked, TIMED_OUT, now);
+      return { ok: false as const, reason: 'expired' as const };
+    }
     if (locked.revision !== run.revision) return { ok: false as const, reason: 'changed' as const };
     if (locked.recordsClearedAt && run.claimedAt <= locked.recordsClearedAt) return { ok: false as const, reason: 'changed' as const };
     // Sent while this waited (the delivery takes the item's lock too): it is only reported now, never dropped
@@ -2017,7 +2020,9 @@ async function admitOnUniverse(runId: string, attempt: number, item: { id: strin
       await windowStart(`ua:person:${item.ownerId}`, settings.windowHours, now, tx);
       return { ok: true as const };
     }
-    await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'dropped', error: !room.ok && room.noUsage ? NO_USAGE : NO_ROOM, finishedAt: now } });
+    const error = !room.ok && room.noUsage ? NO_USAGE : NO_ROOM;
+    if (await refuseStartedRun(tx, runId, attempt, locked, error, now)) return { ok: false as const, reason: 'no_room' as const };
+    await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'dropped', error, finishedAt: now } });
     // Its item comes up again shortly, and the claim then holds it and says why, as for any other. A run someone asked for was extra.
     if (!run.manual && locked.state === 'on') {
       const later = locked.nextDueAt && locked.nextDueAt > now ? locked.nextDueAt : null;
@@ -2243,7 +2248,8 @@ export async function markTold(runId: string, eventId?: string): Promise<{ ok: t
   if (!run) return { ok: false, status: 404, error: 'Run not found' };
   // Where the message went is kept on the run, apart from `deliveredEventId`: that one is what the check last said, and a failure is not that.
   // A call that names no message proves no message: the bot server also makes it for a person it could never say this to
-  if (eventId) await prisma.brickItemRun.updateMany({ where: { id: runId, toldEventId: null }, data: { toldEventId: eventId } });
+  // Only a run that failed has anything to tell. It keeps its message even when its row of failures has started over since
+  if (eventId) await prisma.brickItemRun.updateMany({ where: { id: runId, state: 'failed', toldEventId: null }, data: { toldEventId: eventId } });
   // Only the run that was asked to tell, and only while its row of failures is still the item's: a late confirmation from a row that has
   // since started over (a run worked, or the item was reopened) matches nothing and marks nothing
   const { count } = await prisma.brickItem.updateMany({ where: { id: run.itemId, tellRunId: runId, failureTold: false }, data: { failureTold: true, tellRunId: null } });
