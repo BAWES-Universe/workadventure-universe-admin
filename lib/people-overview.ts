@@ -12,6 +12,7 @@ import { usd } from '@/lib/grants-view';
 import { monthOf } from '@/lib/meter-values';
 import { wokaLayersForMany } from '@/lib/woka-avatar';
 import { aloneFor } from '@/lib/people-extra';
+import { idsReached, ruleFacts } from '@/lib/credit-store';
 import { LOT_KEY, type PeopleList, type PeopleTab, type PersonDetail, type PersonRow, type StopKind } from '@/lib/people-overview-view';
 
 /**
@@ -64,8 +65,27 @@ async function recentStops(now: Date): Promise<Map<string, Stop>> {
   return newest;
 }
 
-/** A gift of money to picked people that may not be in their name yet: theirs all the same. */
-const giftsOnTheWay = (now: Date): Prisma.GrantRuleWhereInput => ({ state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }], program: { kind: 'gift', status: 'active' } });
+const RULE = { program: true, recipients: { select: { userId: true } } } as const;
+
+/** Who a gift's rule reaches: the people saved with it, or a changing universe's members now. */
+const reachedBy = (rule: Parameters<typeof ruleFacts>[0]) => idsReached(prisma, ruleFacts(rule));
+
+/** Shared gift money, with who may draw on each pool: by the rule version it was issued under, as spending decides it. */
+async function sharedPools(where: Prisma.CreditLotWhereInput) {
+  const lots = await prisma.creditLot.findMany({ where: { ...where, source: 'gift', subjectKey: { startsWith: 'pool:' } }, select: { id: true, programId: true, ruleVersion: true, amountMicros: true, covers: true, expiresAt: true } });
+  if (!lots.length) return [];
+  const rules = await prisma.grantRule.findMany({ where: { programId: { in: lots.map((lot) => lot.programId ?? '') } }, include: RULE, orderBy: { version: 'desc' } });
+  return Promise.all(
+    lots.map(async (lot) => {
+      const versions = rules.filter((rule) => rule.programId === lot.programId);
+      const issued = versions.find((rule) => rule.version === lot.ruleVersion) ?? versions[0];
+      return { ...lot, people: issued ? await reachedBy(issued) : new Set<string>() };
+    }),
+  );
+}
+
+/** A gift of money that may not be in their name yet: theirs all the same. A universe's members count as picked people do. */
+const giftsOnTheWay = (now: Date): Prisma.GrantRuleWhereInput => ({ state: 'current', recipientType: { in: ['people', 'universe'] }, claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }], program: { kind: 'gift', status: 'active' } });
 
 /** What gift credit may be spent on, as the page says it. */
 const forWords = (covers: string[]) => (covers.includes('computers') ? (covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps');
@@ -73,17 +93,18 @@ const forWordsAr = (covers: string[]) => (covers.includes('computers') ? (covers
 
 /** Everyone with extra running now, and until when: extra usage a super admin gave, or gift credit not used up. */
 async function withExtra(now: Date): Promise<Map<string, Date>> {
-  const [grants, lots, counted, gifts] = await Promise.all([
+  const [grants, lots, counted, gifts, pools] = await Promise.all([
     prisma.meterGrant.findMany({ where: { startsAt: { lte: now }, endsAt: { gt: now }, cancelledAt: null }, select: { personId: true, endsAt: true } }),
     prisma.creditLot.findMany({ where: { source: 'gift', personId: { not: null }, startsAt: { lte: now }, expiresAt: { gt: now } }, select: { id: true, personId: true, amountMicros: true, expiresAt: true } }),
     peopleWithExtras(now),
     // Not in their name yet when they haven't used anything since it was given
-    prisma.grantRule.findMany({ where: giftsOnTheWay(now), select: { programId: true, lotExpiresAt: true, recipients: { select: { userId: true } } } }),
+    prisma.grantRule.findMany({ where: giftsOnTheWay(now), include: RULE }),
+    sharedPools({ startsAt: { lte: now }, expiresAt: { gt: now } }),
   ]);
   // Gift money all spent is no longer extra, and a gift already in someone's name is judged by what is left of it there
   const [spent, arrived] = await Promise.all([
-    lots.length ? prisma.creditAllocation.groupBy({ by: ['lotId'], where: { lotId: { in: lots.map((lot) => lot.id) }, state: 'settled' }, _sum: { settledMicros: true } }) : [],
-    gifts.length ? prisma.creditLot.findMany({ where: { programId: { in: gifts.map((gift) => gift.programId) }, personId: { not: null } }, select: { programId: true, personId: true } }) : [],
+    lots.length || pools.length ? prisma.creditAllocation.groupBy({ by: ['lotId'], where: { lotId: { in: [...lots, ...pools].map((lot) => lot.id) }, state: 'settled' }, _sum: { settledMicros: true } }) : [],
+    gifts.length ? prisma.creditLot.findMany({ where: { programId: { in: gifts.map((gift) => gift.programId) } }, select: { programId: true, personId: true } }) : [],
   ]);
   const used = new Map(spent.map((row) => [row.lotId, row._sum.settledMicros ?? BigInt(0)]));
   const inName = new Set(arrived.map((lot) => `${lot.programId}:${lot.personId}`));
@@ -94,7 +115,13 @@ async function withExtra(now: Date): Promise<Map<string, Date>> {
   };
   for (const grant of [...grants, ...counted]) add(grant.personId, grant.endsAt);
   for (const lot of lots) if ((used.get(lot.id) ?? BigInt(0)) < lot.amountMicros) add(lot.personId as string, lot.expiresAt as Date);
-  for (const gift of gifts) for (const recipient of gift.recipients) if (!inName.has(`${gift.programId}:${recipient.userId}`)) add(recipient.userId, gift.lotExpiresAt as Date);
+  for (const pool of pools) if ((used.get(pool.id) ?? BigInt(0)) < pool.amountMicros) for (const personId of pool.people) add(personId, pool.expiresAt as Date);
+  for (const gift of gifts) {
+    // A shared gift that has started is judged by its pool, above; a full group takes nobody new
+    const held = arrived.filter((lot) => lot.programId === gift.programId);
+    if (held.some((lot) => lot.personId === null) || (gift.joinerCap !== null && held.length >= gift.joinerCap)) continue;
+    for (const personId of await reachedBy(gift)) if (!inName.has(`${gift.programId}:${personId}`)) add(personId, gift.lotExpiresAt as Date);
+  }
   return until;
 }
 
@@ -151,15 +178,20 @@ const share = (used: number, limit: number | null | undefined) => (limit === nul
 
 /** Every extra a person was ever given, newest end first: extra usage, extras on a counted limit and gifts of money. */
 async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['given']> {
-  const [grants, counted, lots, mine, coming] = await Promise.all([
+  const [grants, counted, lots, mine, open, pools] = await Promise.all([
     prisma.meterGrant.findMany({ where: { personId, cancelledAt: null }, select: { multiplier: true, noLimit: true, endsAt: true } }),
     prisma.limitExtra.findMany({ where: { personId }, select: { grantKey: true, what: true, amount: true, endsAt: true, endedAt: true } }),
     prisma.creditLot.findMany({ where: { personId, source: 'gift' }, select: { id: true, programId: true, amountMicros: true, covers: true, expiresAt: true } }),
     // The gifts made from this page, which can be ended here
     prisma.grantProgram.findMany({ where: aloneFor(personId), select: { id: true } }),
-    prisma.grantRule.findMany({ where: { ...giftsOnTheWay(now), recipients: { some: { userId: personId } } }, select: { programId: true, amount: true, covers: true, share: true, lotExpiresAt: true } }),
+    prisma.grantRule.findMany({ where: giftsOnTheWay(now), include: RULE }),
+    sharedPools({}),
   ]);
-  const arrived = new Set(lots.map((lot) => lot.programId));
+  // The gifts on their way that reach this person, unless the group they would join is full
+  const holders = open.length ? await prisma.creditLot.findMany({ where: { programId: { in: open.map((gift) => gift.programId) }, personId: { not: null } }, select: { programId: true } }) : [];
+  const reaching = await Promise.all(open.map(async (gift) => (await reachedBy(gift)).has(personId) && (gift.joinerCap === null || holders.filter((lot) => lot.programId === gift.programId).length < gift.joinerCap)));
+  const coming = open.filter((_, index) => reaching[index]);
+  const arrived = new Set([...lots, ...pools].map((lot) => lot.programId));
   const fromHere = new Set(mine.map((program) => program.id));
   const rows: { words: string; wordsAr: string; until: Date | null; endKey?: string }[] = [
     ...grants.map((grant) => ({ words: grant.noLimit ? 'No limit on usage' : `${grant.multiplier}× usage`, wordsAr: grant.noLimit ? 'استخدام بلا حدّ' : `الاستخدام × ${grant.multiplier}`, until: grant.endsAt })),
@@ -171,6 +203,14 @@ async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['g
       until: lot.expiresAt,
       ...(lot.programId && fromHere.has(lot.programId) && (!lot.expiresAt || lot.expiresAt > now) && { endKey: `${LOT_KEY}${lot.id}` }),
     })),
+    // Shared gift money they may draw on. It isn't theirs alone, so it is ended where it was made
+    ...pools
+      .filter((pool) => pool.people.has(personId))
+      .map((pool) => ({
+        words: `${usd(Number(pool.amountMicros))} for ${forWords(pool.covers)}${pool.people.size > 1 ? ', shared with others' : ''}`,
+        wordsAr: `${usd(Number(pool.amountMicros))} ${forWordsAr(pool.covers)}${pool.people.size > 1 ? '، مشترك مع آخرين' : ''}`,
+        until: pool.expiresAt,
+      })),
     // Counted by the list above, so said here too. Nothing is in their name to end yet
     ...coming
       .filter((gift) => !arrived.has(gift.programId))

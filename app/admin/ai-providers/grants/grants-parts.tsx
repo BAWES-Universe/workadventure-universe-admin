@@ -29,8 +29,9 @@ export const Words = ({ parts }: { parts: Seg[] }) => (
 );
 
 /** The preview before saving: who gets what, the most credit issued, what it can cost us. Three numbers, never one. */
-export function Preview({ request, preview, loading }: { request: PreviewRequest; preview: PreviewView | null; loading: boolean }) {
-  const rows = preview?.problem ? [['Who gets what', [preview.problem]] as [string, Seg[]]] : previewRows(request, preview?.numbers ?? null);
+export function Preview({ request, preview, loading, ar = false }: { request: PreviewRequest; preview: PreviewView | null; loading: boolean; ar?: boolean }) {
+  // The server's own line is English, so an Arabic page says only that it couldn't work it out
+  const rows = preview?.problem ? [[ar ? 'من يحصل على ماذا' : 'Who gets what', [ar ? 'تعذّر حساب المعاينة.' : preview.problem]] as [string, Seg[]]] : previewRows(request, preview?.numbers ?? null, ar);
   return (
     <div className="grid gap-0 overflow-hidden rounded-xl bg-foreground/[.04]" data-testid="grants-preview" aria-busy={loading}>
       {rows.map(([label, text], index) => (
