@@ -114,7 +114,8 @@ export function DownloadPill({ title, markdown, hasTables }: { title: string; ma
   }
 
   return (
-    <div ref={box} className="relative">
+    /* Not positioned: the menu and the note hang from the corner row, so a narrow phone cannot cut them off */
+    <div ref={box}>
       {open ? (
         <div role="menu" aria-label="Download" onKeyDown={menuKey} data-testid="downloadMenu" className="absolute bottom-full right-0 mb-2 w-[250px] overflow-hidden rounded-xl border border-white/15 bg-[#1f1b2e] shadow-[0_10px_30px_rgba(0,0,0,.5)]">
           <button type="button" role="menuitem" tabIndex={-1} ref={(el) => { items.current[0] = el; }} data-testid="downloadMarkdown" onClick={() => void download('markdown')} className="block w-full border-b border-white/10 px-3.5 py-2.5 text-left hover:bg-white/8">
