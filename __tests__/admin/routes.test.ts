@@ -5,7 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import { ROUTES, backPath, isRootRoute, resolveRoute } from '@/app/admin/config/routes';
-import { DESTINATIONS, NAV_ITEMS } from '@/app/admin/config/navigation';
+import { DESTINATIONS, NAV_ITEMS, getNavSections } from '@/app/admin/config/navigation';
 
 const ADMIN_DIR = path.join(process.cwd(), 'app', 'admin');
 const INVENTORY = path.join(process.cwd(), 'docs', 'orbit-workflow-inventory.md');
@@ -100,5 +100,18 @@ describe('every Orbit page has a back path', () => {
   it('sends an unknown page back to its nearest known ancestor', () => {
     expect(resolveRoute('/admin/bots/bot-2/something-new').parent).toBe('/admin/bots/bot-2');
     expect(resolveRoute('/admin/nowhere').parent).toBe('/admin');
+  });
+});
+
+// In the game "Discover" is the gallery of what people made, so Orbit does not call its places that.
+describe('the places are not called Discover', () => {
+  it('names their menu section Space', () => {
+    const section = getNavSections({ name: 'Sara', email: null, isSuperAdmin: false }).find((s) => s.key === 'discover');
+    expect(section?.label).toBe('Space');
+  });
+
+  it('titles their pages by what they list', () => {
+    const titles = ['universes', 'worlds', 'rooms'].map((kind) => resolveRoute(`/admin/discover/${kind}`)?.title);
+    expect(titles).toEqual(['Universes', 'Worlds', 'Rooms']);
   });
 });
