@@ -28,11 +28,13 @@ export interface DeviceList {
   bricks: { id: string; name: string; description: string | null; look: string | null; enabled: boolean }[];
   /** Whether this account may link a device at all (see allowed.ts). */
   canLink: boolean;
+  /** Disconnected devices that had apps and haven't said they erased them. */
+  erasing: { id: string; name: string }[];
 }
 
 export async function listDevices(user: { id: string; email: string | null }, now: Date = new Date()): Promise<DeviceList> {
   await keepLastSeenToTheDay(now);
-  const [devices, bricks] = await Promise.all([
+  const [devices, bricks, gone] = await Promise.all([
     prisma.brickDevice.findMany({
       where: { ownerId: user.id, revokedAt: null },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
@@ -43,6 +45,8 @@ export async function listDevices(user: { id: string; email: string | null }, no
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       select: { id: true, name: true, description: true, characterTextureId: true, enabled: true },
     }),
+    // A device whose list of apps ever changed has had one
+    prisma.brickDevice.findMany({ where: { ownerId: user.id, revokedAt: { not: null }, appsRev: { gt: 0 } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, name: true, revokedAt: true, appsWipedAt: true } }),
   ]);
   return {
     devices: devices.map((device) => ({
@@ -56,6 +60,7 @@ export async function listDevices(user: { id: string; email: string | null }, no
     })),
     bricks: bricks.map(({ characterTextureId, ...brick }) => ({ ...brick, look: characterTextureId })),
     canLink: mayLinkDevice(user),
+    erasing: gone.filter((device) => !device.appsWipedAt || device.appsWipedAt < device.revokedAt!).map(({ id, name }) => ({ id, name })),
   };
 }
 
