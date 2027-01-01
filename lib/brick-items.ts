@@ -12,6 +12,7 @@ import { noModelWorks } from '@/lib/ai-key-model-list';
 import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
 import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
+import { extraFor } from '@/lib/limit-extras';
 import { windowStart } from '@/lib/reply-limits';
 import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
@@ -401,7 +402,6 @@ export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
   return (await tx.brickItem.findUnique({ where: { id: goalId }, select: { state: true } }))?.state === 'on';
 }
 
-/** Whatever changes an item's state or time ends a wait for usage: nothing is held or owed any more, and a new wait starts from nothing. */
 /**
  * Whether a wait that is owed may be said now. A check that keeps to hours is not spoken about outside them. Having no usage at all is the
  * exception in the daytime: a check whose hours all fall at night, when nothing is sent, could otherwise never say it.
@@ -412,16 +412,12 @@ function maySayWait(cadence: Cadence | null, timeZone: string, noUsage: boolean,
   return noUsage && hour >= 9 && hour < 22;
 }
 
+/** Whatever changes an item's state or time ends a wait for usage: nothing is held or owed any more, and a new wait starts from nothing. */
 const NOT_HELD = { heldSince: null, heldToldAt: null, heldNoticeAt: null, heldNoUsage: false } as const;
 
 /**
- * A goal that runs whenever usage is back and then has to wait again is the same news: its person was told, and is not told again until
- * it has gone this long without waiting (a technical limit on repeated messages).
- */
-const QUIET_AFTER_WAIT_MS = 24 * 60 * 60 * 1000;
-
-/**
- * A wait that ends because the check goes on: nothing is held or owed, and when they were told of it is kept, counted from now.
+ * A wait that ends because the check goes on: nothing is held or owed, and that they were told of it is kept, dated from now. It is the
+ * same news until a run of the check says something to them (`finishRun`), so a run that only waits again adds no message.
  * Having no usage at all is other news than a share that is used up, so that one is not kept.
  */
 const waitOver = (item: { heldSince: Date | null; heldToldAt: Date | null; heldNoUsage: boolean }, now: Date) => ({
@@ -864,15 +860,17 @@ export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: t
  */
 export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings, ownRunId = ''): Promise<GoalsRoom> {
   // A caller inside a transaction passes it, and the settings it has already read, so nothing here takes another connection from the pool
-  const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([
+  const [{ signedIn, windowHours }, { goalsShare }, extra, more] = await Promise.all([
     settings ?? getUniverseAiReplyLimits(),
     settings ?? getBrickLimits(),
     runningExtra(ownerId, now, db),
+    extraFor(ownerId, 'replies', now, db),
   ]);
   // Extra usage a super admin gave (game #1999) raises the person's window while it runs, a multiple of the usual or no limit, so goals and
   // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held
   if (extra?.noLimit) return { ok: true };
-  const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1);
+  // Replies given from the People page are in the window too, as the replies check counts them
+  const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1) + more;
   // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
   if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true, whole: true };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
@@ -994,6 +992,8 @@ export interface ClaimedRun {
   history: CheckHistory | null;
   /** An extra delivery at the time picked for an item. No App reads or model work. */
   itemReminder: boolean;
+  /** Steps this check may take (the super admin's limit); a bot server from before it takes its own 8. */
+  maxRounds?: number;
 }
 
 const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } }>): ClaimedRun => {
@@ -1488,15 +1488,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             const noUsage = !!room.noUsage;
             // A wait that turned from "used up" (which named a time) to "none", or back, is a new one: what was said no longer holds
             const turned = (item.heldSince !== null || item.heldToldAt !== null) && item.heldNoUsage !== noUsage;
-            // Told of an earlier wait, and a long enough while without one since: this one is news again
-            const newsAgain = item.heldSince === null && item.heldToldAt !== null && now.getTime() - item.heldToldAt.getTime() >= QUIET_AFTER_WAIT_MS;
-            const fresh = turned || newsAgain;
             const since = turned ? now : (item.heldSince ?? now);
-            const toldAt = fresh ? null : item.heldToldAt;
-            const noticeAt = fresh ? null : item.heldNoticeAt;
+            const toldAt = turned ? null : item.heldToldAt;
+            const noticeAt = turned ? null : item.heldNoticeAt;
             // Words for "none" need a bot server that has them: until one asks, the notice stays owed
             const owed = (!noUsage || accepts.noUsageNotice) && toldAt === null && (noticeAt === null || noticeAt.getTime() <= now.getTime() - noticeRetry);
-            await tx.brickItem.update({ where: { id }, data: { nextDueAt: resumesAt, heldSince: since, heldNoUsage: noUsage, ...(fresh ? { heldToldAt: null, heldNoticeAt: null } : {}), ...(owed ? { heldNoticeAt: now } : {}) } });
+            await tx.brickItem.update({ where: { id }, data: { nextDueAt: resumesAt, heldSince: since, heldNoUsage: noUsage, ...(turned ? { heldToldAt: null, heldNoticeAt: null } : {}), ...(owed ? { heldNoticeAt: now } : {}) } });
             if (owed) {
               const owner = await tx.user.findUniqueOrThrow({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
               notice = { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: resumesAt.toISOString(), waitId: since.toISOString(), ...(room.noUsage ? { noUsage: true as const } : {}) };
@@ -1668,7 +1665,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       for (const run of checks) run.history = null;
     }
   }
-  return { runs: out, held, failed };
+  return { runs: out.map((run) => ({ ...run, maxRounds: limits.checkRounds })), held, failed };
 }
 
 export const runReportSchema = z
@@ -1904,6 +1901,10 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       }
       lookedAgain = over ? (readDeliveredReport(said!.deliveredReport)?.result ?? null) : null;
     }
+    // This run said something to them since they were told of a wait: the next wait is news again. Not while a newer wait is under way,
+    // and not from a run taken before they were told
+    const saidSomething = report.state === 'done' && (report.outcome === 'spoke' || askPerson !== null || run.deliveredEventId !== null);
+    if (saidSomething && item.heldSince === null && item.heldToldAt && run.claimedAt >= item.heldToldAt) data.heldToldAt = null;
     if (oneOffSent || watchSpoke || lookedAgain !== null) {
       // A look that found nothing says nothing of its own: what the watch last said stays
       Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: lookedAgain ?? report.result ?? item.result, ...NOT_HELD, revision: { increment: 1 } });

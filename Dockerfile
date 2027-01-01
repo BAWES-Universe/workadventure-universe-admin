@@ -87,8 +87,6 @@ COPY --from=builder /app/prisma.config.ts ./prisma.config.ts
 RUN DATABASE_URL="postgresql://build:check@localhost:5432/none" node node_modules/prisma/build/index.js --version
 # Copy lib directory (needed for seed script imports)
 COPY --from=builder /app/lib ./lib
-# This image has no fonts: a cover Orbit writes itself takes its letters from here
-ENV FONTCONFIG_FILE=/app/lib/fonts/fonts.conf
 # Copy config directory (needed for woka.json and companions.json validation)
 COPY --from=builder /app/config ./config
 # Copy built application

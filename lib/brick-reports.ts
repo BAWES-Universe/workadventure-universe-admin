@@ -1,9 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Prisma } from '@prisma/client';
-import { reportTool, reasonsFor, versionAtLeast, partOfTool, VERSION, EVENT_KEY, onlyFailed } from './report-codes';
-export { onlyFailed };
-import { rate, type Fact, type Level, type LevelReport, type LevelWhy, type Rated } from './report-level';
-import { type AiFacts, type ReplyFacts, type ReportFacts, type RunFacts } from './report-facts';
+import { reportTool, reasonsFor, VERSION, EVENT_KEY } from './report-codes';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAppKey } from '@/lib/provider-apps/key';
@@ -41,14 +38,10 @@ export type ReportArea = (typeof REPORT_AREAS)[number];
 export const REPORT_EFFECTS = ['stopped', 'slowed', 'idea'] as const;
 export type ReportEffect = (typeof REPORT_EFFECTS)[number];
 /** The inbox's tabs. */
-export const REPORT_TABS = ['new', 'working', 'closed'] as const;
-export type ReportTab = (typeof REPORT_TABS)[number];
-/**
- * Where a problem stands. New and Working on are open; a fix whose release is not out yet waits under Working on. The rest are the ways it
- * closes: fixed, ignored until it gets worse, not planned, not a problem (it works as meant), grouped into another, or quiet for 30 days.
- */
-export type ReportState = 'new' | 'working' | 'fixed' | 'ignored' | 'not_planned' | 'not_a_problem' | 'same_as' | 'quiet';
-export type FixKind = 'game' | 'orbit' | 'setting';
+export const REPORT_STATES = ['new', 'working', 'fixed'] as const;
+export type ReportTab = (typeof REPORT_STATES)[number];
+/** Where a problem stands: a tab, or closed as not a problem (it works as meant), which is listed under Fixed with its own badge. */
+export type ReportState = ReportTab | 'not_a_problem';
 
 export const TITLE_MAX = 80;
 /** A person's own words on a note. */
@@ -248,23 +241,6 @@ export interface NoteInput {
 export interface NoteContext {
   ownKey?: boolean;
   gameVersion?: string;
-  model?: string;
-  /** Counts of a reply cut off at its length limit. */
-  reply?: ReplyFacts;
-  ai?: AiFacts;
-  run?: RunFacts;
-}
-
-/**
- * The context as it is kept. On an owner's own key a model id can be a private name (their own server, a trained copy), so it is kept
- * only when Universe runs that model itself; otherwise nothing of it is stored. On Universe AI it is the server's own setting.
- */
-async function keptContext(context: NoteContext | null | undefined): Promise<NoteContext | null> {
-  if (!context) return null;
-  const { model, ...rest } = context;
-  if (!model || context.ownKey === false) return context;
-  const known = await prisma.botsAiProvider.findFirst({ where: { ownerId: null, model }, select: { providerId: true } });
-  return known ? context : rest;
 }
 
 /** The note as it was kept: what the chat shows under "What was sent". */
@@ -283,27 +259,6 @@ export type NoteOutcome =
   | { sent: false; reason: 'limit' | 'unknown_brick' };
 
 /** A one-way hash of who was in the chat, marked only `g:` for a guest or `p:` for someone signed in: guests count less, since a guest id is cheap to change. */
-/** Every change to a problem's state or grouping is made under this one lock. There are few: a Brick sends at most a few notes a day. */
-export const lockProblems = (tx: Prisma.TransactionClient) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('brick-report-problems', 0))`;
-
-/** Orbit's own release, on a production build ("v0.5.10"); null elsewhere. */
-export const runningOrbit = (): string | null => {
-  const version = (process.env.RELEASE_VERSION ?? '').split('+')[0];
-  return version.startsWith('v') && VERSION.test(version) ? version : null;
-};
-
-/** The game release that last asked for notices, else the newest one a report named. */
-export async function liveGame(): Promise<string | null> {
-  const seen = await prisma.brickReportGame.findUnique({ where: { id: 'live' }, select: { release: true } });
-  if (seen) return seen.release;
-  const found = await prisma.$queryRaw<{ version: string | null }[]>(Prisma.sql`
-    SELECT DISTINCT context->>'gameVersion' AS version FROM brick_report_notes WHERE taken_back_at IS NULL AND delivered_at IS NOT NULL`);
-  return newestOf(found.map((row) => row.version));
-}
-
-const newestOf = (versions: Array<string | null>) =>
-  versions.reduce<string | null>((best, one) => (one && VERSION.test(one) && !(best && versionAtLeast(best, one)) ? one : best), null);
-
 const personHash = (key: string) => `${key.startsWith('guest:') ? 'g' : 'p'}:${createHash('sha256').update(`brick-report:${key}`).digest('hex').slice(0, 32)}`;
 const keyHash = (key: string) => createHash('sha256').update(`brick-report-take-back:${key}`).digest('hex');
 const dayOf = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -351,12 +306,10 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
   const ownerHash = bot.owner && input.personKey === 'person:' + bot.owner.uuid ? createHash('sha256').update(bot.ownerId).digest('hex') : null;
   if (input.code !== undefined && !reasonsFor(input.operation, input.failure).includes(input.code)) throw new Error('Invalid report code');
   const { operation, appNames } = await checkedOperation(input.operation, bot.ownerId, input.appConnectionId);
-  // The part comes from the tool that ran; the Brick's own guess counts only when none did
-  const area = (partOfTool(operation) as ReportArea | null) ?? input.area;
   const note: SentNote = {
     kind: input.kind,
-    area,
-    title: reportTitle({ area, operation, failure: input.failure }, appNames),
+    area: input.area,
+    title: reportTitle({ area: input.area, operation, failure: input.failure }, appNames),
     operation,
     failure: input.failure,
     retried: input.retried,
@@ -364,14 +317,10 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
   };
   const wordsPreview = cleanReportText(input.draftWords, TEXT_MAX);
 
-  // A fact that makes it High at once comes only from what the server itself knows, never from what a Brick picks. Today that is one:
-    // a page write nobody could confirm
-    const fact: Fact | null = input.context?.run?.unconfirmed || input.code?.endsWith('_unconfirmed') ? 'unsaved' : null;
   const day = dayOf(now);
   const takeBackKey = randomBytes(24).toString('base64url');
-  const stored = await keptContext(input.context);
-  const context = stored ? (stored as Prisma.InputJsonValue) : Prisma.JsonNull;
-  const outcome = await prisma.$transaction(async (tx) => {
+  const context = input.context ? (input.context as Prisma.InputJsonValue) : Prisma.JsonNull;
+  return prisma.$transaction(async (tx) => {
     // One Brick's notes, then one problem, always in that order: two notes of the same Brick never pass the day's count together or
     // keep one reference twice, and two alike notes never start two problems
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-bot:${bot.id}`}, 0))`;
@@ -392,18 +341,9 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     const today = await tx.brickReportNote.count({ where: { botId: bot.id, day } });
     if (today >= NOTES_PER_BRICK_PER_DAY) return { sent: false as const, reason: 'limit' as const };
     const problemKey = { code: input.code ?? '', kind: note.kind, area: note.area, operation: note.operation, failure: note.failure };
-    await lockProblems(tx);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${note.kind}:${note.area}:${note.operation}:${note.failure}`}, 0))`;
     // Delivery, not an attempted send, can reopen a fixed problem.
-    // One failure stays one problem: with a real reason, the same tool and failure join it whatever kind or part the Brick chose
-    const found =
-      (await tx.brickReportProblem.findUnique({ where: { kind_area_operation_failure_code: problemKey }, select: { id: true } })) ??
-      (problemKey.code && note.kind !== 'idea'
-        ? await tx.brickReportProblem.findFirst({
-            where: { code: problemKey.code, operation: note.operation, failure: note.failure, kind: { not: 'idea' } },
-            orderBy: { firstSeenAt: 'asc' },
-            select: { id: true },
-          })
-        : null);
+    const found = await tx.brickReportProblem.findUnique({ where: { kind_area_operation_failure_code: problemKey }, select: { id: true } });
     const problemId = found
       ? found.id
       : (await tx.brickReportProblem.create({ data: { ...problemKey, title: note.title, firstSeenAt: now, lastSeenAt: now }, select: { id: true } })).id;
@@ -423,7 +363,6 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
         title: cutTo(note.title, TITLE_MAX),
         retried: note.retried,
         effect: note.effect,
-        fact,
         context,
         takeBackHash: keyHash(takeBackKey),
         takeBackSealed: encryptApiKey(takeBackKey),
@@ -434,13 +373,7 @@ export async function recordReportNote(input: NoteInput, now: Date = new Date())
     });
     return { sent: true as const, id: row.id, takeBackKey, note, ...(wordsPreview ? { wordsPreview } : {}) };
   });
-  // The bot server writes the same number, so a report can be followed through both logs
-  if (outcome.sent) console.info(`[Brick reports] kept ${referenceOf(outcome.id)}`);
-  return outcome;
 }
-
-/** The number a person sees on their receipt, and an admin opens a report by. */
-export const referenceOf = (id: string) => 'RC-' + createHash('sha256').update(id).digest('hex').slice(0, 8).toUpperCase();
 
 const NOTE_SELECT = {
   id: true,
@@ -479,8 +412,7 @@ async function noteFor(id: string, key: string) {
 async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     // The same lock as a new note of this problem: a note arriving now either sees the problem as it is after this, or holds it open itself
-    await lockProblems(tx);
-    if (row.problemId) await holdOlderRecorders(tx, row.problemId);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;
     // Only a note not taken back yet: a second tap racing the first changes nothing. Withdrawn as lost: only while still unconfirmed, so a
     // receipt confirmed after the lost notes were listed keeps its note
     const taken = await tx.brickReportNote.updateMany({
@@ -492,52 +424,29 @@ async function emptyNote(row: NoteRow, now: Date, onlyUndelivered = false): Prom
     // The case's row too: an older Orbit confirms a receipt without the lock above, and the database then marks its note under this one.
     // Taken before the case is read, so that note is counted below instead of the case going back to Fixed over it
     await tx.$queryRaw`SELECT 1 FROM "brick_report_problems" WHERE "id" = ${row.problemId} FOR NO KEY UPDATE`;
-    const own = await tx.brickReportProblem.findUnique({ where: { id: row.problemId }, select: { sameAsId: true } });
-    if (!own) return true;
-    // A problem grouped into another counts there: that one holds the state, and both hold the reports
-    const root = own.sameAsId ?? row.problemId;
-    const members = { OR: [{ id: root }, { sameAsId: root }] };
-    const live = await tx.brickReportNote.findMany({ where: { problem: members, takenBackAt: null }, orderBy: { createdAt: 'asc' }, select: { createdAt: true, problemId: true } });
-    if (own.sameAsId && !live.some((note) => note.problemId === row.problemId)) {
-      // Those grouped into it were, through it, grouped into what it was put into
-      const gone = await tx.brickReportProblem.delete({ where: { id: row.problemId }, select: { groupedInto: true } });
-      await tx.brickReportProblem.updateMany({ where: { groupedInto: row.problemId }, data: { groupedInto: gone.groupedInto } });
-    }
+    const live = await tx.brickReportNote.findMany({ where: { problemId: row.problemId, takenBackAt: null }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } });
     if (live.length === 0) {
-      await tx.brickReportProblem.deleteMany({ where: { id: root } });
+      await tx.brickReportProblem.deleteMany({ where: { id: row.problemId } });
       return true;
     }
-    await tx.brickReportProblem.updateMany({ where: { id: root }, data: { lastSeenAt: live[live.length - 1].createdAt } });
-    await fixedAgain(tx, root, now);
+    const problem = await tx.brickReportProblem.findUnique({ where: { id: row.problemId }, select: { state: true, reopenedByNote: true } });
+    if (!problem) return true;
+    // Back to Fixed once no note from after the fix is left, whichever of them goes last: only while it is New because a note came back
+    // and nobody moved it by hand since (Working on, Back to New, Fixed again is a person's call, and it stands); so does any note from
+    // after the fix still there. Both are read under the lock, never from clocks
+    const restore =
+      problem.state === 'new' &&
+      problem.reopenedByNote &&
+      (await tx.brickReportNote.count({ where: { problemId: row.problemId, takenBackAt: null, reopened: true } })) === 0;
+    await tx.brickReportProblem.update({
+      where: { id: row.problemId },
+      data: {
+        lastSeenAt: live[live.length - 1].createdAt,
+        ...(restore ? { state: 'fixed', cameBack: false, reopenedByNote: false, stateAt: now } : {}),
+      },
+    });
     return true;
   });
-}
-
-/**
- * An older Orbit still running during a rollout records a note under its problem's own lock, not the one above. Taken for every problem of
- * the family before their notes are counted, so one it is still writing is seen and its problem is not deleted from under it.
- */
-async function holdOlderRecorders(tx: Prisma.TransactionClient, problemId: string): Promise<void> {
-  const own = await tx.brickReportProblem.findUnique({ where: { id: problemId }, select: { sameAsId: true } });
-  if (!own) return;
-  const root = own.sameAsId ?? problemId;
-  const family = await tx.brickReportProblem.findMany({ where: { OR: [{ id: root }, { sameAsId: root }] }, select: { kind: true, area: true, operation: true, failure: true } });
-  const keys = [...new Set(family.map((one) => `brick-report-problem:${one.kind}:${one.area}:${one.operation}:${one.failure}`))].sort();
-  for (const key of keys) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-}
-
-/**
- * Back to Fixed once no note from after the fix is left, whichever of them goes last: only while the problem is New because a note came
- * back and nobody moved it by hand since (Working on, Back to New, Fixed again is a person's call, and it stands); so does any note from
- * after the fix still there. Both are read under the caller's lock, never from clocks.
- */
-async function fixedAgain(tx: Prisma.TransactionClient, root: string, now: Date): Promise<void> {
-  // The row too: an older Orbit marks a note under it without the caller's lock
-  await tx.$queryRaw`SELECT 1 FROM "brick_report_problems" WHERE "id" = ${root} FOR NO KEY UPDATE`;
-  const problem = await tx.brickReportProblem.findUnique({ where: { id: root }, select: { state: true, reopenedByNote: true } });
-  if (problem?.state !== 'new' || !problem.reopenedByNote) return;
-  if ((await tx.brickReportNote.count({ where: { problem: { OR: [{ id: root }, { sameAsId: root }] }, takenBackAt: null, reopened: true } })) > 0) return;
-  await tx.brickReportProblem.update({ where: { id: root }, data: { state: 'fixed', cameBack: false, reopenedByNote: false, stateAt: now } });
 }
 
 export type TakeBackOutcome = { takenBack: true } | { takenBack: false; reason: 'not_found' | 'too_late' };
@@ -561,27 +470,22 @@ async function acceptNote(row: NoteRow, now: Date): Promise<number> {
   // Already delivered. One an older Orbit confirmed after a fix has brought its case back already (the database does it)
   if (row.deliveredAt) return 0;
   const problemId = row.problemId;
-  let root: string | null = null;
-  const accepted = await prisma.$transaction(async (tx) => {
-    await lockProblems(tx);
-    const own = await tx.brickReportProblem.findUnique({ where: { id: problemId }, select: { sameAsId: true } });
-    if (!own) return 0;
-    root = own.sameAsId ?? problemId;
-    const before = await tx.brickReportProblem.findUnique({ where: { id: root }, select: { state: true } });
-    // Whether it brings a fixed or quiet problem back is the database's rule (brick_report_late_delivery), so an older Orbit follows it too
-    const done = await tx.brickReportNote.updateMany({ where: { id: row.id, problemId, takenBackAt: null, deliveredAt: null }, data: { deliveredAt: now } });
-    if (!done.count) return 0;
-    const after = await tx.brickReportProblem.findUnique({ where: { id: root }, select: { state: true } });
-    await tx.brickReportProblem.updateMany({ where: { id: { in: [problemId, root] } }, data: { lastSeenAt: row.createdAt } });
-    if (before?.state !== after?.state) await tx.brickReportProblem.update({ where: { id: root }, data: { stateAt: now } });
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${row.kind}:${row.area}:${row.operation}:${row.failure}`}, 0))`;
+    const problem = await tx.brickReportProblem.findUnique({ where: { id: problemId }, select: { state: true, reopenedByNote: true } });
+    if (!problem) return 0;
+    const reopens = problem.state === 'fixed';
+    const accepted = await tx.brickReportNote.updateMany({
+      where: { id: row.id, problemId, takenBackAt: null, deliveredAt: null },
+      data: { deliveredAt: now, reopened: reopens || problem.reopenedByNote },
+    });
+    if (!accepted.count) return 0;
+    await tx.brickReportProblem.update({
+      where: { id: problemId },
+      data: { lastSeenAt: row.createdAt, ...(reopens ? { state: 'new', cameBack: true, reopenedByNote: true, stateAt: now, liveAt: null } : {}) },
+    });
     return 1;
   });
-  // High at once, or back after a fix, or worse than when it was ignored: looked at now, without holding up the chat's answer
-  if (accepted && root) {
-    const changed = root;
-    void import('./report-triage').then((triage) => triage.afterReport(changed, now)).catch(() => console.error('[Brick reports] Could not look at a new report'));
-  }
-  return accepted;
 }
 
 export type WordsOutcome = { added: true; words: string } | { added: false; reason: 'not_found' | 'too_late' | 'taken_back' | 'empty' };
@@ -614,22 +518,8 @@ export function readerLang(acceptLanguage: string | null): ReaderLang | undefine
 
 export type NoteStatus = { state: 'live' | 'taken_back'; words: string; canTakeBack: boolean; receipt?: { reference: string; status: string; frequency: string; symptom?: string } } | { state: 'not_found' };
 
-/**
- * What a report's number says to the person who sent it. A fix waiting for its release still reads "In progress". `knows` is a game that
- * has the lines for not working on it, no longer reported and built; an older one gets the nearest of the four it has, since it shows
- * nothing at all for a word it does not know.
- */
-export function reporterStatus(problem: { state: string; kind: string; fixKind: string | null; release: string | null; liveAt: Date | null }, knows: boolean): string {
-  if (problem.state === 'ignored' || problem.state === 'not_planned') return knows ? 'not_working' : 'new';
-  if (problem.state === 'quiet') return knows ? 'no_longer' : 'new';
-  if (problem.state !== 'fixed') return problem.state;
-  // An older Orbit's fix names a release and no kind: a game release, as the fix notice reads it
-  if (problem.release && problem.fixKind !== 'setting' && !problem.liveAt) return 'working';
-  return problem.kind === 'idea' && knows ? 'built' : 'fixed';
-}
-
 /** What became of a note, for whoever holds its key (another device, a fresh chat): still there or taken back, and the words it holds. */
-export async function reportNoteStatus(id: string, key: string, now: Date = new Date(), lang?: ReaderLang, knows = false): Promise<NoteStatus> {
+export async function reportNoteStatus(id: string, key: string, now: Date = new Date(), lang?: ReaderLang): Promise<NoteStatus> {
   const row = await noteFor(id, key);
   if (!row) return { state: 'not_found' };
   if (row.takenBackAt) return { state: 'taken_back', words: '', canTakeBack: false };
@@ -641,20 +531,16 @@ export async function reportNoteStatus(id: string, key: string, now: Date = new 
   }
   // The chat holds the key, so its receipt arrived: it is never withdrawn as lost
   await acceptNote(row, now);
-  const stands = { id: true, state: true, kind: true, fixKind: true, release: true, liveAt: true } as const;
   const active = await prisma.brickReportNote.findFirst({
     where: { id, takenBackAt: null, deliveredAt: { not: null } },
-    select: { words: true, code: true, problem: { select: { ...stands, sameAs: { select: stands } } } },
+    select: { words: true, code: true, problem: { select: { state: true, _count: { select: { notes: { where: { takenBackAt: null, deliveredAt: { not: null } } } } } } } },
   });
   if (!active?.problem) return { state: 'taken_back', words: '', canTakeBack: false };
-  // Grouped into another problem: the number shows where that one stands
-  const problem = active.problem.sameAs ?? active.problem;
-  const reports = await prisma.brickReportNote.count({ where: { problem: { OR: [{ id: problem.id }, { sameAsId: problem.id }] }, takenBackAt: null, deliveredAt: { not: null } } });
   const receipt = {
-    reference: referenceOf(id),
-    status: reporterStatus(problem, knows),
+    reference: 'RC-' + createHash('sha256').update(id).digest('hex').slice(0, 8).toUpperCase(),
+    status: active.problem.state,
     ...(active.code && ['stale_job', 'start_failed', 'start_unknown', 'start_expired'].includes(active.code) ? { symptom: active.code } : {}),
-    frequency: reports > 1 ? 'recurring' : 'recorded',
+    frequency: active.problem._count.notes > 1 ? 'recurring' : 'recorded',
   };
   return { state: 'live', words: active.words, canTakeBack: now.getTime() - row.createdAt.getTime() <= TAKE_BACK_MS, receipt };
 }
@@ -696,14 +582,28 @@ export async function forgetReportWordsOf(userUuid: string): Promise<number> {
 
 // ---------------------------------------------------------------- the inbox
 
-export type { Fact, Level, LevelWhy } from './report-level';
+export type Level = 'high' | 'medium' | 'low';
 
-export interface Who {
-  you: boolean;
-  name: string;
+export interface Reason {
+  /** What earned the points, in words for the screen ("9 Bricks", "Stopped the work"). */
+  label: string;
+  points: number;
 }
 
 export interface ProblemRow {
+  code: string | null;
+  failure: string;
+  events: number;
+  retried: number;
+  ownKeys: number;
+  knownKeys: number;
+  trend: number[];
+  version: string | null;
+  issue: string | null;
+  release: string | null;
+  live: boolean;
+  /** When the problem got its current state: Mark fixed sends it back, so it only applies to the working state the operator read. */
+  stateAt: string | null;
   id: string;
   kind: ReportKind;
   area: ReportArea;
@@ -713,59 +613,64 @@ export interface ProblemRow {
   operationKey: string;
   /** That App's public name; null for anything else. Shown on this page only, never in a draft or a diagnostic. */
   appName: string | null;
-  code: string | null;
-  failure: string;
   title: string;
   state: ReportState;
-  tab: ReportTab;
-  /** Null for an idea. What a person set by hand, else what the rule gives. */
-  level: Level | null;
-  rulesLevel: Level | null;
-  levelByHand: boolean;
-  levelBy: Who | null;
-  why: LevelWhy;
-  facts: Fact[];
-  times: number;
+  cameBack: boolean;
   bricks: number;
   people: number;
-  peopleThisWeek: number;
-  stoppedPeople: number;
-  slowedPeople: number;
-  stoppedReports: number;
-  stoppedWork: boolean;
-  cameBack: boolean;
+  times: number;
+  thisWeek: number;
+  lastWeek: number;
   rising: boolean;
-  /** Reports and new people since it was last closed; null for one never closed. */
-  sinceClosed: { reports: number; people: number; peopleThen: number; peopleSince: number } | null;
-  events: number;
-  retried: number;
-  ownKeys: number;
-  knownKeys: number;
-  version: string | null;
-  /** The version of its first report, and whether that is the newest any report names, when there has been an older one. */
-  firstVersion: string | null;
-  startedInNewest: boolean;
-  issue: string | null;
-  release: string | null;
-  fixKind: FixKind | null;
-  live: boolean;
-  done: string | null;
-  onIt: (Who & { since: string }) | null;
-  closedAt: string | null;
-  closedBy: Who | null;
-  /** The problem this one is grouped into. */
-  into: { id: string; code: string | null; failure: string; operation: string; area: ReportArea; appName: string | null; title: string } | null;
-  /** When the problem got its current state: Mark fixed sends it back, so it only applies to the state the operator read. */
-  stateAt: string | null;
+  stoppedWork: boolean;
+  score: number;
+  level: Level;
   firstSeenAt: string;
   lastSeenAt: string;
 }
 
 export interface Inbox {
+  state: ReportTab;
   counts: Record<ReportTab, number>;
   problems: ProblemRow[];
-  /** What is live, to name the version that fixed something; null when Orbit does not know. */
-  versions: { game: string | null; orbit: string | null };
+}
+
+const HIGH_FROM = 25;
+const MEDIUM_FROM = 12;
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * The priority of a problem and why, from its counts: 3 a Brick, 2 a person, 5 if it stopped the work, 3 if rising, 6 if it came back.
+ * One person can't make a problem High alone: Bricks of one owner count once (`owners`, never shown), and guests, whose id is cheap to
+ * change, count 1 each and 2 at most.
+ */
+export function priorityOf(counts: {
+  bricks: number;
+  owners?: number;
+  people: number;
+  guests?: number;
+  stoppedWork: boolean;
+  thisWeek: number;
+  lastWeek: number;
+  cameBack: boolean;
+}): {
+  score: number;
+  level: Level;
+  rising: boolean;
+  reasons: Reason[];
+} {
+  // Half again more than last week, and last week had some: a problem first seen this week is new, not rising
+  const rising = counts.lastWeek > 0 && counts.thisWeek >= counts.lastWeek * 1.5;
+  const reasons: Reason[] = [];
+  if (counts.stoppedWork) reasons.push({ label: 'Stopped the work', points: 5 });
+  const guests = Math.min(counts.guests ?? 0, counts.people);
+  if (counts.bricks > 0) reasons.push({ label: plural(counts.bricks, 'Brick', 'Bricks'), points: 3 * Math.min(counts.bricks, counts.owners ?? counts.bricks) });
+  if (counts.people > 0) reasons.push({ label: plural(counts.people, 'person', 'people'), points: 2 * (counts.people - guests) + Math.min(guests, 2) });
+  if (rising) reasons.push({ label: `${counts.thisWeek} this week, ${counts.lastWeek} last week`, points: 3 });
+  if (counts.cameBack) reasons.push({ label: 'Came back after a fix', points: 6 });
+  const score = reasons.reduce((sum, reason) => sum + reason.points, 0);
+  return { score, level: score >= HIGH_FROM ? 'high' : score >= MEDIUM_FROM ? 'medium' : 'low', rising, reasons };
 }
 
 type CountRow = {
@@ -775,22 +680,12 @@ type CountRow = {
   retries: number;
   own_keys: number;
   known_keys: number;
+  days: Date[];
   version: string | null;
-  first_version: string | null;
   issue: string | null;
   release: string | null;
-  fix_kind: string | null;
-  done: string | null;
   live_at: Date | null;
   state_at: Date | null;
-  level_by_hand: string | null;
-  level_by_hand_id: string | null;
-  ignored_level: string | null;
-  on_it_id: string | null;
-  on_it_since: Date | null;
-  closed_by_id: string | null;
-  closed_at: Date | null;
-  same_as_id: string | null;
   id: string;
   kind: string;
   area: string;
@@ -801,83 +696,53 @@ type CountRow = {
   first_seen_at: Date;
   last_seen_at: Date;
   bricks: number;
+  owners: number;
   people: number;
-  slowed_people: number;
-  people_then: number;
-  people_since: number;
-  since_reports: number;
+  guests: number;
   times: number;
-  stopped_reports: number;
+  this_week: number;
+  last_week: number;
+  stopped: boolean;
 };
 
-/**
- * One person once: all Bricks of one owner are one person, and so is an owner who also reports through somebody else's Brick (OWNERS names
- * them by the hidden code their own reports carry). Guests, who can't be told apart, are one per Brick owner.
- */
-const PERSON = Prisma.sql`CASE WHEN n.owner_hash IS NOT NULL OR n.person_key IS NULL THEN 'o:' || COALESCE(b.owner_id, n.bot_id, '')
-  WHEN n.person_key LIKE 'g:%' THEN 'g:' || COALESCE(b.owner_id, n.bot_id, '')
-  WHEN mine.owner_id IS NOT NULL THEN 'o:' || mine.owner_id ELSE n.person_key END`;
-const OWNERS = Prisma.sql`LEFT JOIN (SELECT o.person_key, MIN(ob.owner_id) AS owner_id FROM brick_report_notes o JOIN bots ob ON ob.id = o.bot_id
-  WHERE o.owner_hash IS NOT NULL AND o.person_key IS NOT NULL GROUP BY o.person_key) mine ON mine.person_key = n.person_key`;
-const KEPT = Prisma.sql`n.taken_back_at IS NULL AND n.delivered_at IS NOT NULL`;
-
-/**
- * Every problem with at least one note not taken back, with its counts. A problem counts the reports of those grouped into it. `grouped`
- * reads the grouped ones themselves, each with its own reports, for the Closed list.
- */
-async function countedProblems(where: Prisma.Sql, grouped = false): Promise<CountRow[]> {
-  const members = grouped ? Prisma.sql`m.id = p.id AND p.same_as_id IS NOT NULL` : Prisma.sql`COALESCE(m.same_as_id, m.id) = p.id AND p.same_as_id IS NULL`;
+/** Every problem with at least one note not taken back, with its counts. A note from a deleted Brick still counts, as one Brick for all of them. */
+async function countedProblems(where: Prisma.Sql, now: Date): Promise<CountRow[]> {
+  const weekAgo = new Date(now.getTime() - WEEK);
+  const twoWeeksAgo = new Date(now.getTime() - 2 * WEEK);
   return prisma.$queryRaw<CountRow[]>(Prisma.sql`
-    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.code, p.failure, p.issue, p.release, p.fix_kind, p.done, p.live_at,
-      p.state_at, p.level_by_hand, p.level_by_hand_id, p.ignored_level, p.on_it_id, p.on_it_since, p.closed_by_id, p.closed_at, p.same_as_id,
+    SELECT p.id, p.kind, p.area, p.operation, p.title, p.state, p.came_back, p.code, p.failure, p.issue, p.release, p.live_at, p.state_at,
       MIN(n.created_at) AS first_seen_at, MAX(n.created_at) AS last_seen_at,
       COUNT(n.sentry_event_id)::int AS events,
       COUNT(*) FILTER (WHERE n.retried)::int AS retries,
       COUNT(*) FILTER (WHERE n.context->>'ownKey' = 'true')::int AS own_keys,
       COUNT(*) FILTER (WHERE n.context->>'ownKey' IN ('true','false'))::int AS known_keys,
+      ARRAY_AGG(n.day) FILTER (WHERE n.day >= ${dayOf(twoWeeksAgo)}) AS days,
       (ARRAY_AGG(n.context->>'gameVersion' ORDER BY n.created_at DESC))[1] AS version,
-      (ARRAY_AGG(n.context->>'gameVersion' ORDER BY n.created_at) FILTER (WHERE n.context->>'gameVersion' IS NOT NULL))[1] AS first_version,
       ((COUNT(DISTINCT n.bot_id)) + (CASE WHEN BOOL_OR(n.bot_id IS NULL) THEN 1 ELSE 0 END))::int AS bricks,
-      (COUNT(DISTINCT ${PERSON}))::int AS people,
-      (COUNT(DISTINCT ${PERSON}) FILTER (WHERE n.effect = 'slowed' OR (n.effect = 'stopped' AND (n.context->'run'->>'workedLater') IS NOT DISTINCT FROM 'true')))::int AS slowed_people,
-      (COUNT(DISTINCT ${PERSON}) FILTER (WHERE n.created_at <= p.closed_at))::int AS people_then,
-      (COUNT(DISTINCT ${PERSON}) FILTER (WHERE n.created_at > p.closed_at))::int AS people_since,
-      (COUNT(*) FILTER (WHERE n.created_at > p.closed_at))::int AS since_reports,
+      (COUNT(DISTINCT COALESCE(b.owner_id, n.bot_id, '')))::int AS owners,
+      (COUNT(DISTINCT n.person_key))::int AS people,
+      (COUNT(DISTINCT n.person_key) FILTER (WHERE n.person_key LIKE 'g:%'))::int AS guests,
       (COUNT(*))::int AS times,
-      (COUNT(*) FILTER (WHERE n.effect = 'stopped' AND (n.context->'run'->>'workedLater') IS DISTINCT FROM 'true'))::int AS stopped_reports
-    FROM brick_report_problems p
-      JOIN brick_report_problems m ON ${members}
-      JOIN brick_report_notes n ON n.problem_id = m.id AND ${KEPT}
+      (COUNT(*) FILTER (WHERE n.created_at >= ${weekAgo}))::int AS this_week,
+      (COUNT(*) FILTER (WHERE n.created_at >= ${twoWeeksAgo} AND n.created_at < ${weekAgo}))::int AS last_week,
+      COALESCE(BOOL_OR(n.effect = 'stopped'), FALSE) AS stopped
+    FROM brick_report_problems p JOIN brick_report_notes n ON n.problem_id = p.id AND n.taken_back_at IS NULL AND n.delivered_at IS NOT NULL
       LEFT JOIN bots b ON b.id = n.bot_id
-      ${OWNERS}
     WHERE ${where}
     GROUP BY p.id`);
 }
 
-type RecentRow = { root: string; person: string; effect: string; at: Date; worked: boolean; fact: string | null };
-
-/** The reports the level rule reads: the last two weeks, and whatever can't wait since the problem was last closed. */
-async function recentReports(ids: string[], now: Date): Promise<Map<string, LevelReport[]>> {
-  const found = new Map<string, LevelReport[]>();
-  if (ids.length === 0) return found;
-  const since = new Date(now.getTime() - 2 * WEEK);
-  const rows = await prisma.$queryRaw<RecentRow[]>(Prisma.sql`
-    SELECT p.id AS root, ${PERSON} AS person, n.effect, n.created_at AS at,
-      (n.context->'run'->>'workedLater') IS NOT DISTINCT FROM 'true' AS worked,
-      CASE WHEN p.closed_at IS NULL OR n.created_at > p.closed_at THEN n.fact END AS fact
-    FROM brick_report_problems p
-      JOIN brick_report_problems m ON COALESCE(m.same_as_id, m.id) = p.id
-      JOIN brick_report_notes n ON n.problem_id = m.id AND ${KEPT}
-      LEFT JOIN bots b ON b.id = n.bot_id
-      ${OWNERS}
-    WHERE p.id IN (${Prisma.join(ids)}) AND (n.created_at >= ${since} OR n.fact IS NOT NULL)`);
-  for (const row of rows) {
-    const list = found.get(row.root) ?? [];
-    list.push({ person: row.person, effect: row.effect, at: row.at, workedLater: row.worked, fact: row.fact as Fact | null });
-    found.set(row.root, list);
-  }
-  return found;
-}
+const countsOf = (row: CountRow) =>
+  priorityOf({
+    bricks: row.bricks,
+    owners: row.owners,
+    people: row.people,
+    guests: row.guests,
+    stoppedWork: row.stopped,
+    thisWeek: row.this_week,
+    lastWeek: row.last_week,
+    cameBack: row.came_back,
+  });
 
 /** One App's public name, for a fix notice; null when no list knows it. */
 export async function publicAppName(operation: string): Promise<string | null> {
@@ -901,371 +766,130 @@ async function appNamesOf(rows: Array<{ operation: string }>): Promise<Map<strin
   return names;
 }
 
-/** The names of the operators on these problems, as they are shown beside them. */
-async function operatorsOf(rows: CountRow[]): Promise<Map<string, string>> {
-  const ids = [...new Set(rows.flatMap((row) => [row.on_it_id, row.closed_by_id, row.level_by_hand_id]).filter((id): id is string => !!id))];
-  if (ids.length === 0) return new Map();
-  const users = await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } });
-  return new Map(users.map((user) => [user.id, user.name || user.email?.split('@')[0] || '—']));
-}
-
 /** The event in Sentry: searching an event's id in Sentry's issue list opens that event. */
 const eventUrl = (eventId: string) => `https://${process.env.SENTRY_ORG || 'bawes-co'}.sentry.io/issues/?query=${eventId}`;
 
-const versionOf = (version: string | null | undefined) => (version && VERSION.test(version) ? version : null);
-
-/** Marks the problems first reported in the newest version any report names, once there has been an older one to tell it from. */
-async function markNewest<T extends ProblemRow>(rows: T[]): Promise<T[]> {
-  const found = await prisma.$queryRaw<{ version: string | null }[]>(Prisma.sql`
-    SELECT DISTINCT context->>'gameVersion' AS version FROM brick_report_notes WHERE taken_back_at IS NULL AND delivered_at IS NOT NULL`);
-  const versions = found.map((row) => versionOf(row.version)).filter((version): version is string => !!version);
-  const newest = newestOf(versions);
-  if (!newest || versions.every((version) => versionAtLeast(version, newest))) return rows;
-  return rows.map((row) => ({ ...row, startedInNewest: !!row.firstVersion && versionAtLeast(row.firstVersion, newest) }));
-}
-
-/** A fix whose release is not out yet is still being worked on. */
-export function tabOf(row: { state: string; fixKind: string | null; release: string | null; live: boolean }): ReportTab {
-  if (row.state === 'new') return 'new';
-  if (row.state === 'working') return 'working';
-  return row.state === 'fixed' && row.fixKind !== 'setting' && row.release && !row.live ? 'working' : 'closed';
-}
-
-const codeOf = (operation: string, failure: string, code: string) => (reasonsFor(operation, failure).includes(code) ? code : null);
-const operationKeyOf = (operation: string) => (operation.startsWith('app:') ? operation : reportTool(operation));
-const appNameOf = (operation: string, appNames: ReadonlyMap<string, string>) => (operation.startsWith('app:') ? (appNames.get(operation.slice(4)) ?? null) : null);
-const titleOf = (row: { operation: string; area: string; failure: string; code: string }, appNames: ReadonlyMap<string, string>) =>
-  codeOf(row.operation, row.failure, row.code)
-    ? reportTool(row.operation) + ' · ' + row.code
-    : reportTitle({ operation: operationKeyOf(row.operation), area: row.area as ReportArea, failure: row.failure as ReportFailure }, appNames);
-
-interface Read {
-  appNames: ReadonlyMap<string, string>;
-  operators: ReadonlyMap<string, string>;
-  recent: ReadonlyMap<string, LevelReport[]>;
-  into: ReadonlyMap<string, NonNullable<ProblemRow['into']>>;
-  viewer: string | null;
-  now: Date;
-}
-
-function rowOf(row: CountRow, read: Read): ProblemRow {
-  const rated: Rated = rate(read.recent.get(row.id) ?? [], { kind: row.kind, cameBack: row.came_back, firstSeenAt: row.first_seen_at, stoppedEver: row.stopped_reports > 0, slowedEver: row.slowed_people >= 3 }, read.now);
-  const byHand = row.kind === 'idea' ? null : (row.level_by_hand as Level | null);
-  const who = (id: string | null): Who | null => (id ? { you: id === read.viewer, name: read.operators.get(id) ?? '—' } : null);
-  const onIt = who(row.on_it_id);
-  const out: Omit<ProblemRow, 'tab'> = {
+function rowOf(row: CountRow, now: Date, appNames: ReadonlyMap<string, string>): ProblemRow {
+  const priority = countsOf(row);
+  return {
     id: row.id,
-    kind: row.kind as ReportKind,
-    area: row.area as ReportArea,
-    operation: reportTool(row.operation),
-    operationKey: operationKeyOf(row.operation),
-    appName: appNameOf(row.operation, read.appNames),
-    code: codeOf(row.operation, row.failure, row.code),
     failure: row.failure,
-    title: titleOf(row, read.appNames),
-    state: row.state as ReportState,
-    level: byHand ?? rated.level,
-    rulesLevel: rated.level,
-    levelByHand: !!byHand,
-    levelBy: byHand ? who(row.level_by_hand_id) : null,
-    why: rated.why,
-    facts: [...new Set((read.recent.get(row.id) ?? []).map((one) => one.fact).filter((one): one is Fact => !!one))],
-    times: row.times,
-    bricks: row.bricks,
-    people: row.people,
-    peopleThisWeek: rated.peopleThisWeek,
-    stoppedPeople: rated.stoppedPeople,
-    slowedPeople: rated.slowedPeople,
-    stoppedReports: row.stopped_reports,
-    stoppedWork: row.stopped_reports > 0,
-    cameBack: row.came_back,
-    rising: rated.rising,
-    sinceClosed: row.closed_at ? { reports: row.since_reports, people: row.people - row.people_then, peopleThen: row.people_then, peopleSince: row.people_since } : null,
+    code: reasonsFor(row.operation, row.failure).includes(row.code) ? row.code : null,
     events: row.events,
     retried: row.retries,
     ownKeys: row.own_keys,
     knownKeys: row.known_keys,
-    version: versionOf(row.version),
-    firstVersion: versionOf(row.first_version),
-    startedInNewest: false,
+    version: row.version && VERSION.test(row.version) ? row.version : null,
     issue: row.issue,
     release: row.release,
-    fixKind: row.fix_kind as FixKind | null,
     live: !!row.live_at,
-    done: row.done,
-    onIt: onIt && row.on_it_since ? { ...onIt, since: row.on_it_since.toISOString() } : null,
-    closedAt: row.closed_at?.toISOString() ?? null,
-    closedBy: who(row.closed_by_id),
-    into: row.same_as_id ? (read.into.get(row.same_as_id) ?? null) : null,
     stateAt: row.state_at?.toISOString() ?? null,
+    trend: Array.from({ length: (2 * WEEK) / DAY }, (_, index) => {
+      const day = dayOf(now).getTime() - (2 * WEEK - DAY) + index * DAY;
+      return (row.days ?? []).filter((date) => date.getTime() === day).length;
+    }),
+    kind: row.kind as ReportKind,
+    area: row.area as ReportArea,
+    operation: reportTool(row.operation),
+    operationKey: row.operation.startsWith('app:') ? row.operation : reportTool(row.operation),
+    appName: row.operation.startsWith('app:') ? (appNames.get(row.operation.slice(4)) ?? null) : null,
+    title: row.code && reasonsFor(row.operation, row.failure).includes(row.code)
+      ? reportTool(row.operation) + ' · ' + row.code
+      : reportTitle({ operation: row.operation.startsWith('app:') ? row.operation : reportTool(row.operation), area: row.area as ReportArea, failure: row.failure as ReportFailure }, appNames),
+    state: row.state as ReportState,
+    cameBack: row.came_back,
+    bricks: row.bricks,
+    people: row.people,
+    times: row.times,
+    thisWeek: row.this_week,
+    lastWeek: row.last_week,
+    rising: priority.rising,
+    stoppedWork: row.stopped,
+    score: priority.score,
+    level: priority.level,
     firstSeenAt: row.first_seen_at.toISOString(),
     lastSeenAt: row.last_seen_at.toISOString(),
   };
-  return { ...out, tab: tabOf(out) };
 }
 
-async function rowsFrom(rows: CountRow[], viewer: string | null, now: Date): Promise<ProblemRow[]> {
-  const targets = [...new Set(rows.map((row) => row.same_as_id).filter((id): id is string => !!id))];
-  const into = targets.length
-    ? await prisma.brickReportProblem.findMany({ where: { id: { in: targets } }, select: { id: true, code: true, failure: true, operation: true, area: true, title: true } })
-    : [];
-  const [appNames, operators, recent] = await Promise.all([appNamesOf([...rows, ...into]), operatorsOf(rows), recentReports(rows.map((row) => row.id), now)]);
-  const read: Read = {
-    appNames,
-    operators,
-    recent,
-    viewer,
-    now,
-    into: new Map(
-      into.map((one) => [
-        one.id,
-        { id: one.id, code: codeOf(one.operation, one.failure, one.code), failure: one.failure, operation: reportTool(one.operation), area: one.area as ReportArea, appName: appNameOf(one.operation, appNames), title: titleOf(one, appNames) },
-      ]),
-    ),
-  };
-  return rows.map((row) => rowOf(row, read));
-}
-
-/** Every problem that stands on its own, with its level: the list, the sweeps and the alerts read these. */
-export async function allProblems(now: Date = new Date(), viewer: string | null = null, only?: string[]): Promise<ProblemRow[]> {
-  if (only && only.length === 0) return [];
-  return rowsFrom(await countedProblems(only ? Prisma.sql`p.id IN (${Prisma.join(only)})` : Prisma.sql`TRUE`), viewer, now);
-}
-
-/** The whole list, the most recently seen first, and how many problems each tab holds. The page groups and filters them. */
-export async function reportInbox(now: Date = new Date(), viewer: string | null = null): Promise<Inbox> {
-  const [own, grouped] = await Promise.all([countedProblems(Prisma.sql`TRUE`), countedProblems(Prisma.sql`TRUE`, true)]);
-  const rows = await markNewest(await rowsFrom([...own, ...grouped], viewer, now));
-  const counts: Record<ReportTab, number> = { new: 0, working: 0, closed: 0 };
-  for (const row of rows) counts[row.tab] += 1;
-  return {
-    counts,
-    problems: rows.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt) || b.times - a.times),
-    versions: { game: await liveGame(), orbit: runningOrbit() },
-  };
+/** One tab of the inbox, stopped work first, then the most recently seen, and how many problems each tab holds. */
+export async function reportInbox(state: ReportTab, now: Date = new Date()): Promise<Inbox> {
+  await withdrawUndelivered(now);
+  const counted = await countedProblems(Prisma.sql`TRUE`, now);
+  const appNames = await appNamesOf(counted);
+  const rows = counted.map((row) => rowOf(row, now, appNames));
+  const tabOf = (row: ProblemRow) => (row.state === 'not_a_problem' ? 'fixed' : row.state);
+  const counts: Record<ReportTab, number> = { new: 0, working: 0, fixed: 0 };
+  for (const row of rows) if (tabOf(row) in counts) counts[tabOf(row)] += 1;
+  const problems = rows.filter((row) => tabOf(row) === state).sort((a, b) => Number(b.stoppedWork) - Number(a.stoppedWork) || b.lastSeenAt.localeCompare(a.lastSeenAt) || b.times - a.times);
+  return { state, counts, problems };
 }
 
 export interface ProblemDetail extends ProblemRow {
-  /** What is live, to name the version that fixed it. */
-  versions: Inbox['versions'];
-  occurrences: (ReportFacts & {
-    code: string | null;
-    /** This report's own step, failure and effect: grouped in, they may not be the problem's. */
-    operation: string;
-    failure: string;
-    stopped: boolean;
-    eventId: string | null;
-    eventUrl: string | null;
-  })[];
+  reasons: Reason[];
+  occurrences: { hour: string; code: string | null; version: string | null; retried: boolean; eventId: string | null; eventUrl: string | null }[];
   withWords: number;
-  /** Another open problem of the same tool, where one of the two only says "failed". */
-  suggestion: { id: string; code: string | null; failure: string; operation: string; area: ReportArea; appName: string | null; title: string; times: number } | null;
 }
 
-async function suggestionFor(row: ProblemRow, now: Date): Promise<ProblemDetail['suggestion']> {
-  if (row.kind === 'idea' || row.operation === 'none' || row.operation === 'other' || (row.tab !== 'new' && row.tab !== 'working')) return null;
-  const same = await prisma.brickReportProblem.findMany({
-    where: { id: { not: row.id }, sameAsId: null, kind: { not: 'idea' }, state: { in: ['new', 'working'] }, ...(row.operationKey === 'app' ? { operation: 'app' } : { operation: row.operationKey }) },
-    select: { id: true },
-  });
-  if (same.length === 0) return null;
-  const refused = await prisma.brickReportPair.findMany({ where: { same: false, OR: [{ problemId: row.id }, { otherId: row.id }] }, select: { problemId: true, otherId: true } });
-  const not = new Set(refused.flatMap((pair) => [pair.problemId, pair.otherId]));
-  const others = (await allProblems(now, null, same.map((one) => one.id).filter((id) => !not.has(id))))
-    // An App with no public name is any App: two of those are not the same tool
-    .filter((other) => row.operationKey !== 'app' && other.operationKey === row.operationKey && (onlyFailed(row) || onlyFailed(other)))
-    .sort((a, b) => b.times - a.times);
-  const [best] = others;
-  return best ? { id: best.id, code: best.code, failure: best.failure, operation: best.operation, area: best.area, appName: best.appName, title: best.title, times: best.times } : null;
-}
-
-/** Operator detail never reads sample words. One grouped into another opens that other. */
-export async function reportProblem(id: string, now: Date = new Date(), viewer: string | null = null): Promise<ProblemDetail | null> {
+/** Operator detail never reads sample words. */
+export async function reportProblem(id: string, now: Date = new Date()): Promise<ProblemDetail | null> {
   await withdrawUndelivered(now);
-  const asked = await prisma.brickReportProblem.findUnique({ where: { id }, select: { sameAsId: true } });
-  if (!asked) return null;
-  const root = asked.sameAsId ?? id;
-  const [base] = await allProblems(now, viewer, [root]);
-  if (!base) return null;
-  const where = { problem: { OR: [{ id: root }, { sameAsId: root }] }, takenBackAt: null, deliveredAt: { not: null } };
+  const [row] = await countedProblems(Prisma.sql`p.id = ${id}`, now);
+  if (!row) return null;
+  const base = rowOf(row, now, await appNamesOf([row]));
+  const where = { problemId: id, takenBackAt: null, deliveredAt: { not: null } };
   const [notes, withWords] = await Promise.all([
-    prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { id: true, createdAt: true, context: true, retried: true, sentryEventId: true, code: true, operation: true, failure: true, effect: true } }),
+    prisma.brickReportNote.findMany({ where, orderBy: { createdAt: 'desc' }, select: { createdAt: true, context: true, retried: true, sentryEventId: true } }),
     prisma.brickReportNote.count({ where: { ...where, words: { not: '' } } }),
   ]);
   const occurrences = notes.map((note) => {
-    const context = (note.context ?? {}) as NoteContext;
+    const version = (note.context as { gameVersion?: string } | null)?.gameVersion;
     return {
-      reference: referenceOf(note.id),
       hour: note.createdAt.toISOString().slice(0, 13),
-      version: versionOf(context.gameVersion),
-      model: context.model ?? null,
-      ownKey: context.ownKey ?? null,
-      reply: context.reply ?? null,
-      ai: context.ai ?? null,
-      run: context.run ?? null,
+      version: version && VERSION.test(version) ? version : null,
       retried: note.retried,
-      // Its own reason: one grouped in may have stopped for another
-      code: note.code ?? base.code,
-      operation: reportTool(note.operation),
-      failure: note.failure,
-      stopped: note.effect === 'stopped' && context.run?.workedLater !== true,
+      code: base.code,
       eventId: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? note.sentryEventId : null,
       eventUrl: note.sentryEventId && EVENT_KEY.test(note.sentryEventId) ? eventUrl(note.sentryEventId) : null,
     };
   });
-  const [marked] = await markNewest([base]);
-  return { ...marked, occurrences, withWords, suggestion: await suggestionFor(base, now), versions: { game: await liveGame(), orbit: runningOrbit() } };
+  return { ...base, reasons: countsOf(row).reasons, occurrences, withWords };
 }
-
-/** The number as an admin may type or paste it: with or without RC- or #, in any case. */
-const NUMBER = /^\s*#?\s*(?:RC-?)?([0-9a-f]{8})\s*$/i;
-
-/** One report by its number, with its problem. Null alike for a number nobody has, one taken back and one never delivered. */
-export async function reportByNumber(typed: string, now: Date = new Date()): Promise<{ problem: ProblemDetail; report: ProblemDetail['occurrences'][number] } | null> {
-  const hex = NUMBER.exec(typed)?.[1]?.toLowerCase();
-  if (!hex) return null;
-  await withdrawUndelivered(now);
-  const [found] = await prisma.$queryRaw<{ problem_id: string }[]>(Prisma.sql`
-    SELECT problem_id FROM brick_report_notes
-    WHERE taken_back_at IS NULL AND delivered_at IS NOT NULL AND left(encode(sha256(convert_to(id::text, 'UTF8')), 'hex'), 8) = ${hex}
-    ORDER BY created_at DESC LIMIT 1`);
-  if (!found) return null;
-  const problem = await reportProblem(found.problem_id, now);
-  const report = problem?.occurrences.find((one) => one.reference === 'RC-' + hex.toUpperCase());
-  return problem && report ? { problem, report } : null;
-}
-
-// ---------------------------------------------------------------- moving, closing and grouping
-
-export type Move =
-  /** `ignoredSince`: only while it is still ignored as it was then (the sweep's move; a person's has none). */
-  | { to: 'new'; ignoredSince?: Date | null }
-  | { to: 'working'; issue?: string }
-  | { to: 'fixed'; by?: FixKind; release?: string; done?: string; since?: Date | null }
-  | { to: 'ignored' | 'not_planned' | 'not_a_problem' }
-  | { to: 'same_as'; other: string };
-
-const CLOSING = ['fixed', 'ignored', 'not_planned', 'not_a_problem', 'same_as'];
 
 /**
- * Moves a problem, by hand. A case with a reason code is Working on only with its issue, and Fixed only with what fixed it: a release of
- * the game or Orbit, or a setting. An earlier report (no code) moves as it always did. Closing it says who and when; New opens it again
- * from anywhere, which also takes it out of the problem it was grouped into. False when the move does not apply.
+ * Moves a problem to another tab. Moving it to Fixed clears "came back": a note after that marks it again. Not a problem closes one that
+ * works as meant, from New or Working on; later notes are counted but don't bring it back. Back to New undoes it.
  */
-export async function moveProblem(id: string, move: Move, actor: string | null, now: Date = new Date()): Promise<boolean> {
-  const asked = await prisma.brickReportProblem.findUnique({ where: { id }, select: { id: true } });
-  if (!asked) return false;
-  // What the level rule says as it is ignored, so that "gets worse" has something to be worse than
-  const ignored = move.to === 'ignored' ? (await allProblems(now, null, [id]))[0] : undefined;
-  const gameLive = move.to === 'fixed' && move.by === 'game' ? await liveGame() : null;
+export async function setReportState(
+  id: string,
+  state: ReportState,
+  now: Date = new Date(),
+  evidence?: { issue?: string; release?: string; /** The working state the operator reviewed (ProblemRow.stateAt): Mark fixed applies to that and no other. */ since?: Date },
+  /** A case from before the cases of this change (no code): it moves as it always did, from any tab to any tab, with no issue or release needed. */
+  earlier = false,
+): Promise<boolean> {
+  if (!earlier && state === 'working' && !evidence?.issue) return false;
+  if (!earlier && state === 'fixed' && (!evidence?.release || !VERSION.test(evidence.release) || !evidence.since)) return false;
+  if (earlier && evidence?.release !== undefined && !VERSION.test(evidence.release)) return false;
+  const problem = await prisma.brickReportProblem.findUnique({ where: { id }, select: { kind: true, area: true, operation: true, failure: true } });
+  if (!problem) return false;
   return prisma.$transaction(async (tx) => {
-    await lockProblems(tx);
-    const problem = await tx.brickReportProblem.findUnique({ where: { id }, select: { code: true, state: true, stateAt: true, issue: true, sameAsId: true, groupedFrom: true } });
-    if (!problem) return false;
-    // Undo brings back what was grouped into this one, so its reports count even when this one has none of its own left
-    const under = move.to === 'new' && problem.state === 'same_as' ? await groupedUnder(tx, id, problem.sameAsId) : [];
-    const held = await tx.brickReportNote.count({ where: { problem: { OR: [{ id }, { sameAsId: id }, { id: { in: under } }] }, takenBackAt: null, deliveredAt: { not: null } } });
-    if (held === 0) return false;
-    const coded = problem.code !== '';
-    const open = problem.state === 'new' || problem.state === 'working';
-    const closing = {
-      stateAt: now,
-      closedAt: now,
-      closedById: actor,
-      cameBack: false,
-      reopenedByNote: false,
-      sameAsId: null,
-      groupedInto: null,
-      groupedFrom: null,
-      liveAt: null as Date | null,
-    };
-    let data: Prisma.BrickReportProblemUncheckedUpdateInput;
-    if (move.to === 'new') {
-      if (problem.state === 'new') return false;
-      if (move.ignoredSince !== undefined && (problem.state !== 'ignored' || (move.ignoredSince?.getTime() ?? null) !== (problem.stateAt?.getTime() ?? null))) return false;
-      // Opened again from closed, everything it holds counts again; put back from Working on, the last closing still marks what is new since
-      data = { state: 'new', stateAt: now, closedAt: problem.state === 'working' ? undefined : null, closedById: null, onItId: null, onItSince: null, sameAsId: null, groupedInto: null, groupedFrom: null, release: null, fixKind: null, liveAt: null, done: null, ignoredLevel: null, reopenedByNote: false };
-      if (problem.state === 'same_as') {
-        // Undo: what was grouped into this one comes back with it, and one that was being worked on still is, by the same person
-        if (under.length > 0) await tx.brickReportProblem.updateMany({ where: { id: { in: under } }, data: { sameAsId: id } });
-        if (problem.groupedFrom === 'working') data = { state: 'working', stateAt: now, closedAt: null, closedById: null, sameAsId: null, groupedInto: null, groupedFrom: null };
-      }
-    } else if (move.to === 'working') {
-      if (coded && (!move.issue || problem.state !== 'new')) return false;
-      if (!coded && problem.state === 'same_as') return false;
-      data = { state: 'working', stateAt: now, issue: coded ? move.issue : undefined, release: null, fixKind: null, liveAt: null, onItId: actor, onItSince: actor ? now : null, closedById: null, reopenedByNote: false };
-    } else if (move.to === 'fixed') {
-      if (problem.state === 'same_as' || (coded && !open)) return false;
-      const release = move.by && move.by !== 'setting' && move.release ? 'v' + move.release.replace(/^v/, '') : null;
-      if (move.by === 'game' || move.by === 'orbit') {
-        if (!release || !VERSION.test(release)) return false;
-      } else if (coded && move.by !== 'setting') return false;
-      // Mark fixed carries the state the operator read: another operator's move since is a different state
-      if (coded && (move.since?.getTime() ?? null) !== (problem.stateAt?.getTime() ?? null)) return false;
-      const running = move.by === 'orbit' ? runningOrbit() : move.by === 'game' ? gameLive : null;
-      const live = move.by === 'setting' || (!!release && !!running && versionAtLeast(running, release));
-      data = { ...closing, state: 'fixed', fixKind: move.by ?? null, release, done: move.done?.trim().slice(0, 200) || null, liveAt: live ? now : null };
-    } else if (move.to === 'same_as') {
-      if (problem.state === 'same_as') return false;
-      const other = await tx.brickReportProblem.findUnique({ where: { id: move.other }, select: { id: true, sameAsId: true } });
-      const root = other ? (other.sameAsId ?? other.id) : null;
-      if (!root || root === id) return false;
-      // Marks on reports held by what was grouped into this one go now: once they follow it, the clearing below can't reach them
-      await tx.brickReportNote.updateMany({ where: { problem: { sameAsId: id }, reopened: true }, data: { reopened: false } });
-      // Those already grouped into this one follow it, and their owners wait the hour again before being told of the other's fix
-      await tx.brickReportProblem.updateMany({ where: { sameAsId: id }, data: { sameAsId: root, stateAt: now } });
-      data = { ...closing, state: 'same_as', sameAsId: root, groupedInto: root, groupedFrom: problem.state, release: null, fixKind: null };
-    } else {
-      if (!open) return false;
-      data = { ...closing, state: move.to, release: null, fixKind: null, ignoredLevel: move.to === 'ignored' ? (ignored?.rulesLevel ?? null) : null };
-    }
-    await tx.brickReportProblem.update({ where: { id }, data });
-    // Taken out of the one it was grouped into: a report that had brought that one back is no longer its own, so its fix stands again
-    if (move.to === 'new' && problem.sameAsId) {
-      await tx.brickReportNote.updateMany({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, reopened: true }, data: { reopened: false } });
-      await fixedAgain(tx, problem.sameAsId, now);
-      // And it was last seen when its newest remaining report came, or it would never count as quiet
-      const left = await tx.brickReportNote.findFirst({ where: { problem: { OR: [{ id: problem.sameAsId }, { sameAsId: problem.sameAsId }] }, takenBackAt: null, deliveredAt: { not: null } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
-      if (left) await tx.brickReportProblem.update({ where: { id: problem.sameAsId }, data: { lastSeenAt: left.createdAt } });
-    }
-    // Closed: every note it holds now is from before this, so only notes that come after can bring it back and hold it
-    if (CLOSING.includes(move.to)) await tx.brickReportNote.updateMany({ where: { problem: { OR: [{ id }, { sameAsId: id }] }, reopened: true }, data: { reopened: false } });
-    return true;
+    // The same lock as a new note and Take it back of this problem: a move by hand never lands between their read and their write
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`brick-report-problem:${problem.kind}:${problem.area}:${problem.operation}:${problem.failure}`}, 0))`;
+    const moved = await tx.brickReportProblem.updateMany({
+      where: {
+        id,
+        notes: { some: { takenBackAt: null, deliveredAt: { not: null } } },
+        // An earlier case keeps today's moves (New to Fixed, and Working on to Fixed with no issue); a case of this change needs the steps and the issue
+        ...(state === 'not_a_problem'
+          ? { state: { in: ['new', 'working'] }, ...(earlier ? { code: '' } : {}) }
+          : earlier ? { code: '' } : state === 'working' ? { state: 'new' } : state === 'fixed' ? { state: 'working', issue: { not: null }, stateAt: evidence?.since } : {}),
+      },
+      // A move by hand is a person's call: taking notes back no longer puts it back to Fixed
+      data: { state, stateAt: now, issue: earlier ? undefined : evidence?.issue, release: evidence?.release ?? null, liveAt: null, reopenedByNote: false, ...(state === 'fixed' || state === 'not_a_problem' ? { cameBack: false } : {}) },
+    });
+    // Marked fixed: every note it holds now is from before this fix, so only notes that come after it can take it back to New and hold it
+    if (moved.count > 0 && (state === 'fixed' || state === 'not_a_problem')) await tx.brickReportNote.updateMany({ where: { problemId: id, reopened: true }, data: { reopened: false } });
+    return moved.count > 0;
   });
-}
-
-/** Everything that was grouped into `id`, or into something grouped into it, and has moved on with it to `root`. */
-async function groupedUnder(tx: Prisma.TransactionClient, id: string, root: string | null): Promise<string[]> {
-  if (!root) return [];
-  const found: string[] = [];
-  let under = [id];
-  while (under.length > 0) {
-    const next = await tx.brickReportProblem.findMany({ where: { sameAsId: root, groupedInto: { in: under }, id: { notIn: [id, ...found] } }, select: { id: true } });
-    under = next.map((one) => one.id);
-    found.push(...under);
-  }
-  return found;
-}
-
-/** A level set by hand stays until "Back to automatic". An idea has none. */
-export async function setLevelByHand(id: string, level: Level | null, actor: string | null = null): Promise<boolean> {
-  const done = await prisma.brickReportProblem.updateMany({ where: { id, kind: { not: 'idea' }, sameAsId: null }, data: { levelByHand: level, levelByHandId: level ? actor : null } });
-  return done.count > 0;
-}
-
-/**
- * A tap on "Looks like the same problem", kept either way. The same: the one that only says "failed" is grouped into the other (its reports
- * move there, and it can be undone). Not the same: not asked again.
- */
-export async function answerPair(id: string, otherId: string, same: boolean, actor: string | null, now: Date = new Date()): Promise<{ into: string } | null> {
-  if (id === otherId) return null;
-  const found = await allProblems(now, null, [id, otherId]);
-  const here = found.find((row) => row.id === id);
-  const other = found.find((row) => row.id === otherId);
-  if (!here || !other) return null;
-  const from = !onlyFailed(other) && onlyFailed(here) ? here : other;
-  const into = from === here ? other : here;
-  if (same && !(await moveProblem(from.id, { to: 'same_as', other: into.id }, actor, now))) return null;
-  await prisma.brickReportPair.create({ data: { problemId: id, otherId, same, byId: actor, at: now } });
-  return { into: same ? into.id : id };
 }

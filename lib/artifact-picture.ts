@@ -38,16 +38,10 @@ const STORE_GIVES_UP_AFTER_MS = 10_000;
 export const serviceAddress = (): string | null => process.env.ARTIFACT_PICTURES_URL?.replace(/\/+$/, '') || null;
 
 export type PictureSize = 'card' | 'link';
-/** How long a page may move before it is pictured, and again on the last try. */
-const settles = (kind: ArtifactKind, retry: boolean) => (retry ? 6000 : kind === 'app' ? 2500 : 1500);
-
-/**
- * How the page is pictured. The service renames the page (`/tmp/…/<random>.html`), so its name says nothing: only a page that sent
- * itself elsewhere is refused.
- */
 export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: boolean) {
   const app = kind === 'app';
   const link = size === 'link';
+  const wait = retry ? 6000 : app ? 2500 : 1500;
   const ready = app
     ? "document.fonts.status === 'loaded'"
     : `(performance.now() >= 8000 ||
@@ -61,75 +55,15 @@ export function captureSettings(kind: ArtifactKind, size: PictureSize, retry: bo
     format: link ? 'jpeg' : 'webp',
     quality: link ? 85 : 80,
     waitForExpression: `(() => {
-      if (location.protocol !== 'file:' || !location.pathname.endsWith('.html')) return false;
+      if (location.protocol !== 'file:' || !location.pathname.endsWith('/index.html')) return false;
       if (window.__stillSince === undefined) {
         window.__stillSince = performance.now();
         new MutationObserver(() => { window.__stillSince = performance.now() })
           .observe(document, { childList:true, subtree:true, characterData:true, attributes:true });
       }
-      return performance.now() >= ${settles(kind, retry)} && ${ready};
+      return performance.now() >= ${wait} && ${ready};
     })()`,
   };
-}
-
-/**
- * Runs ahead of the page's own scripts. Without a graphics card one frame of a rich 3D scene takes seconds, and a scene that draws
- * without end keeps the browser busy until the time is up. So once the wait is over the page gets no more frames, one it had asked for
- * before then included. The service sets the picture's size only after that, and a resized canvas is empty: the resize lets go what is
- * held, with whatever the page asks for meanwhile, and one frame after it for a page that redraws over two. The service then sends the
- * same resize again, which the page never hears of. A scene whose frames are slow gets that second one only if it may
- * need it: when that is another draw than the last, when more than one draw was let go, or when it watches its size in a way that
- * empties the canvas late. A page that draws only when something changes may empty its canvas later still, from that watcher or a timer,
- * and ask for its one draw there: what is asked for outside a draw is let through for a second after the resize, with one frame after it
- * as above.
- */
-export function heldStill(kind: ArtifactKind, retry: boolean): string {
-  return `(() => {
-    const next = window.requestAnimationFrame.bind(window);
-    const frames = new Map();
-    const over = () => performance.now() >= ${settles(kind, retry)};
-    let last = 0, slow = false, spare = false, drawing = false, letGo = null, shown = '', late = 0;
-    // Slow to come after the one before it, or to be drawn
-    const since = (start) => { slow ||= performance.now() - start >= 700; };
-    const ask = (frame, sure, final) => {
-      const asked = performance.now();
-      next((at) => {
-        if (!sure) since(asked);
-        if (sure || !over()) run(frame, at, final);
-      });
-    };
-    const run = (frame, at, final) => {
-      const draw = frames.get(frame);
-      if (!frames.delete(frame)) return;
-      letGo = final ? draw : null;
-      drawing = true;
-      const start = performance.now();
-      try { draw(at); } catch (error) { setTimeout(() => { throw error; }); } finally { letGo = null; drawing = false; }
-      if (!final) since(start);
-    };
-    window.requestAnimationFrame = (draw) => {
-      frames.set(++last, draw);
-      const fitted = !drawing && performance.now() < late;
-      if (letGo ? !slow || spare || letGo !== draw : fitted || !over()) ask(last, fitted || Boolean(letGo), fitted);
-      return last;
-    };
-    window.cancelAnimationFrame = (frame) => { frames.delete(frame); };
-    window.ResizeObserver = class extends ResizeObserver {
-      constructor(then) { super(then); spare = true; }
-    };
-    addEventListener('resize', (event) => {
-      if (!over()) return;
-      const size = [innerWidth, innerHeight, devicePixelRatio].join();
-      if (size === shown) return event.stopImmediatePropagation();
-      shown = size;
-      next((at) => {
-        const held = [...frames.keys()];
-        spare ||= held.length > 1;
-        held.forEach((frame) => run(frame, at, true));
-        late = performance.now() + 1000;
-      });
-    });
-  })()`;
 }
 
 /** A request may not carry a sign-in in its address: it goes in the header. */
@@ -141,8 +75,6 @@ function reach(service: string): { address: string; headers: Record<string, stri
   url.password = '';
   return { address: url.href.replace(/\/+$/, ''), headers: { Authorization: `Basic ${Buffer.from(signIn).toString('base64')}` } };
 }
-
-const START = '<!doctype html><meta charset="utf-8">';
 
 /** The page as the picture's browser is given it: under the same limits as where it opens for a reader. */
 export function pictureDocument(content: string, kind: ArtifactKind): string {
@@ -168,8 +100,6 @@ export function pictureDocument(content: string, kind: ArtifactKind): string {
       : '';
   if (kind === 'markdown') {
     return markdownDocument(content)
-      // Its one script tells the page around it how tall it is. Alone here it would answer itself for ever, and never be still
-      .replace(/<script>[\s\S]*?<\/script>/, '')
       .replace('img-src https: data:', 'img-src data:')
       .replace(
         '</head>',
@@ -178,16 +108,7 @@ export function pictureDocument(content: string, kind: ArtifactKind): string {
       .replace('<body>', '<body dir="auto">');
   }
   // The policy comes first, so nothing the page holds can get ahead of it
-  return `${START}<meta http-equiv="Content-Security-Policy" content="${policy}">${style}${content}`;
-}
-
-/** Does it answer at all? Asked before a page's try is spent, so a service that restarts costs no page its picture. */
-export async function serviceUp(service: string): Promise<boolean> {
-  const { address, headers } = reach(service);
-  return fetch(`${address}/health`, { headers, signal: AbortSignal.timeout(3000) }).then(
-    (response) => response.ok,
-    () => false,
-  );
+  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">${style}${content}`;
 }
 
 export async function takePicture(
@@ -199,9 +120,7 @@ export async function takePicture(
   retry = false,
 ): Promise<Uint8Array> {
   const form = new FormData();
-  // Only what a page's maker wrote can move. The script stands behind the charset, which a browser looks for in the first bytes only
-  const shown = ['app', 'page'].includes(kind) ? document.replace(START, (start) => `${start}<script>${heldStill(kind, retry)}</script>`) : document;
-  form.append('files', new Blob([shown], { type: 'text/html' }), 'index.html');
+  form.append('files', new Blob([document], { type: 'text/html' }), 'index.html');
   for (const image of images) form.append('files', new Blob([image.body as BlobPart]), image.name);
   const fields = captureSettings(kind, size, retry);
   for (const [name, value] of Object.entries(fields)) form.append(name, String(value));

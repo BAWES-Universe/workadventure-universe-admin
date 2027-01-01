@@ -51,19 +51,20 @@ function creditLine(w: Words, kind: string, makerName: string | null, brickName:
   return makerName ?? brick;
 }
 
-function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null, src?:string|null) {
+function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null, src?:string|null, line?: string | null) {
   const tile = kind === 'brick_template' || kind === 'app' || kind === 'markdown' || kind === 'svg' ? kind : 'page';
   const content = `${cover(src ?? (tile==='brick_template' ? null : `/a/${encodeURIComponent(id)}/cover.jpg?v=${version}`))}<strong dir="auto">${escape(title)}</strong>`;
   // Public pages open at the version the card was approved at: the link opens that version, or says it is not available any more. The version
   // is in the PATH so that an Orbit from before it answers 404 (a query it does not know it would ignore, and open another version). Templates open in the game's authenticated look-before-use flow, never via a running Brick's address.
   const target = tile === 'brick_template' ? content : `<a href="/a/${encodeURIComponent(id)}/v/${encodeURIComponent(String(version))}">${content}</a>`;
-  return `<article>${target}${credit ? `<small dir="auto">${escape(credit)}</small>` : ''}</article>`;
+  return `<article>${target}${line ? `<p class="about" dir="auto">${escape(line)}</p>` : ''}${credit ? `<small dir="auto">${escape(credit)}</small>` : ''}</article>`;
 }
 
 type Items = Awaited<ReturnType<typeof publicCollection>>['entries'];
-function grid(w: Words, items: Items) {
+/** A collection shows what each one is, under its title; a maker's page keeps its cards as they are. */
+function grid(w: Words, items: (Items[number] & { line?: string | null })[], described = false) {
   return `<section>${items.map(item => card(w, item.artifactKind ?? item.kind, item.subjectId, item.version, item.title,
-    creditLine(w, item.kind, item.makerName, item.brickName), item.pictures?.card)).join('')}</section>`;
+    creditLine(w, item.kind, item.makerName, item.brickName), item.pictures?.card, described ? item.line : null)).join('')}</section>`;
 }
 
 async function content(w: Words, page: { handle: string } | { id: string }) {
@@ -72,7 +73,7 @@ async function content(w: Words, page: { handle: string } | { id: string }) {
     const owner = collection.ownerName;
     const by = collection.curated ? w.team : owner ? w.collectionBy.replace('{name}', () => owner) : w.collection;
     return { title: collection.title, preview: collection.entries.length ? { by, path: `/collections/${encodeURIComponent(page.id)}/cover.jpg?v=${createHash("sha256").update(JSON.stringify(collection.entries.slice(0,4).map(e=>[e.subjectId,e.version,e.pictures?.card]))).digest("hex").slice(0,16)}` } : undefined, html: `<h1 dir="auto">${escape(collection.title)}</h1><p dir="auto">${escape(collection.intro)}</p>
-      <h2>${w.work}</h2>${grid(w, collection.entries)}` };
+      <h2>${w.work}</h2>${grid(w, collection.entries, true)}` };
   }
   const maker = await publicMaker(page.handle);
   const { name, bio, links, pin, picture, items, collections } = maker;

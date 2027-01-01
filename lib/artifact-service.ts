@@ -526,6 +526,16 @@ async function lineToKeep(tx: Prisma.TransactionClient, latest: { artifactId: st
   return now;
 }
 
+/**
+ * What the next version offers its owner when the description is theirs (written or cleared): the Brick's new one, kept beside it
+ * and shown in Share once. The same words sent again are not a new offer.
+ */
+function suggestionAfter(kept: { line: string | null; lineEdited: boolean; lineSuggestion: string | null; lineSuggestionSeen: boolean }, sent: string | null | undefined) {
+  if (!kept.lineEdited) return {};
+  if (sent && sent !== kept.line && sent !== kept.lineSuggestion) return { lineSuggestion: sent, lineSuggestionSeen: false };
+  return { lineSuggestion: kept.lineSuggestion, lineSuggestionSeen: kept.lineSuggestionSeen };
+}
+
 export function placeMedia(fileKey: string, merged: { keep: MediaFile[]; add: MediaUpload[] }): PlacedMedia {
   const copies = merged.keep.map((file) => ({ from: file.key, to: mediaKeyFor(fileKey, file.name) }));
   const uploads = merged.add.map((upload) => ({ key: mediaKeyFor(fileKey, upload.name), body: upload.body, contentType: upload.contentType }));
@@ -796,6 +806,7 @@ export async function changeArtifact(input: ChangeInput, ctx: Context = defaultC
           ...own,
           line: kept.lineEdited ? kept.line : input.line ?? kept.line,
           lineEdited: kept.lineEdited,
+          ...suggestionAfter(kept, input.line),
           play: input.play ?? (latest.play as Prisma.InputJsonValue),
           summary: cleanLine(input.summary, MAX_SUMMARY_LENGTH) ?? 'Changed',
           askedById: who.userId,
@@ -1073,18 +1084,27 @@ export async function readVersionPicture(id: string, number: number, viewer: Vie
     ? `من ${byName ? byName+' مع ' : ''}${brickCalled(artifact.makerName)}`
     : 'By '+artifactCredit({makerName:artifact.makerName,byName});
   const title = number === artifact.publishedVersion ? artifact.publishedTitle ?? shown.title : row.title ?? shown.title;
-  // The owner's card says "New, not published" for a version made after the one their link shows
-  const newer = owner && artifact.publishedVersion !== null && number > artifact.publishedVersion;
-  return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title, ...(newer ? { newer } : {})};
+  const offered = owner && !row.lineSuggestionSeen && row.lineSuggestion !== row.line ? row.lineSuggestion : null;
+  return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title, ...(offered ? {suggestion:offered} : {})};
 }
 
-type PictureEdit = { locale?:string; line?: string | null; choice?: string; image?: string };
+type PictureEdit = { locale?:string; line?: string | null; choice?: string; image?: string; seenSuggestion?: string };
 export async function editVersionPicture(id:string, number:number, viewer:Viewer, edit:PictureEdit, ctx:Context=defaultContext()) {
   const artifact=await loadArtifact(id,ctx.now);
   const who=await whoIsLooking(artifact,viewer);
   requireOpen(artifact,who,ctx.now);
   requireOwner(artifact,who);
   const row=await findVersion(artifact,number);
+  // Share showed the Brick's offer: it is not shown again, on any version that carries the same words
+  const { seenSuggestion } = edit;
+  if (seenSuggestion !== undefined) {
+    await prisma.$transaction(async tx => {
+      // A change or a restore being saved holds this row: waiting for it means its version is marked too
+      await tx.$queryRaw`SELECT id FROM artifacts WHERE id=${id} FOR UPDATE`;
+      await tx.artifactVersion.updateMany({where:{artifactId:id,artifact:{ownerId:who.userId},lineSuggestion:seenSuggestion},data:{lineSuggestionSeen:true}});
+    });
+  }
+  if (edit.line === undefined && edit.choice === undefined && edit.image === undefined) return readVersionPicture(id,number,viewer,ctx,edit.locale);
   const invalid=() => new ArtifactError('invalid_picture',422,'Choose a picture of this version.');
   const choice=edit.choice ?? row.choice;
   const pictures=pictureKeys(row.pictures);
@@ -1107,18 +1127,33 @@ export async function editVersionPicture(id:string, number:number, viewer:Viewer
     await tx.$queryRaw`SELECT id FROM artifacts WHERE id=${id} FOR UPDATE`;
     const changed=await tx.artifactVersion.updateMany({
       where:{id:row.id,fileKey:row.fileKey,artifact:{ownerId:who.userId},pictures:{equals:row.pictures as Prisma.InputJsonValue},choice:row.choice,line:row.line},
-      data:{pictures,choice,...(edit.line!==undefined?{line:edit.line,lineEdited:true}:{})},
+      data:{pictures,choice},
     });
     if (!changed.count) throw new ArtifactError('stale_version',409,'It changed. Open Share again.');
-    if (edit.line!==undefined && edit.line!==row.line) {
-      await reconcileDiscover(tx,{kind:'artifact',id},{now:ctx.now,wordsChanged:number});
-      // The card drawn from words has the old line on it. It stays until the new one is there
-      if (row.blank) await retakePreviews(tx,row.id,['still']);
-    }
+    if (edit.line!==undefined) await ownersLine(tx,id,edit.line,ctx.now);
     if (Object.keys(added).length) await settlePictures(tx,added);
   });
   nudgePreviews();
   return readVersionPicture(id,number,viewer,ctx,edit.locale);
+}
+
+/**
+ * The owner's words, or their clearing them, stand for the whole creation: every version takes them, so publishing another one
+ * (a newer draft, or an older version) never brings back words they replaced. Whatever the Brick had offered is answered by it.
+ */
+async function ownersLine(tx: Prisma.TransactionClient, id: string, line: string | null, now: Date): Promise<void> {
+  const artifact = await tx.artifact.findUniqueOrThrow({ where: { id }, select: { publishedVersion: true, latestVersion: true } });
+  const versions = await tx.artifactVersion.findMany({ where: { artifactId: id }, select: { id: true, number: true, line: true, blank: true } });
+  await tx.artifactVersion.updateMany({ where: { artifactId: id }, data: { line, lineEdited: true, lineSuggestionSeen: true } });
+  const changed = versions.filter((version) => version.line !== line);
+  if (!changed.length) return;
+  // An answer Discover gave about the old words is no answer about these: the one it shows is checked again
+  const shown = artifact.publishedVersion ?? artifact.latestVersion;
+  await tx.discoverListing.updateMany({ where: { item: { artifactId: id }, versionNumber: { in: changed.map((version) => version.number) }, heldReason: { not: null } }, data: { heldReason: null } });
+  if (changed.some((version) => version.number === shown)) await reconcileDiscover(tx, { kind: 'artifact', id }, { now, wordsChanged: shown });
+  // A card drawn from words has the old line on it. It stays until the new one is there. A try still running may yet turn
+  // out to be such a card, drawn with the old line, so it is asked again too
+  for (const version of changed) await retakePreviews(tx, version.id, ['still'], { onlyRunning: !version.blank });
 }
 
 const destinationOf = (artifact: { openScope: string }) => (artifact.openScope === 'public' ? 'discover' : 'link');
@@ -1702,6 +1737,8 @@ export async function restoreVersion(id: string, number: number, viewer: Viewer,
           number: next,
           title,
           ...own, line: kept.lineEdited ? kept.line : source.line, lineEdited: kept.lineEdited || source.lineEdited, play: source.play as Prisma.InputJsonValue,
+          // What the Brick offered stays with the words it was offered beside, seen or not
+          lineSuggestion: kept.lineSuggestion, lineSuggestionSeen: kept.lineSuggestionSeen,
           summary: `Restored version ${source.number}`,
           workId: source.workId ?? source.id,
           askedById: who.userId,

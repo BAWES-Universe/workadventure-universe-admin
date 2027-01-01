@@ -14,14 +14,13 @@ import {
   previewKey,
   selected,
   serviceAddress,
-  serviceUp,
   soon,
   takePicture,
   typeset,
   type Keys,
 } from './artifact-picture';
 import { takeClip } from './artifact-clip';
-import { METHOD, scheduleClips, backfillPreviews, claimPreview, enqueuePreview, finishPreview, postponePreview, type PreviewJob } from './preview-queue';
+import { scheduleClips, backfillPreviews, claimPreview, enqueuePreview, finishPreview, type PreviewJob } from './preview-queue';
 
 type Version = { id: string; fileKey: string; pictures: unknown; choice?: string; blank?: boolean; line?: string | null };
 export type Renditions = Record<string, Uint8Array>;
@@ -163,23 +162,18 @@ async function source(files: ArtifactFiles, subject: Subject) {
 export async function renderStill(service: string, subject: Subject, retry: boolean, files: ArtifactFiles) {
   const { content, document, images } = await source(files, subject);
   const { kind, title, row } = subject;
-  // The last try does not end with nothing: a page too heavy to picture gets its title, and one pictured only once is used twice
-  const orOnRetry = <T>(instead: T) => (error: unknown) => {
-    if (!retry) throw error;
-    return instead;
-  };
-  const card = await takePicture(service, document, images, kind, 'card', retry).catch(orOnRetry(null));
-  const stats = card && (await analyse(card));
-  const action = stats ? fallbackFor(kind, stats, retry) : 'typeset';
+  const card = await takePicture(service, document, images, kind, 'card', retry);
+  const stats = await analyse(card);
+  const action = fallbackFor(kind, stats, retry);
   if (action === 'retry') return null;
-  const blank = !card || action === 'typeset';
-  const paper = blank ? typeset(title, row.line || firstWords(content), stats?.paper) : document;
+  const blank = action === 'typeset';
+  const paper = blank ? typeset(title, row.line || firstWords(content), stats.paper) : document;
   const face = blank ? await takePicture(service, paper, []) : card;
-  const link = await takePicture(service, paper, blank ? [] : images, blank ? 'page' : kind, 'link', retry && !blank).catch(orOnRetry(face));
+  const link = await takePicture(service, paper, blank ? [] : images, blank ? 'page' : kind, 'link', retry && !blank);
   return { made: { card: await encoded(face, 'card'), link: await encoded(link, 'link') }, blank };
 }
 
-async function work(job: PreviewJob, files: ArtifactFiles): Promise<boolean | 'down'> {
+async function work(job: PreviewJob, files: ArtifactFiles) {
   const subject = await load(job.target);
   if (!subject) {
     // Taken down or run out, maybe only for now: no job is left behind, so one that comes back is found by the next scan
@@ -218,18 +212,8 @@ async function work(job: PreviewJob, files: ArtifactFiles): Promise<boolean | 'd
   }
   const service = serviceAddress();
   if (!service) return false;
-  if (!(await serviceUp(service))) return 'down';
   const result = await renderStill(service, subject, job.tries > 1, files);
   if (!result) return false;
-  // Pictured again and not in time: the picture it has stays, for its link too if that one is missing. Only a title is changed for a
-  // title, whose words may be new
-  const { row } = subject;
-  const { card, link } = keys(row.pictures);
-  const ours = (key?: string) => key?.includes(`/preview-${METHOD}-`);
-  if (result.blank && card && ours(card) && !('blank' in row && row.blank)) {
-    if (!ours(link)) await persist(job, subject, files, { link: await encoded(await bytesOf(files, card), 'link') });
-    return true;
-  }
   await persist(job, subject, files, result.made, result.blank);
   return true;
 }
@@ -238,16 +222,11 @@ async function drain(kind: 'still' | 'clip') {
   for (let i = 0; i < 10; i++) {
     const job = await claimPreview(kind);
     if (!job) break;
-    let success: boolean | 'down' = false;
+    let success = false;
     try {
       success = await work(job, artifactFiles);
-    } catch (error) {
-      // Which page it was stays out of the log
-      console.warn(`[Previews] ${job.kind} failed, try ${job.tries}:`, error instanceof Error ? error.message : 'unknown');
-    }
-    if (success === 'down') {
-      await postponePreview(job);
-      break;
+    } catch {
+      /* only the state and attempt count are kept */
     }
     await finishPreview(job, success);
   }

@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 // Also used by schedule_version_preview for new saves. Backfill sees a new method as new work.
-export const METHOD = 3;
+export const METHOD = 2;
 type Kind = 'still' | 'clip' | 'office';
 export type PreviewJob = { target: string; kind: string; method: number; owner: string; lease: string; tries: number };
 
@@ -20,10 +20,13 @@ export async function enqueuePreview(
   await tx.previewJob.createMany({ data: [{ ...job, method: METHOD }], skipDuplicates: true });
 }
 
-/** Asks for the pictures of a version again, whatever became of the last try. A try still running can no longer land. */
-export async function retakePreviews(tx: Prisma.TransactionClient, target: string, kinds: Kind[]): Promise<void> {
+/**
+ * Asks for the pictures of a version again, whatever became of the last try. A try still running can no longer land.
+ * With `onlyRunning`, only such a try is asked again: pictures already taken stay as they are.
+ */
+export async function retakePreviews(tx: Prisma.TransactionClient, target: string, kinds: Kind[], { onlyRunning = false } = {}): Promise<void> {
   await tx.previewJob.updateMany({
-    where: { target, kind: { in: kinds }, method: METHOD },
+    where: { target, kind: { in: kinds }, method: METHOD, ...(onlyRunning ? { state: 'running' } : {}) },
     data: { state: 'waiting', tries: 0, lease: null, leaseUntil: null, notBefore: new Date() },
   });
 }
@@ -62,14 +65,6 @@ export async function finishPreview(job: PreviewJob, success: boolean): Promise<
       leaseUntil: null,
       notBefore: new Date(Date.now() + (success ? 0 : 1500)),
     },
-  });
-}
-
-/** Gives a claimed job back with its try unspent: nothing was tried. */
-export async function postponePreview(job: PreviewJob): Promise<void> {
-  await prisma.previewJob.updateMany({
-    where: { ...job, state: 'running' },
-    data: { state: 'waiting', tries: job.tries - 1, lease: null, leaseUntil: null, notBefore: new Date(Date.now() + 30_000) },
   });
 }
 
