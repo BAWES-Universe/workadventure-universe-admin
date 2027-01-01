@@ -32,7 +32,7 @@ The rest is where things are, set on the service. All of the first seven are req
 | `RESTIC_REPOSITORY` | Where database, Redis and folder copies go. **One path for each server** ([restic's forms](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html)) |
 | `RESTIC_PASSWORD` | Encrypts every copy. **Lose it and the copies cannot be read.** Keep it somewhere else too |
 | `BACKUP_FILES_DEST` | Where the locked whole copies and the bucket copies go, as `remote:path` |
-| `ORBIT_URL` | Orbit's address |
+| `ORBIT_URL` | Orbit's HTTPS address |
 | `BACKUP_REPORT_TOKEN` | The same value as on Orbit. It opens nothing else |
 | `SENTRY_CRONS_URL` | `https://<host>/api/<project>/cron/<monitor>/<public key>/`. Sentry then alerts on a failure and on a night with no word at all |
 | `BACKUP_POSTGRES_<NAME>` | A database address (version 16, 17 or 18), special characters percent-encoded |
@@ -73,7 +73,7 @@ fail its test and be reported.
   which a restore takes unless told `--held`. It clears when the source recovers, or
   when an admin accepts it (`PATCH /api/admin/backups {"acceptDrops": true}`, with `seenAt`, the latest `at` among all the held
   items a page had shown, to cover no more than that). Accepting covers what was held at that
-  moment only; a later fall is held again.
+  moment only. A later fall is held again. Copies from before hold times were recorded need a fresh held copy before acceptance.
 - **Retention.** Old copies are removed only for sources with nothing wrong that night, never the newest good one.
 - **Schema changes.** The job gives way as soon as anything waits for a lock it holds, and tries again later.
 - **Retries.** What failed is tried again after 1, 2, 4, 8 and then every 12 hours.

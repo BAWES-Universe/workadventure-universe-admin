@@ -5,7 +5,8 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const PREFIX = 'ubk-';
+// A dot cannot occur in a configured name, including where one name starts with another.
+const prefix = () => `ubk-${encodeURIComponent(process.env.BACKUP_NAME ?? '')}.`;
 
 /** Programs that are running now. */
 export const children = new Set();
@@ -19,7 +20,7 @@ export function onStop(undo) {
 
 /** A folder for readable copies of data. It is removed when the work ends, fails or is stopped. */
 export async function withTempDir(work, kind = 'work') {
-  const dir = await mkdtemp(join(tmpdir(), `${PREFIX}${kind}-`));
+  const dir = await mkdtemp(join(tmpdir(), `${prefix()}${kind}-`));
   const forget = onStop(() => rmSync(dir, { recursive: true, force: true }));
   try {
     return await work(dir);
@@ -48,7 +49,7 @@ export function stopOnSignal() {
 /** What a run that was killed outright left behind. Only call while holding the run lock. */
 export function clearLeftovers() {
   for (const entry of readdirSync(tmpdir())) {
-    if (entry.startsWith(PREFIX)) rmSync(join(tmpdir(), entry), { recursive: true, force: true });
+    if (entry.startsWith(prefix())) rmSync(join(tmpdir(), entry), { recursive: true, force: true });
   }
 }
 

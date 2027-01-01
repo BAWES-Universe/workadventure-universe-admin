@@ -75,9 +75,14 @@ export const keyExpression = (table) => `json_build_array(${table.key.map((colum
 const TABLES_SQL = `
   SELECT json_build_object('schema', n.nspname, 'name', c.relname, 'key', coalesce((
     SELECT json_agg(a.attname ORDER BY k.i) FROM (
-      SELECT indkey FROM pg_index WHERE indrelid = c.oid AND indisunique AND indisvalid AND indpred IS NULL AND indexprs IS NULL
+      SELECT indkey, indnkeyatts FROM pg_index idx
+      WHERE indrelid = c.oid AND indisunique AND indisvalid AND indpred IS NULL AND indexprs IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM unnest(idx.indkey) WITH ORDINALITY col(num, i)
+          LEFT JOIN pg_attribute attr ON attr.attrelid = c.oid AND attr.attnum = col.num
+          WHERE col.i <= idx.indnkeyatts AND attr.attnotnull IS NOT TRUE)
       ORDER BY indisprimary DESC, indexrelid LIMIT 1) x
-    JOIN LATERAL unnest(x.indkey) WITH ORDINALITY k(num, i) ON true
+    JOIN LATERAL unnest(x.indkey) WITH ORDINALITY k(num, i) ON k.i <= x.indnkeyatts
     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.num), '[]'::json),
     'parents', coalesce((SELECT json_agg(DISTINCT pn.nspname || '.' || p.relname) FROM pg_constraint f
       JOIN pg_class p ON p.oid = f.confrelid JOIN pg_namespace pn ON pn.oid = p.relnamespace
@@ -394,7 +399,11 @@ export async function reapplyDeletions(address, listFile, name, { maxShare, forc
       await finished(out);
     }
     const tables = head.tables;
-    const present = new Set(await ask(address, `SELECT table_schema || '.' || table_name || '.' || column_name FROM information_schema.columns`));
+    // A list may predate the key rules, or the restored schema may have changed.
+    const present = new Map((await ask(address, TABLES_SQL)).map((line) => {
+      const table = JSON.parse(line);
+      return [`${table.schema}.${table.name}`, JSON.stringify(table.key)];
+    }));
     const load = [];
     const counts = [];
     const deletes = [];
@@ -402,7 +411,7 @@ export async function reapplyDeletions(address, listFile, name, { maxShare, forc
     const keys = (await ask(address, HOLDING_KEYS)).map((line) => JSON.parse(line));
     const order = childrenFirst(tables);
     const covered = new Map(
-      order.filter((table) => table.key.length && table.key.every((column) => present.has(`${table.schema}.${table.name}.${column}`))).map((table) => [`${table.schema}.${table.name}`, table]),
+      order.filter((table) => table.key.length && present.get(`${table.schema}.${table.name}`) === JSON.stringify(table.key)).map((table) => [`${table.schema}.${table.name}`, table]),
     );
     const listed = (table) => `EXISTS (SELECT 1 FROM kept_${tables.indexOf(table)} WHERE kept_key = ${keyExpression(table)})`;
     const stillThere = [];

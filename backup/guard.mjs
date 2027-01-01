@@ -14,13 +14,16 @@ export function dropped(before, now, percent) {
   return before >= SMALL && ((before - now) / before) * 100 > percent;
 }
 
-/** Why this count is held, or null. `copies` are the source's earlier ones, oldest first: { state, count, time }. */
+/** Why this count is held, or null. `copies` are the source's earlier ones, oldest first: { state, count, time, heldAt }. */
 export function judge(copies, count, settings) {
   const last = copies.filter((copy) => copy.state === 'good').at(-1);
   if (!last || !dropped(last.count, count, settings.dropPercent)) return null;
   // What was held when the admin accepted is the level they saw. NaN (never accepted) matches nothing
   const acceptedAt = Date.parse(settings.dropsAcceptedAt);
-  const accepted = copies.filter((copy) => copy.state === 'held' && Date.parse(copy.time) > Date.parse(last.time) && Date.parse(copy.time) <= acceptedAt).at(-1);
+  // An older snapshot with no held time cannot be covered. A fresh held copy can be accepted as usual.
+  const accepted = copies
+    .filter((copy) => copy.state === 'held' && Date.parse(copy.heldAt) > Date.parse(last.time) && Date.parse(copy.heldAt) <= acceptedAt)
+    .sort((a, b) => Date.parse(a.heldAt) - Date.parse(b.heldAt)).at(-1);
   if (accepted && !dropped(accepted.count, count, settings.dropPercent)) return null;
   return `held, far less than before: ${last.count} then, ${count} now`;
 }

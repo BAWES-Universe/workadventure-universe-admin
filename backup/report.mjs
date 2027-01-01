@@ -1,5 +1,6 @@
 // Tells Orbit what happened, and tells Sentry's cron monitor, which also alerts when nothing is heard at all.
-import { readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { DEFAULT_SETTINGS, redact } from './config.mjs';
 
 async function send(url, options = {}, attempts = 3) {
@@ -30,12 +31,23 @@ export async function cron(config, status, settings) {
   }).catch((error) => console.error(`[backup] Sentry monitor not told: ${redact(error.message)}`));
 }
 
+function redactFields(value) {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map(redactFields);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, redactFields(field)]));
+  }
+  return value;
+}
+
 export async function report(config, body) {
-  console.log(`[backup] ${redact(JSON.stringify(body))}`);
+  const json = JSON.stringify(redactFields(body));
+  console.log(`[backup] ${json}`);
   await send(`${config.orbitUrl}/api/backups/report`, {
     method: 'POST',
     headers: { authorization: `Bearer ${config.reportToken}`, 'content-type': 'application/json' },
-    body: redact(JSON.stringify(body)),
+    redirect: 'error',
+    body: json,
   }).catch((error) => console.error(`[backup] Orbit not told: ${redact(error.message)}`));
 }
 
@@ -45,12 +57,19 @@ export async function report(config, body) {
  */
 export async function settings(config, stateFile) {
   try {
-    const response = await send(`${config.orbitUrl}/api/backups/config`, { headers: { authorization: `Bearer ${config.reportToken}` } });
+    const response = await send(`${config.orbitUrl}/api/backups/config`, { redirect: 'error', headers: { authorization: `Bearer ${config.reportToken}` } });
     const answer = await response.json();
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
       if (!Number.isInteger(answer[key])) throw new Error(`no ${key} in the answer`);
     }
-    await writeFile(stateFile, JSON.stringify(answer)).catch(() => {});
+    const temp = `${stateFile}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, JSON.stringify(answer), { flag: 'wx', mode: 0o600 });
+      await rename(temp, stateFile);
+    } catch (error) {
+      // Caching is best effort. A previous complete cache stays in place.
+      if (error.code !== 'EEXIST') await rm(temp, { force: true }).catch(() => {});
+    }
     return answer;
   } catch (error) {
     console.error(`[backup] Settings not read from Orbit: ${redact(error.message)}`);

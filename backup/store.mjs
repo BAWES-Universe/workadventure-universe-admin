@@ -4,7 +4,7 @@
 // Every restic copy is tagged `good` or `held`. Only good ones count towards what is kept. A database copy is good
 // only after it has been restored and counted, a folder copy only after what it holds has been counted; any copy of a
 // source that suddenly has far less is held.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -70,11 +70,18 @@ export async function filesIn(id) {
 /** From held to good in one step, so that a copy nobody has looked into is never taken for a good one. */
 export const markGood = (id) => restic(['tag', '--add', 'good', '--remove', 'held', id]);
 
+/** Only a completed, held copy has an acceptance time. Keep the capture timestamp unchanged. */
+export async function markHeld(id) {
+  const at = new Date().toISOString();
+  await restic(['tag', '--add', `held-at-${at}`, id]);
+  return at;
+}
+
 /** Oldest first. `state` left out means good and held alike. */
 export async function snapshots(host, kind, name, state) {
   const list = JSON.parse(await restic(['snapshots', '--json', '--host', host, '--tag', `${kind},name-${name}`])) ?? [];
   return list
-    .map((s) => ({ ...s, state: s.tags.includes('good') ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) }))
+    .map((s) => ({ ...s, heldAt: s.tags.find((tag) => tag.startsWith('held-at-'))?.slice('held-at-'.length), state: s.tags.includes('good') ? 'good' : 'held', count: Number(s.tags.find((tag) => tag.startsWith('count-'))?.slice(6)) }))
     .filter((s) => !state || s.state === state)
     .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
 }
@@ -104,7 +111,7 @@ export async function prune(host, settings, sources, { sealed, whole }, now = ne
   const forget = (tags, rules) => restic(['forget', '--host', host, '--group-by', 'host', '--tag', tags, ...rules]);
   // A whole copy that cannot be removed is said, after everything else has been tidied
   const failed = [];
-  const age = (kind, name) => whole && ageWhole(whole, kind, name, before(settings.wholeDays)).catch((error) => failed.push(error));
+  const age = (kind, name) => whole && ageWhole(whole, kind, name, before(Math.max(settings.wholeDays, settings.minimumDays))).catch((error) => failed.push(error));
   for (const source of sources) {
     for (const kind of KINDS[source.kind]) {
       await forget(`${kind},name-${source.name},good`, kind.startsWith('keys') ? ['--keep-hourly', '48', ...keep] : keep);
@@ -270,30 +277,34 @@ async function sampleOf(list, file) {
 }
 
 /**
- * Mirrors a bucket. A file deleted or changed at the source leaves `current` for a folder named after the run, so
- * restoring `current` never brings a deleted file back, and earlier versions are there until they age out. With
- * `additive`, for a source that suddenly lost much, nothing leaves `current`: files are only added or replaced.
+ * Check the files in an isolated encrypted folder before publishing. Only a checked, complete set may replace
+ * current. A held set adds files, with changed versions saved where the default restore will still read them.
  */
-export async function mirrorBucket(host, name, source, env, { additive, now = new Date() }) {
+export async function mirrorBucket(host, name, source, env, { initial, assess, now = new Date() }) {
   return withTempDir(async (dir) => {
     const list = join(dir, 'files');
     const count = await bucketFiles(source, list);
-    const current = `${place(host, name)}/current`;
-    // A held run only adds, and what it changes is set apart as it was before: a restore takes that unless told --held
-    const aside = `${place(host, name)}/${additive ? BEFORE_HELD : 'replaced'}/${folderStamp(now)}`;
-    await run('rclone', [additive ? 'copy' : 'sync', source, current, '--backup-dir', aside], { env });
-    const { bytes } = JSON.parse(await run('rclone', ['size', '--json', source]));
-    if (count > 0) {
-      // Every listed file's checksum is compared through the encryption; where the source has none this proves less,
-      // so a random few are also downloaded and compared byte for byte
-      await run('rclone', ['cryptcheck', source, current, '--one-way', '--files-from-raw', list], { env });
-      const sample = join(dir, 'sample');
-      await sampleOf(list, sample);
-      await run('rclone', ['check', source, current, '--download', '--one-way', '--files-from-raw', sample], { env });
+    const root = place(host, name);
+    const staged = `${root}/staging/${randomUUID()}`;
+    try {
+      await run('rclone', ['mkdir', staged], { env });
+      await run('rclone', ['copy', source, staged], { env });
+      const { bytes, count: files } = JSON.parse(await run('rclone', ['size', '--json', staged], { env }));
+      if (!Number.isSafeInteger(files) || files < 0) throw new Safe('the staged files could not be counted');
+      const why = initial || assess(count) || assess(files);
+      if (count > 0) {
+        await run('rclone', ['cryptcheck', source, staged, '--one-way', '--files-from-raw', list], { env });
+        const sample = join(dir, 'sample');
+        await sampleOf(list, sample);
+        await run('rclone', ['check', source, staged, '--download', '--one-way', '--files-from-raw', sample], { env });
+      }
+      const aside = `${root}/${why ? BEFORE_HELD : 'replaced'}/${folderStamp(now)}`;
+      await run('rclone', [why ? 'copy' : 'sync', staged, bucketCurrent(host, name), '--backup-dir', aside], { env });
+      if (!why) await run('rclone', ['move', `${root}/${BEFORE_HELD}`, `${root}/replaced`, '--delete-empty-src-dirs'], { env }).catch(nothingThere);
+      return { files, bytes, why };
+    } finally {
+      await run('rclone', ['purge', staged], { env }).catch(nothingThere);
     }
-    // The source is good again: what was set apart is an earlier version like any other
-    if (!additive) await run('rclone', ['move', `${place(host, name)}/${BEFORE_HELD}`, `${place(host, name)}/replaced`, '--delete-empty-src-dirs'], { env }).catch(nothingThere);
-    return { files: count, bytes };
   });
 }
 

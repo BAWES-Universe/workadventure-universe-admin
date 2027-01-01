@@ -1,10 +1,11 @@
 // The whole job against real programs: a throwaway Postgres and Redis, folders standing in for buckets, and a
 // stand-in for Orbit and Sentry. Needs psql, pg_dump, restic, rclone and redis-server: run it in the image.
 import assert from 'node:assert/strict';
+import './offline.test.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer } from 'node:https';
 import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -28,8 +29,9 @@ const SCHEMA = `
   CREATE TABLE posts (id int PRIMARY KEY, user_id int REFERENCES users(id), body text);
   CREATE TABLE members (world text, user_id int REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY (world, user_id));
   CREATE TABLE "Tricky Table" ("when" timestamptz, "a\\b" text, PRIMARY KEY ("when", "a\\b"));
-  CREATE TABLE unique_only (code text UNIQUE, note text);
+  CREATE TABLE unique_only (code text NOT NULL UNIQUE, note text);
   CREATE TABLE no_key (line text);
+  CREATE TABLE nullable_key (line text UNIQUE);
   CREATE TABLE bots (id int PRIMARY KEY, room_id int, deleted_at timestamp, gone_at timestamp,
     enabled boolean NOT NULL DEFAULT true, enabled_before_delete boolean,
     CONSTRAINT bots_deleted_brick CHECK ((deleted_at IS NULL AND gone_at IS NULL AND enabled_before_delete IS NULL)
@@ -41,6 +43,7 @@ const SCHEMA = `
   INSERT INTO "Tricky Table" VALUES ('2026-01-01 10:00+03', E'x\\ty\\nz\\\\'), ('2026-01-02 10:00+03', 'gone');
   INSERT INTO unique_only VALUES ('a','kept'), ('b','deleted');
   INSERT INTO no_key VALUES ('a');
+  INSERT INTO nullable_key VALUES (NULL), (NULL);
   INSERT INTO bots (id, room_id) VALUES (1, NULL), (2, NULL), (3, 7);
   INSERT INTO bots (id, enabled) VALUES (4, false);
   INSERT INTO bots VALUES (5, NULL, '2026-01-01', '2026-01-08', false, true);
@@ -80,7 +83,11 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
   const reports = [];
   const checkIns = [];
   let values = { ...DEFAULT_SETTINGS };
-  const orbit = createServer(async (request, response) => {
+  const key = join(dir, 'local.key');
+  const cert = join(dir, 'local.crt');
+  await run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
+    '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1']);
+  const orbit = createServer({ key: await readFile(key), cert: await readFile(cert) }, async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     if (request.url === '/cron') checkIns.push(JSON.parse(body).status);
@@ -121,8 +128,8 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       await run('redis-cli', ['-p', String(redisPort), 'set', 'room', 'variables']);
     });
 
-    const address = `http://127.0.0.1:${orbit.address().port}`;
-    const common = { RESTIC_PASSWORD: 'repository-password-123', BACKUP_FILES_DEST: join(dir, 'copies'), ORBIT_URL: address, BACKUP_REPORT_TOKEN: 'report-token-123', SENTRY_CRONS_URL: `${address}/cron`, TMPDIR: temp };
+    const address = `https://127.0.0.1:${orbit.address().port}`;
+    const common = { NODE_EXTRA_CA_CERTS: cert, RESTIC_PASSWORD: 'repository-password-123', BACKUP_FILES_DEST: join(dir, 'copies'), ORBIT_URL: address, BACKUP_REPORT_TOKEN: 'report-token-123', SENTRY_CRONS_URL: `${address}/cron`, TMPDIR: temp };
     // The folder and the database share a name on purpose
     const env = {
       ...common,
@@ -157,7 +164,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
         report.items.map((i) => `${i.kind}:${i.of ? `${i.of}:` : ''}${i.name}`),
         ['bucket:uploads', 'dir:app', 'postgres:app', 'redis:rooms', 'deletions:bucket:uploads', 'deletions:dir:app', 'deletions:postgres:app', 'check:repository', 'prune:repository'],
       );
-      assert.equal(item(report, 'postgres', 'app').tablesRestored, 8);
+      assert.equal(item(report, 'postgres', 'app').tablesRestored, 9);
       assert.deepEqual(checkIns, ['in_progress', 'ok']);
       assert.deepEqual((await readdir(temp)).filter((name) => name.startsWith('ubk-')), []);
     });
@@ -186,7 +193,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
       // A deleted Brick is left for Orbit's purge, marked as gone; a room's bot is simply removed
       // Each waits switched off, with the switch it had kept for Undo
       assert.equal(await rows('restored', "SELECT string_agg(concat_ws(':', id, gone_at IS NOT NULL, enabled, enabled_before_delete), ',' ORDER BY id) FROM bots"), '1:f:t,2:t:f:t,4:t:f:f,5:t:f:t');
-      assert.match(out, /Not covered \(no unique key\): public\.no_key/);
+      assert.match(out, /Not covered \(no unique key\): public\.no_key, public\.nullable_key/);
     });
 
     await t.test('a restore to before the deleting brings the rows back', async () => {
@@ -290,7 +297,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
     });
 
     await t.test('accepting covers what was held at that moment, not a fall that comes after', () => {
-      const at = (hour, state, count) => ({ state, count, time: `2026-01-01T${hour}:00:00Z` });
+      const at = (hour, state, count) => ({ state, count, time: `2026-01-01T${hour}:00:00Z`, heldAt: `2026-01-01T${hour}:01:00Z` });
       const settings = { ...DEFAULT_SETTINGS, dropsAcceptedAt: '2026-01-01T12:00:00Z' };
       const copies = [at('01', 'good', 100), at('11', 'held', 40)];
       assert.equal(judge(copies, 40, settings), null);
@@ -301,7 +308,7 @@ test('the whole job', { timeout: 900_000 }, async (t) => {
     });
 
     await t.test('an emptied database is held, not copied over the good one, and a restore does not empty itself', async () => {
-      await sql('app', 'TRUNCATE users, posts, members, "Tricky Table", unique_only, bots, events CASCADE');
+      await sql('app', 'TRUNCATE users, posts, members, "Tricky Table", unique_only, nullable_key, bots, events CASCADE');
       const lists = await listAgain();
       assert.equal(lists.find((i) => i.of === 'postgres').held, true);
       const report = await backupOnce();

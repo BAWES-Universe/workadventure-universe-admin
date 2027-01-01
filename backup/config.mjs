@@ -20,11 +20,14 @@ export function readConfig(env = process.env) {
   if (missing.length) throw new Error(`Backup is not configured. Missing: ${missing.join(', ')}`);
   if (!/^[a-z0-9-]{1,40}$/.test(env.BACKUP_NAME)) throw new Error('BACKUP_NAME must be up to 40 small letters, digits and dashes');
 
+  const orbit = URL.parse(env.ORBIT_URL);
+  if (orbit?.protocol !== 'https:') throw new Error('ORBIT_URL must use HTTPS');
+
   return {
     name: env.BACKUP_NAME,
     sources,
     filesDest: env.BACKUP_FILES_DEST,
-    orbitUrl: env.ORBIT_URL.replace(/\/$/, ''),
+    orbitUrl: orbit.href.replace(/\/$/, ''),
     reportToken: env.BACKUP_REPORT_TOKEN,
     cronUrl: env.SENTRY_CRONS_URL,
     stateDir: env.BACKUP_STATE_DIR || '/state',
