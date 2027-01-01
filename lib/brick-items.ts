@@ -414,6 +414,31 @@ export async function holdOwnBrick(tx: Tx, botId: string, ownerId: string): Prom
   return found.length === 1;
 }
 
+export const slowerCheckSchema = z.object({
+  action: z.literal('slowHeld'),
+  waitId: z.string().datetime(),
+  minutes: z.union([z.literal(480), z.literal(720), z.literal(1440)]),
+}).strict();
+
+/** Change only the interval following this wait. The delivery, next check and account-bound Go on stay intact. */
+export async function slowHeldCheck(ownerId: string, botId: string, id: string, input: z.infer<typeof slowerCheckSchema>, now = new Date()): Promise<{ ok: true; item: ItemView } | Refused> {
+  const limits = await getBrickLimits();
+  return prisma.$transaction(async (tx): Promise<{ ok: true; item: ItemView } | Refused> => {
+    if (!(await holdOwnBrick(tx, botId, ownerId))) return { ok: false, status: 404, error: 'Brick not found' };
+    const row = await lockedItem(tx, { id, ownerId, botId });
+    if (!row || row.state === 'deleted') return { ok: false, status: 404, error: 'Not found' };
+    const cadence = readCadence(row.cadence);
+    if (row.state !== 'on' || row.kind !== 'watch' || row.heldSince?.toISOString() !== input.waitId ||
+        !row.nextDueAt || row.nextDueAt <= now || row.heldNoUsage || cadence?.type !== 'every' || input.minutes <= cadence.minutes) {
+      return { ok: false, status: 409, code: 'wrong_state', error: 'This check can no longer be slowed from this message' };
+    }
+    const next = { type: 'every' as const, minutes: input.minutes };
+    const problem = cadenceProblem('watch', next, row.timeZone, now, limits.shortestRepeat, row.waitingFor);
+    if (problem) return problem;
+    return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id }, data: { cadence: next } })) };
+  });
+}
+
 /** Gives the checks a goal set the goal's own change (pause, resume, done, delete), in the same transaction. */
 async function moveChecks(tx: Tx, goalId: string, from: ItemState[], data: Prisma.BrickItemUpdateManyMutationInput, now: Date, recompute: boolean, onlyPausedBy?: string[]) {
   const checks = await tx.brickItem.findMany({ where: { parentId: goalId, state: { in: from }, ...(onlyPausedBy ? { pausedBy: { in: onlyPausedBy } } : {}) } });

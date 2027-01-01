@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { brickJson, brickOwner } from '@/lib/brick-api';
 import { corsHeaders } from '@/lib/cors';
-import { itemActionSchema } from '@/lib/brick-items';
+import { itemActionSchema, slowHeldCheck, slowerCheckSchema } from '@/lib/brick-items';
 import { changeFromScreen, readFromScreen } from '@/lib/brick-item-screens';
 
 export const runtime = 'nodejs';
@@ -46,7 +46,14 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const { id, itemId } = await params;
     const owner = await brickOwner(request);
     if (owner.response) return owner.response;
-    const parsed = tapSchema.safeParse(await request.json().catch(() => null));
+    const body: unknown = await request.json().catch(() => null);
+    const slower = slowerCheckSchema.safeParse(body);
+    if (slower.success) {
+      const answer = await slowHeldCheck(owner.userId, id, itemId, slower.data);
+      if (answer.ok) return brickJson(request, { item: answer.item });
+      return brickJson(request, { error: answer.error, code: answer.code }, answer.status);
+    }
+    const parsed = tapSchema.safeParse(body);
     if (!parsed.success || parsed.data.action === 'change' || parsed.data.change) return brickJson(request, { error: 'Invalid input data', details: parsed.success ? undefined : parsed.error.issues }, 400);
     const answer = await changeFromScreen(owner.userId, id, itemId, parsed.data);
     if (answer.ok) return brickJson(request, { item: answer.item, ...(answer.run ? { run: answer.run } : {}) });
