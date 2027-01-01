@@ -1,3 +1,4 @@
+import { prisma } from '@/lib/db';
 import { encryptApiKey } from '@/lib/encryption';
 import { NOT_AN_MCP_SERVER, testMcpConnection } from '@/lib/mcp/test-connection';
 
@@ -45,4 +46,21 @@ export async function checkLink(input: { serverUrl: string; authType: string; au
   const hadKey = !!input.authConfig || Object.keys(input.headers ?? {}).length > 0;
   const code = linkCheckCode(result, hadKey);
   return { code, message: LINK_CHECK_WORDS[code] };
+}
+
+export type CheckedKey = { entryId: string; revision: Date; authType: 'bearer' | 'api-key' };
+
+/** Keep the App revision and the way it accepted this person's key together. No key is tried on an App that has no such setup. */
+export async function checkListedKey(key: string, secret: string): Promise<CheckedKey | { code: LinkCheckCode; message: string } | null> {
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key, enabled: true, access: 'own_key' }, select: { id: true, updatedAt: true, serverUrl: true, authType: true } });
+  if (!entry) return null;
+  let authType: CheckedKey['authType'] = entry.authType === 'api-key' ? 'api-key' : 'bearer';
+  const check = () => checkLink({ serverUrl: entry.serverUrl, authType, authConfig: secret });
+  let failed = await check();
+  // A transport error or a non-App response is not a reason to try another header.
+  if (failed?.code === 'key_refused') {
+    authType = authType === 'bearer' ? 'api-key' : 'bearer';
+    failed = await check();
+  }
+  return failed ?? { entryId: entry.id, revision: entry.updatedAt, authType };
 }

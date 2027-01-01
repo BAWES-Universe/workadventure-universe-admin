@@ -1,7 +1,9 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
+import { issuerForEndpoints } from '@/lib/mcp/oauth-token';
 import { useRouter } from 'next/navigation';
+import { connectWords } from '@/lib/app-demand-words';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -45,6 +47,13 @@ import {
   ExternalLink,
 } from 'lucide-react';
 
+type AppTestResult = McpTestResult & { checkKind?: 'catalog' };
+
+const languageChanges = (notify: () => void) => {
+  window.addEventListener('languagechange', notify);
+  return () => window.removeEventListener('languagechange', notify);
+};
+
 interface McpServer {
   id: string;
   botId: string;
@@ -60,7 +69,7 @@ interface McpServer {
   enabled: boolean;
   headers?: Record<string, string>;
   lastTestedAt?: string | null;
-  lastTestResult?: McpTestResult | null;
+  lastTestResult?: AppTestResult | null;
   /** What the bot server saw when it really used the server (game #1819) */
   signInLostAt?: string | null;
   noAnswerAt?: string | null;
@@ -99,6 +108,7 @@ const emptyForm: McpServerFormData = {
 
 export default function BotMcpServersPage({ params }: { params: Promise<{ id: string }> }) {
   const router = useRouter();
+  const arabic = useSyncExternalStore(languageChanges, () => navigator.language.startsWith('ar'), () => false);
   const [botId, setBotId] = useState<string>('');
   const [servers, setServers] = useState<McpServer[]>([]);
   const [loading, setLoading] = useState(true);
@@ -110,6 +120,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   const [formData, setFormData] = useState<McpServerFormData>(emptyForm);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  // An address that is sent without encryption is allowed: the person is told, and chooses
+  const notSecure = /^http:\/\//i.test(formData.serverUrl.trim());
 
   // Reset add-dialog state when closed so stale discovery/form data
   // doesn't persist to the next open (e.g., "Auto-configured" showing
@@ -123,7 +135,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
       setDiscoveredTokenUrl('');
       setDiscoveredScopes(null);
       setDiscoveryRegistration(null);
-      setDiscoveryAuthMethod(null);
+      setRegisteredClient(null);
     }
     setAddDialogOpen(open);
   }, []);
@@ -137,7 +149,10 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   const [discoveredTokenUrl, setDiscoveredTokenUrl] = useState('');
   const [discoveredScopes, setDiscoveredScopes] = useState<string[] | null>(null);
   const [discoveryRegistration, setDiscoveryRegistration] = useState<'auto' | 'manual' | null>(null);
-  const [discoveryAuthMethod, setDiscoveryAuthMethod] = useState<string | null>(null);
+  const [registeredClient, setRegisteredClient] = useState<{ id: string; method: string } | null>(null);
+  // Who the sign-in said it is, and the host that gets the code when it is of another site than the sign-in page
+  const [discoveredIssuer, setDiscoveredIssuer] = useState<string | null>(null);
+  const [discoveredElsewhere, setDiscoveredElsewhere] = useState<string | null>(null);
 
   // Trigger OAuth discovery when serverUrl + authType = oauth
   // Debounce: only fire when user stops typing for 500ms
@@ -149,7 +164,9 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
     setDiscoveredTokenUrl('');
     setDiscoveredScopes(null);
     setDiscoveryRegistration(null);
-    setDiscoveryAuthMethod(null);
+    setRegisteredClient(null);
+    setDiscoveredIssuer(null);
+    setDiscoveredElsewhere(null);
 
     if (formData.authType !== 'oauth' || !formData.serverUrl.trim()) {
       return;
@@ -180,7 +197,9 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
           setDiscoveredTokenUrl(data.tokenUrl || '');
           setDiscoveredScopes(data.scopesSupported || null);
           setDiscoveryRegistration(data.registrationStatus || null);
-          setDiscoveryAuthMethod(data.registeredAuthMethod || null);
+          setRegisteredClient(data.clientId && data.registeredAuthMethod ? { id: data.clientId, method: data.registeredAuthMethod } : null);
+          setDiscoveredIssuer(data.issuer || null);
+          setDiscoveredElsewhere(data.tokenElsewhere ? data.tokenHost : null);
           setOauthDiscovery('discovered');
           // Auto-fill form with discovered endpoints + any registered credentials
           setFormData((prev) => ({
@@ -204,7 +223,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   }, [formData.serverUrl, formData.authType]);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<
-    Record<string, { result: McpTestResult; testedAt: Date }>
+    Record<string, { result: AppTestResult; testedAt: Date }>
   >({});
 
   useEffect(() => {
@@ -275,11 +294,16 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                 tokenUrl: formData.oauthTokenUrl?.trim() || null,
                 clientId: (discoveryRegistration === 'auto' && !formData.oauthClientId?.trim()) ? null : (formData.oauthClientId?.trim() || null),
                 clientSecret: (discoveryRegistration === 'auto' && !formData.oauthClientSecret?.trim()) ? null : (formData.oauthClientSecret?.trim() || null),
+                tokenAuthMethod: registeredClient?.method === 'client_secret_basic' && registeredClient.id === formData.oauthClientId?.trim() &&
+                  formData.oauthAuthorizeUrl?.trim() === discoveredAuthUrl && formData.oauthTokenUrl?.trim() === discoveredTokenUrl
+                  ? registeredClient.method : undefined,
                 scopes: formData.oauthScopes?.trim() || null,
                 // What the authorization server says it publishes. Recorded so the
                 // authorize request can ask for `offline_access` only when the server
                 // actually offers it (#187).
                 scopesSupported: discoveredScopes && discoveredScopes.length > 0 ? discoveredScopes : undefined,
+                // Checked against what the sign-in says when it comes back, for the addresses it was said with
+                issuer: issuerForEndpoints({ issuer: discoveredIssuer, authorizeUrl: discoveredAuthUrl, tokenUrl: discoveredTokenUrl }, formData.oauthAuthorizeUrl, formData.oauthTokenUrl),
               })
             : formData.authConfig || null,
           headers: formData.headers.length > 0
@@ -369,7 +393,8 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
 
       // Keep the failure detail the API captured (error code, WWW-Authenticate)
       // so the row shows the cause immediately, not just the status text (#186).
-      const result: McpTestResult = resultFromTestAnswer(data);
+      const result: AppTestResult = resultFromTestAnswer(data);
+      if (data.checkKind === 'catalog') result.checkKind = 'catalog';
 
       if (isCurrent()) {
         setTestResults((prev) => ({ ...prev, [server.id]: { result, testedAt: new Date() } }));
@@ -503,22 +528,22 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
     <div className="grid min-w-0 gap-6">
       <PageHeader
         kind="bot"
-        title="Apps"
+        title={arabic ? 'التطبيقات' : 'Apps'}
         context={
           <span>
-            An app gives this Brick more it can do. A Brick can have up to five.
+            {arabic ? 'يمنح التطبيق هذا الـBrick قدرات إضافية. يمكنك إضافة خمسة تطبيقات كحدّ أقصى.' : 'An app gives this Brick more it can do. A Brick can have up to five.'}
           </span>
         }
         stats={
           <Figures>
-            <Figure value={`${servers.length} of 5`} label="in use" />
+            <Figure value={arabic ? `${servers.length} من 5` : `${servers.length} of 5`} label={arabic ? 'قيد الاستخدام' : 'in use'} />
           </Figures>
         }
         actions={
           <Dialog open={addDialogOpen} onOpenChange={handleAddDialogOpenChange}>
             <DialogTrigger asChild>
               <Button disabled={servers.length >= 5}>
-                <Plus aria-hidden="true" /> Add your own app
+                <Plus aria-hidden="true" /> {arabic ? 'إضافة تطبيق مخصص' : 'Add your own app'}
               </Button>
             </DialogTrigger>
             <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-[500px]">
@@ -554,6 +579,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                   value={formData.serverUrl}
                   onChange={(e) => setFormData({ ...formData, serverUrl: e.target.value })}
                 />
+                {notSecure && (
+                  <p className="text-sm text-amber-600 dark:text-amber-400" data-testid="mcp-not-secure">
+                    This address isn’t secure. Others could read what is sent to it, including sign-ins.
+                  </p>
+                )}
               </div>
 
               <div className="grid gap-2">
@@ -601,6 +631,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                     </div>
                   )}
 
+                  {oauthDiscovery === 'discovered' && discoveredElsewhere && (
+                    <p role="status" className="text-sm text-amber-400 [overflow-wrap:anywhere]" data-testid="oauth-elsewhere">
+                      {connectWords.elsewhere(discoveredElsewhere)}
+                    </p>
+                  )}
                   {oauthDiscovery === 'discovered' && discoveryRegistration === 'auto' && (
                     <>
                       <div className="flex items-center gap-2 text-sm text-emerald-600 dark:text-emerald-400 py-1">
@@ -805,7 +840,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                   disabled={submitting || oauthDiscovery === 'discovering' || (formData.authType === 'oauth' && oauthDiscovery === 'idle') || !formData.name || !formData.serverUrl}
                 >
                   {submitting ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
-                  Add app
+                  {notSecure ? 'Add anyway' : 'Add app'}
                 </Button>
               </DialogFooter>
             </DialogContent>
@@ -818,18 +853,21 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
           <EmptyCard kind="bot" title="No apps yet." text="Add one to give this Brick more it can do." />
           <div>
             <Button variant="outline" className="h-11" onClick={() => setAddDialogOpen(true)}>
-              <Plus aria-hidden="true" /> Add your own app
+              <Plus aria-hidden="true" /> {arabic ? 'إضافة تطبيق مخصص' : 'Add your own app'}
             </Button>
           </div>
         </div>
       ) : (
         <section aria-labelledby="mcp-list" className="min-w-0">
-          <SectionHeader id="mcp-list" title="Apps" count={servers.length} />
+          {arabic
+            ? <SectionHeader id="mcp-list" title="تطبيقات هذا Brick" count={servers.length} />
+            : <SectionHeader id="mcp-list" title="Apps" count={servers.length} />}
           <div className="grid min-w-0 gap-3">
             {servers.map((server) => {
               const live = testResults[server.id];
+              const tested = live ? live.result : server.lastTestResult;
               const summary = summarizeTestResult(
-                live ? live.result : server.lastTestResult,
+                tested,
                 {
                   testedAt: live ? live.testedAt : server.lastTestedAt,
                   // A stored result is judged against the connection's token state:
@@ -870,32 +908,36 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                         <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
                       </a>
                       <div className="flex flex-wrap gap-1.5 pt-1">
-                        <Pill>{server.authType === 'none' ? 'No auth' : server.authType}</Pill>
+                        <Pill>{server.authType === 'none' ? (arabic ? 'بلا تسجيل دخول' : 'No auth') : server.authType}</Pill>
                         {server.authType === 'oauth' && server.oauthConnected && !server.signInLostAt && <Pill tone="ok">Connected</Pill>}
                       </div>
                     </div>
                     <label className="flex min-h-11 items-center gap-2 text-sm">
                       <Switch
-                        aria-label={`Toggle ${server.name} enabled`}
+                        aria-label={arabic ? `تفعيل ${server.name}` : `Toggle ${server.name} enabled`}
                         checked={server.enabled}
                         onCheckedChange={() => handleToggle(server)}
                       />
-                      {server.enabled ? 'Enabled' : 'Disabled'}
+                      {server.enabled ? (arabic ? 'مفعّل' : 'Enabled') : (arabic ? 'معطّل' : 'Disabled')}
                     </label>
                   </div>
 
                   <div className="min-w-0 text-xs">
-                    <span className="font-medium text-muted-foreground">What it can do: </span>
+                    <span className="font-medium text-muted-foreground">{arabic ? 'ما يمكنه فعله: ' : 'What it can do: '}</span>
                     {testingId === server.id ? (
                       <span className="text-muted-foreground">Testing…</span>
                     ) : (
                       <>
                         <span className={toneClass} title={detail}>
-                          {summary.label}
+                          {tested?.checkKind === 'catalog' && tested.success
+                            ? arabic
+                              ? <bdi dir="rtl">تمّ التحقّق من الدليل · عدد الإجراءات {tested.toolCount}</bdi>
+                              : `Catalog checked · ${tested.toolCount} ${tested.toolCount === 1 ? 'action' : 'actions'}`
+                            : summary.label}
                         </span>
                         {detail && (
                           <span className="mt-0.5 block break-all text-muted-foreground" title={detail}>
-                            {detail}
+                            {arabic && tested?.checkKind === 'catalog' && detail === 'tested just now' ? 'اختُبر الآن' : detail}
                           </span>
                         )}
                       </>
@@ -924,7 +966,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                       ) : (
                         <TestTube aria-hidden="true" />
                       )}
-                      Test
+                      {arabic ? 'اختبار' : 'Test'}
                     </Button>
 
                     {server.authType === 'oauth' && (!server.oauthConnected || !!server.signInLostAt) && (
@@ -944,11 +986,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                         <Button
                           variant="ghost"
                           className="h-11 text-destructive hover:text-destructive"
-                          aria-label={`Delete ${server.name}`}
+                          aria-label={arabic ? `حذف ${server.name}` : `Delete ${server.name}`}
                           onClick={() => setDeleteServerId(server.id)}
                         >
                           <Trash2 aria-hidden="true" />
-                          Delete
+                          {arabic ? 'حذف' : 'Delete'}
                         </Button>
                       </AlertDialogTrigger>
                       <AlertDialogContent>
@@ -967,7 +1009,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
                             onClick={handleDelete}
                           >
-                            Delete
+                            {arabic ? 'حذف' : 'Delete'}
                           </AlertDialogAction>
                         </AlertDialogFooter>
                       </AlertDialogContent>

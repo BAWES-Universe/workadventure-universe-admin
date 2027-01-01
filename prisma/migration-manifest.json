@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20270101080000_picture_heavy_games_again",
-    "count": 313,
+    "lastMigration": "20270106091100_added_apps",
+    "count": 315,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -489,7 +489,9 @@
       "20261231110000_discover_maker_pages_always_on",
       "20261231132000_profile_pin_order",
       "20261231200000_draw_previews_again",
-      "20270101080000_picture_heavy_games_again"
+      "20270101080000_picture_heavy_games_again",
+      "20270106091000_app_own_sign_in",
+      "20270106091100_added_apps"
     ]
   }
 }

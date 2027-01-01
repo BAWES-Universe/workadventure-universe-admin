@@ -749,6 +749,8 @@ the statements it sends keep working against the new columns, which are all null
 311. `20261231132000_profile_pin_order`
 312. `20261231200000_draw_previews_again`
 313. `20270101080000_picture_heavy_games_again`
+314. `20270106091000_app_own_sign_in`
+315. `20270106091100_added_apps`
 <!-- migrations:end -->
 
 **Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. If the new Orbit does not come up within that time, run the same `UPDATE` once more when it does, at least three minutes after the last old Orbit stopped: a job that one left half done only then counts as tried.

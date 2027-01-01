@@ -5,7 +5,11 @@
 import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => ({ id: 'someone' })) }));
-jest.mock('dns/promises', () => ({ resolve4: jest.fn(async () => ['93.184.216.34']), resolve6: jest.fn(async () => []) }));
+// The request itself goes through the pretend fetch (the pinned connection has its own test)
+jest.mock('@/lib/mcp/outbound-guard', () => ({
+  ...jest.requireActual('@/lib/mcp/outbound-guard'),
+  pinnedFetch: (url: string, init?: RequestInit) => global.fetch(url, init),
+}));
 
 import { GET as discover } from '@/app/api/mcp/oauth-discover/route';
 

@@ -29,7 +29,45 @@ export interface McpOAuthConfig {
    * re-authorize. Its presence is what stops us re-attempting on every poll.
    */
   reconnectRequired?: { at: string; reason: string } | null;
+  /** Set when the App takes the client's secret only as a Basic header. */
+  tokenAuthMethod?: string | null;
+  /**
+   * A changed setup waiting for the person to sign in again. Everything beside it is what the stored tokens came with, and is what renews
+   * and takes them back until then.
+   */
+  next?: McpOAuthConfig | null;
+  /** Only inside `next`: the App moved its address, and the connection moves there when this sign-in succeeds. */
+  serverUrl?: string;
+  /** An App's own sign-in: this connection was signed in once, and a changed setup has since taken its place. */
+  signedInBefore?: boolean;
   [key: string]: unknown;
+}
+
+export interface ClientCredentials {
+  clientId?: string | null;
+  clientSecret?: string | null;
+  tokenAuthMethod?: string | null;
+}
+
+/** What a new sign-in is made with: the setup waiting for it, when there is one. */
+export const setupForSignIn = <T extends { next?: unknown }>(config: T): T => (config.next && typeof config.next === 'object' ? (config.next as T) : config);
+
+/** The address a waiting setup moves its connection to. Only `next` says it: a `serverUrl` anywhere else in the settings is not one. */
+export const movingTo = (config: { next?: unknown }): string | null => (config.next as { serverUrl?: string } | null | undefined)?.serverUrl ?? null;
+
+/**
+ * Says who the client is at a token address: the secret as a Basic header when the App takes only that (RFC 6749 2.3.1), else in the
+ * form. Never both. Returns the headers to add.
+ */
+export function addClientAuth(body: URLSearchParams, client: ClientCredentials): Record<string, string> {
+  const { clientId, clientSecret, tokenAuthMethod } = client;
+  if (clientId) body.set('client_id', clientId);
+  if (!clientSecret) return {};
+  if (tokenAuthMethod === 'client_secret_basic' && clientId) {
+    return { Authorization: `Basic ${Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`).toString('base64')}` };
+  }
+  body.set('client_secret', clientSecret);
+  return {};
 }
 
 /** Refresh this long before the access token actually expires. */
@@ -219,4 +257,15 @@ export function resolveRequestedScopes(
 
   const deduped = Array.from(new Set(requested));
   return deduped.length > 0 ? deduped.join(' ') : null;
+}
+
+/** Only the pair of endpoints returned together belongs to the discovered issuer. */
+export function issuerForEndpoints(
+  discovery: { issuer: string | null; authorizeUrl: string; tokenUrl: string },
+  authorizeUrl?: string,
+  tokenUrl?: string,
+): string | undefined {
+  return discovery.issuer && discovery.authorizeUrl && discovery.tokenUrl &&
+    authorizeUrl?.trim() === discovery.authorizeUrl && tokenUrl?.trim() === discovery.tokenUrl
+    ? discovery.issuer : undefined;
 }

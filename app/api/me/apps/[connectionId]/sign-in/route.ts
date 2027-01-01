@@ -1,10 +1,11 @@
 import { NextRequest } from 'next/server';
 import { decryptApiKey } from '@/lib/encryption';
-import { beginConnectionSignIn, newSignInNonce, NOT_FOUND } from '@/lib/app-connections';
+import { beginConnectionSignIn, newSignInNonce, NOT_FOUND, SETUP_MOVED } from '@/lib/app-connections';
 import { getManagedConnection } from '@/lib/app-team-access';
 import { startOAuth } from '@/lib/mcp/oauth-start';
 import { gitHubSignInUrl } from '@/lib/github/connection';
 import { appsRoute, preflight } from '@/lib/me-apps-route';
+import { withSetupAsItIsNow } from '@/lib/app-own-sign-in';
 
 export const runtime = 'nodejs';
 
@@ -21,8 +22,10 @@ export async function OPTIONS(request: NextRequest) {
 export async function GET(request: NextRequest, { params }: { params: Promise<{ connectionId: string }> }) {
   return appsRoute(request, METHODS, 'starting a sign-in', async (user, respond) => {
     const { connectionId } = await params;
-    const connection = await getManagedConnection(connectionId, user.id);
-    if (!connection) return respond({ error: NOT_FOUND }, 404);
+    const managed = await getManagedConnection(connectionId, user.id);
+    if (!managed) return respond({ error: NOT_FOUND }, 404);
+    // An App's own sign-in may have moved since this connection was made (lib/app-own-sign-in.ts)
+    const connection = await withSetupAsItIsNow(managed);
     // A person's GitHub signs in through Universe's GitHub App (game #2041)
     if (connection.source === 'github') {
       if (connection.ownerId !== user.id) return respond({ error: NOT_FOUND }, 404);
@@ -37,12 +40,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     } catch {
       return respond({ error: 'Failed to decrypt OAuth configuration' }, 500);
     }
+    const ticket = await beginConnectionSignIn(connectionId, connection.authConfig);
+    if (!ticket) return respond({ error: SETUP_MOVED }, 409);
     const started = startOAuth({
       request,
       oauthConfig,
       serverUrl: connection.serverUrl,
       fallbackPath: '/admin',
-      state: { botId: '', serverId: '', connectionId, ...(await beginConnectionSignIn(connectionId)), personId: user.id },
+      state: { botId: '', serverId: '', connectionId, ...ticket, personId: user.id },
     });
     if (!started.ok) return respond({ error: started.error }, started.status);
     return respond({ authorizeUrl: started.authorizeUrl });

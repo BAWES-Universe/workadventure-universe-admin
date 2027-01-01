@@ -2,11 +2,15 @@ import { managesConnection } from '@/lib/app-team-access';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
-import { normalizeExpiresIn } from '@/lib/mcp/oauth-token';
-import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { addClientAuth, movingTo, normalizeExpiresIn, setupForSignIn } from '@/lib/mcp/oauth-token';
+import { movedSignInAddress } from '@/lib/app-own-sign-in';
+import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
+import { issuerTokenAddress } from '@/lib/mcp/oauth-discovery';
 import { getOAuthCallbackBase } from '@/lib/oauth-callback';
 import { markToolReconnected } from '@/lib/tool-signin';
 import { markConnectionReconnected, takeSignInNonce } from '@/lib/app-connections';
+import { tellCodesEnded } from '@/lib/app-codes-ended';
+import { sameSite } from '@/lib/mcp/sites';
 import { postToTokenEndpoint } from '@/lib/mcp/token-request';
 
 export const runtime = 'nodejs';
@@ -27,6 +31,13 @@ interface OAuthConfig {
   reconnectRequired?: { at: string; reason: string } | null;
   /** Where the app takes a sign-in back (RFC 7009), kept so Disconnect can use it (game #2001). */
   revocationUrl?: string;
+  revocationAuthMethod?: string;
+  /** Who the sign-in said it is when it was looked up (RFC 8414). */
+  issuer?: string | null;
+  /** Set when the App takes the client's secret only as a Basic header. */
+  tokenAuthMethod?: string | null;
+  /** A changed setup this sign-in is made with, while the tokens stored beside it belong to the one around it (lib/app-own-sign-in.ts). */
+  next?: unknown;
 }
 
 /**
@@ -109,11 +120,11 @@ export async function GET(request: NextRequest) {
     const openerBase = getOpenerBase(redirectUrl);
 
     // Load the config that holds the OAuth provider settings: a person's connection (game #2001), or a bot's own server
-    let server: { id: string; authType: string; authConfig: string | null; serverUrl: string; signInGeneration: number } | null;
+    let server: { id: string; authType: string; authConfig: string | null; serverUrl: string; signInGeneration: number; catalogKey?: string | null } | null;
     if (connectionId) {
       const connection = await prisma.appConnection.findUnique({
         where: { id: connectionId },
-        select: { id: true, ownerId: true, universeId: true, authType: true, authConfig: true, serverUrl: true, signInGeneration: true },
+        select: { id: true, ownerId: true, universeId: true, authType: true, authConfig: true, serverUrl: true, signInGeneration: true, catalogKey: true },
       });
       // Only the person who owns it can sign it in, and a connection that is gone has nothing to sign in
       server = connection && connection.authType === 'oauth' && !!personId && (await managesConnection(personId, connection)) ? connection : null;
@@ -159,8 +170,11 @@ export async function GET(request: NextRequest) {
     // store a token bound to the URL the flow was started for against a row that now
     // names a different server, i.e. a connection that reports success and then 401s.
     // Refuse it and ask for a fresh authorization instead.
-    const tokenResource = resource ?? server.serverUrl ?? undefined;
-    if (resource && resource !== server.serverUrl) {
+    // An App that moved its address: the sign-in was made for the new one, and the row moves there with its tokens
+    const movedTo = await movedSignInAddress(server);
+    const signInServer = movedTo ?? server.serverUrl;
+    const tokenResource = resource ?? signInServer ?? undefined;
+    if (resource && resource !== signInServer) {
       console.error('[OAuthCallback] serverUrl changed while the authorization was in flight');
       if (redirectUrl) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'server_url_changed' });
@@ -175,7 +189,7 @@ export async function GET(request: NextRequest) {
     let oauthConfig: OAuthConfig;
     try {
       const decrypted = decryptApiKey(server.authConfig!);
-      oauthConfig = JSON.parse(decrypted) as OAuthConfig;
+      oauthConfig = setupForSignIn(JSON.parse(decrypted) as OAuthConfig);
     } catch {
       console.error('[OAuthCallback] Failed to decrypt OAuth config');
       if (redirectUrl) {
@@ -190,6 +204,22 @@ export async function GET(request: NextRequest) {
         return popupRedirect(openerBase, { oauth: 'error', message: 'missing_oauth_config' });
       }
       return new NextResponse('OAuth configuration missing required fields (clientId, tokenUrl)', { status: 400 });
+    }
+
+    // RFC 9207: a return that names its issuer must name exactly the one kept for this sign-in. With none kept (typed in by hand, or set
+    // up before it was), the named one is taken when it is of the token address's site, or its own page names that address, or it has no
+    // page and is of the site the person was sent to.
+    const from = searchParams.get('iss');
+    const belongs = async (issuer: string): Promise<boolean> => {
+      if (sameSite(issuer, oauthConfig.tokenUrl)) return true;
+      if (!issuer.startsWith('https://')) return false;
+      const page = await issuerTokenAddress(issuer, oauthConfig.tokenUrl, (url, init) => pinnedFetch(url, init));
+      return page === 'same' || (page === 'none' && !!oauthConfig.authorizeUrl && sameSite(issuer, oauthConfig.authorizeUrl));
+    };
+    if (from && (oauthConfig.issuer ? from !== oauthConfig.issuer : !(await belongs(from)))) {
+      console.error('[OAuthCallback] The return came from another sign-in than the one set up');
+      if (redirectUrl) return popupRedirect(openerBase, { oauth: 'error', message: 'sign_in_mismatch' });
+      return new NextResponse('This sign-in did not match its setup, so it was not completed.', { status: 400 });
     }
 
     // Validate tokenUrl is a proper, absolute URL
@@ -237,7 +267,8 @@ export async function GET(request: NextRequest) {
       oauthConfig.clientSecret ?? null,
       tokenExchangeRedirectUri,
       codeVerifier,
-      tokenResource
+      tokenResource,
+      oauthConfig.tokenAuthMethod
     );
 
     if (!tokenResponse) {
@@ -252,6 +283,7 @@ export async function GET(request: NextRequest) {
     const updatedOAuthConfig: OAuthConfig = {
       clientId: oauthConfig.clientId,
       clientSecret: oauthConfig.clientSecret,
+      tokenAuthMethod: oauthConfig.tokenAuthMethod,
       scopes: oauthConfig.scopes || '',
       authorizeUrl: oauthConfig.authorizeUrl,
       tokenUrl: oauthConfig.tokenUrl,
@@ -260,6 +292,9 @@ export async function GET(request: NextRequest) {
       expiresAt: tokenResponse.expires_in ? Math.floor(Date.now() / 1000) + tokenResponse.expires_in : undefined,
       scopesSupported: oauthConfig.scopesSupported ?? undefined,
       revocationUrl: oauthConfig.revocationUrl,
+      revocationAuthMethod: oauthConfig.revocationAuthMethod,
+      // Kept, so that the next sign-in on this connection is checked too
+      issuer: oauthConfig.issuer,
       // A fresh authorization clears any previous reconnect-required verdict.
       reconnectRequired: undefined,
     };
@@ -270,7 +305,7 @@ export async function GET(request: NextRequest) {
     //   authorization server: the new tokens are carried onto what the row holds now;
     // - the server URL, an endpoint or the client changed: these tokens are not that
     //   connection's, so nothing is written and the login reports the change.
-    const stored = await storeAuthorizedTokens(!!connectionId, server.id, server.serverUrl, server.authConfig!, updatedOAuthConfig, generation);
+    const stored = await storeAuthorizedTokens(!!connectionId, server.id, server.serverUrl, server.authConfig!, updatedOAuthConfig, generation, movedTo);
     if (stored === 'busy') {
       // Every attempt lost to another write that kept this connection's settings: nothing
       // changed that invalidates the login, the row was just being written at the time.
@@ -333,14 +368,15 @@ async function storeAuthorizedTokens(
   serverUrl: string,
   expectedAuthConfig: string,
   authorized: OAuthConfig,
-  generation: number
+  generation: number,
+  movedTo: string | null
 ): Promise<'stored' | 'changed' | 'busy' | 'superseded'> {
   let expected = expectedAuthConfig;
   let toStore = authorized;
   for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
     // Only while this is still the newest sign-in: the generation is part of the guard
     const where = { id: serverId, serverUrl, authConfig: expected, signInGeneration: generation };
-    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)) };
+    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)), ...(movedTo ? { serverUrl: movedTo } : {}) };
     const result = onConnection ? await prisma.appConnection.updateMany({ where, data }) : await prisma.botMcpServer.updateMany({ where, data });
     if (result.count === 1) return 'stored';
 
@@ -351,17 +387,23 @@ async function storeAuthorizedTokens(
     if (!row || row.authType !== 'oauth' || !row.authConfig || row.serverUrl !== serverUrl) return 'changed';
     // A newer sign-in began: this one's tokens are the older ones, whatever else the row holds
     if (row.signInGeneration !== generation) return 'superseded';
+    let kept: OAuthConfig & { next?: unknown };
     let current: OAuthConfig;
     try {
-      current = JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig;
+      kept = JSON.parse(decryptApiKey(row.authConfig)) as OAuthConfig;
+      current = setupForSignIn(kept);
     } catch {
       return 'changed';
     }
     const sameIssuer =
+      (current.issuer ?? null) === (authorized.issuer ?? null) &&
       (current.tokenUrl ?? null) === (authorized.tokenUrl ?? null) &&
       (current.authorizeUrl ?? null) === (authorized.authorizeUrl ?? null) &&
-      (current.clientId ?? null) === (authorized.clientId ?? null);
+      (current.clientId ?? null) === (authorized.clientId ?? null) &&
+      movingTo(kept) === movedTo;
     if (!sameIssuer) return 'changed';
+    // Said by the row from here on, not by its settings
+    if (movedTo) delete (current as { serverUrl?: string }).serverUrl;
 
     expected = row.authConfig;
     toStore = {
@@ -411,18 +453,16 @@ async function exchangeCodeForTokens(
   clientSecret: string | null,
   redirectUri: string,
   codeVerifier?: string,
-  resource?: string
+  resource?: string,
+  tokenAuthMethod?: string | null
 ): Promise<{ access_token: string; refresh_token?: string; expires_in?: number } | null> {
   try {
     const body = new URLSearchParams();
     body.set('grant_type', 'authorization_code');
     body.set('code', code);
-    body.set('client_id', clientId);
     // clientSecret is optional — public OAuth clients (PKCE) have no secret
     // Only send it if present; omitting it signals a public client per RFC 6749 §2.1
-    if (clientSecret != null) {
-      body.set('client_secret', clientSecret);
-    }
+    const clientHeaders = addClientAuth(body, { clientId, clientSecret, tokenAuthMethod });
     body.set('redirect_uri', redirectUri);
     if (codeVerifier) {
       body.set('code_verifier', codeVerifier);
@@ -432,6 +472,7 @@ async function exchangeCodeForTokens(
     }
 
     const response = await postToTokenEndpoint(tokenEndpoint, body, {
+      headers: clientHeaders,
       // A redirect would carry the code and client secret to a destination the
       // destination check never saw (a 307/308 re-sends the body), so it fails the
       // exchange instead (#193 review).
@@ -442,6 +483,8 @@ async function exchangeCodeForTokens(
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
       console.error(`[OAuthCallback] Token exchange HTTP ${response.status}: ${errorText}`);
+      // The App no longer accepts the client itself: for codes a super admin typed in, they are told (once)
+      if (/"error"\s*:\s*"invalid_client"/.test(errorText)) await tellCodesEnded({ clientId, clientSecret, tokenUrl: tokenEndpoint });
       return null;
     }
 

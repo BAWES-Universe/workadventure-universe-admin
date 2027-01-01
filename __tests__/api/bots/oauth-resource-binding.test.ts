@@ -59,7 +59,9 @@ jest.mock('@/lib/encryption', () => ({
 jest.mock('@/lib/tool-signin', () => ({ markToolReconnected: jest.fn() }));
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   checkOutboundUrl: jest.fn(),
+  pinnedFetch: (url: string) => mockPinned(url),
 }));
+const mockPinned = jest.fn<Promise<Response>, [string]>();
 
 const ADMIN_BASE = 'https://admin.example.com';
 const MCP_SERVER_URL = 'https://mcp.example.com/mcp';
@@ -523,6 +525,20 @@ describe('the login stores its tokens only on the connection it was started for'
     expect(response.headers.get('location')).not.toContain('oauth=success');
   });
 
+  it.each([
+    ['https://id.example.com', 'https://new.example.com', false],
+    ['https://id.example.com', undefined, false],
+    [undefined, 'https://new.example.com', false],
+    ['https://id.example.com', 'https://id.example.com', true],
+  ] as const)('compares the issuer on a second read (%s to %s)', async (before, after, same) => {
+    const config = (issuer?: string) => row(`enc:${JSON.stringify({ ...providerConfig, issuer })}`);
+    findUnique.mockResolvedValueOnce(config(before)).mockResolvedValueOnce(config(after));
+    update.mockResolvedValueOnce({ count: 0 });
+    if (same) update.mockResolvedValueOnce({ count: 1 });
+    expect((await callback()).headers.get('location')).toContain(same ? 'oauth=success' : 'message=connection_changed');
+    expect(update).toHaveBeenCalledTimes(same ? 2 : 1);
+  });
+
   it('reports the change when the token endpoint or client changed meanwhile', async () => {
     const otherClient = `enc:${JSON.stringify({ ...providerConfig, clientId: 'client-xyz' })}`;
     findUnique.mockResolvedValueOnce(row(startedFrom)).mockResolvedValueOnce(row(otherClient));
@@ -636,5 +652,133 @@ describe('a fresh sign-in remembers who made it and clears a lost one (game #181
     findUnique.mockResolvedValue(null);
     await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state({ personId: 'user-7' }))}`));
     expect(markToolReconnected).not.toHaveBeenCalled();
+  });
+});
+
+/** RFC 9207: the issuer named by a return. */
+describe('OAuth return names who signed the person in', () => {
+  const stateToken = `enc:${JSON.stringify({
+    botId: BOT_ID,
+    serverId: SERVER_ID,
+    redirectUrl: `${ADMIN_BASE}/admin/bots/${BOT_ID}`,
+    codeVerifier: 'test-code-verifier',
+    redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`,
+    exp: Math.floor(Date.now() / 1000) + 600,
+  })}`;
+
+  const back = async (iss: string | null, config: Record<string, unknown>) => {
+    findUnique.mockResolvedValue({ id: SERVER_ID, botId: BOT_ID, authType: 'oauth', signInGeneration: 0, authConfig: `enc:${JSON.stringify(config)}`, serverUrl: MCP_SERVER_URL });
+    update.mockResolvedValue({ count: 1 });
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ access_token: 'a', expires_in: 60 }) });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const query = `code=c&state=${encodeURIComponent(stateToken)}${iss ? `&iss=${encodeURIComponent(iss)}` : ''}`;
+    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?${query}`));
+    return { sent: fetchMock.mock.calls.length, to: response.headers.get('location') ?? '' };
+  };
+
+  const other = { ...providerConfig, tokenUrl: 'https://codes.other.test/token', issuer: 'https://other.test' };
+
+  it('is not completed when it is neither the issuer set up nor the token address’s site', async () => {
+    const result = await back('https://accounts.third.test', other);
+    expect(result.sent).toBe(0);
+    expect(result.to).toContain('sign_in_mismatch');
+  });
+
+  it('is not completed when no issuer was kept and the one named is not of the token address’s site', async () => {
+    const result = await back('https://accounts.third.test', providerConfig);
+    expect(result.sent).toBe(0);
+    expect(result.to).toContain('sign_in_mismatch');
+  });
+
+  it('keeps the issuer with the tokens, for the next sign-in', async () => {
+    await back('https://other.test', other);
+    const written = (update.mock.calls[0][0] as { data: { authConfig: string } }).data.authConfig;
+    expect(JSON.parse(written.replace(/^enc:/, ''))).toMatchObject({ issuer: 'https://other.test' });
+  });
+
+  it.each([
+    ['differs from the one kept by a slash at its end', 'https://other.test/', other],
+    ['is only of the site the code is sent to, while another one is kept', 'https://id.example.com', { ...providerConfig, issuer: 'https://somewhere.else.test' }],
+  ])('is not completed when the issuer named %s', async (_what, iss, config) => {
+    const result = await back(iss, config);
+    expect(result.sent).toBe(0);
+    expect(result.to).toContain('sign_in_mismatch');
+  });
+
+  it.each([
+    ['exactly the one set up', 'https://other.test', other],
+    ['the site the code is sent to, when none is kept', 'https://id.example.com', providerConfig],
+    ['nothing', null, other],
+    ['a company’s other domain, when nothing was kept', 'https://accounts.google.com', { ...providerConfig, tokenUrl: 'https://oauth2.googleapis.com/token' }],
+  ])('completes a return that names %s', async (_what, iss, config) => {
+    expect((await back(iss, config)).sent).toBe(1);
+  });
+});
+
+describe('the return names who it came from, and the secret is sent the way the App takes it', () => {
+  const state = `enc:${JSON.stringify({ botId: BOT_ID, serverId: SERVER_ID, redirectUrl: `${ADMIN_BASE}/admin`, redirectUri: `${ADMIN_BASE}/api/oauth/mcp-callback`, exp: Math.floor(Date.now() / 1000) + 600 })}`;
+  const stored = (config: Record<string, unknown>) =>
+    findUnique.mockResolvedValue({ id: SERVER_ID, botId: BOT_ID, authType: 'oauth', signInGeneration: 0, authConfig: `enc:${JSON.stringify(config)}`, serverUrl: MCP_SERVER_URL });
+  const back = async (iss?: string) => {
+    const tokens = jest.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ access_token: 'a' }) });
+    global.fetch = tokens as unknown as typeof fetch;
+    update.mockResolvedValue({ count: 1 });
+    const response = await oauthCallback(new NextRequest(`${ADMIN_BASE}/api/oauth/mcp-callback?code=c&state=${encodeURIComponent(state)}${iss ? `&iss=${encodeURIComponent(iss)}` : ''}`));
+    return { response, tokens };
+  };
+  const issuerNames = (issuer: string, tokenUrl: string) => mockPinned.mockImplementation(async () => new Response(JSON.stringify({ issuer, token_endpoint: tokenUrl }), { status: 200 }));
+  const elsewhere = 'https://login.identity-host.test/tenant';
+
+  it('takes an issuer of another site, for a sign-in set up without one, when its own page names the token address', async () => {
+    stored(providerConfig);
+    issuerNames(elsewhere, TOKEN_URL);
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).toHaveBeenCalledTimes(1);
+    expect(response.headers.get('location')).toContain('oauth=success');
+  });
+
+  // Typed in by hand: the sign-in page and the token address are of different sites, and no issuer was ever written down
+  const typed = { ...providerConfig, authorizeUrl: 'https://login.identity-host.test/authorize' };
+
+  it('completes a sign-in typed in by hand whose issuer publishes no page, when it is of the site the person was sent to', async () => {
+    stored(typed);
+    mockPinned.mockImplementation(async () => new Response('Not found', { status: 404 }));
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).toHaveBeenCalledTimes(1);
+    expect(response.headers.get('location')).toContain('oauth=success');
+  });
+
+  it.each([
+    ['its page names another token address', async () => new Response(JSON.stringify({ issuer: 'https://login.identity-host.test/tenant', token_endpoint: 'https://login.identity-host.test/token' }), { status: 200 })],
+    ['its page cannot be asked just now', async () => new Response('', { status: 503 })],
+  ])('does not complete one when %s', async (_what, page) => {
+    stored(typed);
+    mockPinned.mockImplementation(page);
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).not.toHaveBeenCalled();
+    expect(response.headers.get('location')).toContain('sign_in_mismatch');
+  });
+
+  it.each([
+    ['whose page names another token address', providerConfig],
+    ['when another issuer was kept', { ...providerConfig, issuer: 'https://auth.example.com' }],
+  ])('refuses an issuer of another site %s', async (_what, config) => {
+    stored(config);
+    issuerNames(elsewhere, config === providerConfig ? 'https://login.identity-host.test/token' : TOKEN_URL);
+    const { response, tokens } = await back(elsewhere);
+    expect(tokens).not.toHaveBeenCalled();
+    expect(response.headers.get('location')).toContain('sign_in_mismatch');
+  });
+
+  it('signs in with the setup that waits, sends its secret as a Basic header alone when the App takes only that, and drops the older client', async () => {
+    stored({ ...providerConfig, clientId: 'older', accessToken: 'old-token', next: { ...providerConfig, clientSecret: 's p', tokenAuthMethod: 'client_secret_basic' } });
+    const { tokens } = await back();
+    const init = tokens.mock.calls[0][1] as { headers: Record<string, string>; body: string };
+    expect(init.headers.Authorization).toBe(`Basic ${Buffer.from('client-abc:s%20p').toString('base64')}`);
+    expect(new URLSearchParams(init.body).get('client_secret')).toBeNull();
+    const kept = JSON.parse((update.mock.calls[0][0].data.authConfig as string).replace(/^enc:/, ''));
+    expect(kept.tokenAuthMethod).toBe('client_secret_basic');
+    expect(kept.clientId).toBe('client-abc');
+    expect(kept.next).toBeUndefined();
   });
 });

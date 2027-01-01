@@ -94,6 +94,19 @@ export function outcomeOfRuns(runs: readonly RunRecord[]): { open: boolean; outc
 }
 
 /**
+ * Include dispatched actions of Apps added in Orbit. A failure beside a success makes the task partial,
+ * even when the failed action's hold has already been returned.
+ */
+export function withUses(view: ReturnType<typeof outcomeOfRuns>, uses: readonly ReceiptAction[]): ReturnType<typeof outcomeOfRuns> {
+  if (uses.length === 0) return view;
+  const actions = [...view.actions, ...uses];
+  return { open: view.open, outcome: outcomeOfActions(actions.map((action) => action.outcome)), actions };
+}
+
+/** An event of something paid from the person's Instant Apps credit: an Instant run, or a use of an App added in Orbit. */
+export const paidFromCredit = (event: Pick<LineEvent, 'kind' | 'route'>): boolean => event.kind === 'app_use' && (event.route === 'instant' || event.route === 'added_app');
+
+/**
  * The receipt's state for an outcome: refunded when nothing was taken (none worked and nothing was charged: refunded, or nobody could confirm
  * it and its hold is given back); done for everything else, since something worked or something was taken.
  */
@@ -146,7 +159,7 @@ const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en
  * yet has none. A use recorded without the executor's mark is read by its cost as before.
  */
 export function instantTaken(event: LineEvent): number | null {
-  if (isRecord(event.detail) && event.detail.instant === true) return typeof event.detail.customerMicros === 'number' ? event.detail.customerMicros : null;
+  if (isRecord(event.detail) && (event.detail.instant === true || event.route === 'added_app')) return typeof event.detail.customerMicros === 'number' ? event.detail.customerMicros : null;
   return event.costMicros;
 }
 
@@ -155,7 +168,7 @@ export function instantTaken(event: LineEvent): number | null {
  * (a failed run released its hold, so zero), null when there is no record of it yet or its price is not known yet. Never guessed.
  */
 export function takenForRun(events: readonly LineEvent[], runId: string): number | null {
-  const found = events.find((event) => event.kind === 'app_use' && event.route === 'instant' && isRecord(event.detail) && event.detail.runId === runId);
+  const found = events.find((event) => paidFromCredit(event) && isRecord(event.detail) && event.detail.runId === runId);
   return found ? instantTaken(found) : null;
 }
 
@@ -170,9 +183,9 @@ export function settlingForRun(events: readonly LineEvent[], runId: string): boo
 }
 
 /** The name of an App an Instant use was for, when the event carries it. Only a short name; never anything a person wrote. */
-function appName(detail: unknown): string | null {
+function appName(detail: unknown, limit = 40): string | null {
   const app = isRecord(detail) && typeof detail.app === 'string' ? detail.app.trim() : '';
-  return app && app.length <= 40 ? app : null;
+  return app && app.length <= limit ? app : null;
 }
 
 /** What the model's own thinking ran on, for the note. */
@@ -232,7 +245,17 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
     return found;
   };
   for (const event of events) {
-    if (event.kind === 'app_use' && event.route === 'instant') {
+    if (event.kind === 'app_use' && event.route === 'added_app') {
+      const name = appName(event.detail, 60) ?? 'Apps';
+      const found = group(`added:${name}`, 0, name, true);
+      found.count += event.quantity;
+      const taken = instantTaken(event);
+      if (taken === null) found.unpriced = true;
+      else {
+        found.micros += taken;
+        found.priced = true;
+      }
+    } else if (event.kind === 'app_use' && event.route === 'instant') {
       const name = appName(event.detail);
       const label = name ? `Instant ${name}` : 'Instant Apps';
       const taken = instantTaken(event);
@@ -313,7 +336,7 @@ export function spentOf(state: ReceiptState, chargedMicros: number | null, lines
 /** The category a task is about: what it was opened as, else what it was charged as. */
 export function categoryOf(opened: ReceiptCategory | null, events: readonly LineEvent[]): ReceiptCategory | null {
   if (opened) return opened;
-  if (events.some((event) => event.kind === 'app_use' && event.route === 'instant')) return 'apps';
+  if (events.some(paidFromCredit)) return 'apps';
   if (events.some((event) => event.kind === 'computer_time')) return 'computer';
   return null;
 }

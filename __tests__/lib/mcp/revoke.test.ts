@@ -5,7 +5,7 @@ jest.mock('@/lib/encryption', () => ({ decryptApiKey: (value: string) => value.r
 jest.mock('@/lib/mcp/outbound-guard', () => ({ checkOutboundUrl: jest.fn(async () => ({ allowed: true })) }));
 
 const config = (extra: Record<string, unknown> = {}) =>
-  `enc:${JSON.stringify({ clientId: 'c', clientSecret: 's', accessToken: 'access', refreshToken: 'refresh', revocationUrl: 'https://auth.example.com/revoke', ...extra })}`;
+  `enc:${JSON.stringify({ clientId: 'c', clientSecret: 's', tokenUrl: 'https://auth.example.com/token', accessToken: 'access', refreshToken: 'refresh', revocationUrl: 'https://auth.example.com/revoke', ...extra })}`;
 const originalFetch = global.fetch;
 afterEach(() => {
   global.fetch = originalFetch;
@@ -51,6 +51,33 @@ describe('taking a sign-in back at the app (best effort)', () => {
     global.fetch = open as unknown as typeof fetch;
     expect(await revokeAtApp({ authType: 'oauth', authConfig: config({ clientSecret: undefined }) })).toBe(false);
     expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('says the client in a Basic header first when the App takes only that, and as the client the token was issued to', async () => {
+    const fetchMock = jest.fn(async () => new Response('', { status: 401 }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await revokeAtApp({ authType: 'oauth', authConfig: config({ clientId: 'old', clientSecret: 'o', revocationAuthMethod: 'client_secret_basic', tokenAuthMethod: 'client_secret_basic', next: { clientId: 'new', revocationUrl: 'https://new.example/revoke' } }) });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    // At the old address too: the setup that waits for a sign-in has no tokens of its own
+    expect(url).toBe('https://auth.example.com/revoke');
+    expect((init.headers as Record<string, string>).Authorization).toBe(`Basic ${Buffer.from('old:o').toString('base64')}`);
+    expect(new URLSearchParams(init.body as string).get('client_secret')).toBeNull();
+  });
+
+  it('takes the method for disconnect independently of the method for sign-in', async () => {
+    const send = jest.fn().mockResolvedValue(new Response('', { status: 200 }));
+    global.fetch = send;
+    const authConfig = config({ tokenAuthMethod: 'client_secret_basic', revocationAuthMethod: 'client_secret_post' });
+    expect(await revokeAtApp({ authType: 'oauth', authConfig })).toBe(true);
+    expect(send.mock.calls[0][1].headers.Authorization).toBeUndefined();
+    expect(new URLSearchParams(send.mock.calls[0][1].body).get('client_secret')).toBe('s');
+  });
+
+  it.each([undefined, 'https://accounts.example.com/token', 'https://auth.example.com:8443/token'])('checks the authority of saved disconnect details (%s)', async (tokenUrl) => {
+    global.fetch = jest.fn();
+    expect(await revokeAtApp({ authType: 'oauth', authConfig: config({ tokenUrl }) })).toBe(false);
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 
   it('uses the access token when there is no refresh token', async () => {
