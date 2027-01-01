@@ -5,12 +5,16 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { canManageBots } from '@/lib/bot-permissions';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/db', () => {
+  const prisma = {
     bot: { findUnique: jest.fn(), update: jest.fn() },
     user: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
-  },
-}));
+    // The save holds the bot's row while it writes it
+    $queryRaw: jest.fn(async () => []),
+    $transaction: jest.fn(async (run: (tx: unknown) => unknown): Promise<unknown> => run(prisma)),
+  };
+  return { prisma };
+});
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/bot-permissions', () => {
@@ -50,6 +54,12 @@ describe('PUT /api/bots/:id keeps "Show tool calls" for callers that do not send
     (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', roomId: 'room-123', behaviorConfig: stored });
     expect((await save({ moves: 'wander' })).status).toBe(200);
     expect(savedConfig()).toEqual({ moves: 'wander', showToolCalls: true });
+  });
+
+  it('keeps a short "Answer length" the same way', async () => {
+    (prisma.bot.findUnique as jest.Mock).mockResolvedValue({ id: 'bot-1', roomId: 'room-123', behaviorConfig: { ...stored, answerLength: 'short' } });
+    await save({ moves: 'wander' });
+    expect(savedConfig()).toEqual({ moves: 'wander', showToolCalls: true, answerLength: 'short' });
   });
 
   it('lets an explicit false or true from the caller win', async () => {
