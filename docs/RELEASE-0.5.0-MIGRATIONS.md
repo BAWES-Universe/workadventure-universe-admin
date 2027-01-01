@@ -16,7 +16,8 @@ No server has to stop first and there is no new server setting. Only Orbit is de
 1. Take a database backup.
 2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
 3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
-4. Only if the new Orbit was not up within 15 minutes of `20270101080000_picture_heavy_games_again` running: at least three minutes after the last old Orbit stopped, run that migration's `UPDATE` once more (see its note under "The list").
+4. At least three minutes after the last old Orbit stopped, put back in line the pictures it may have used up while both ran (production data: the owner approves it first):
+   `UPDATE preview_jobs j SET state='waiting',tries=0,lease=NULL,lease_until=NULL,not_before=now() WHERE j.kind='still' AND j.method=3 AND (j.state='rest' OR (j.state='done' AND EXISTS(SELECT 1 FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id WHERE v.id=j.target AND v.blank AND a.kind='app')));`
 
 Going back to the Orbit before this one, after this one has served:
 
@@ -765,7 +766,7 @@ the statements it sends keep working against the new columns, which are all null
 313. `20270101080000_picture_heavy_games_again`
 <!-- migrations:end -->
 
-**Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. If the new Orbit does not come up within that time, run the same `UPDATE` once more when it does, at least three minutes after the last old Orbit stopped: a job that one left half done only then counts as tried.
+**Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. An old Orbit still running can use up a job before or after this, so step 4 of "Cutover for 0.5.15" checks once more after it has stopped.
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
 
