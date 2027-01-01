@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { cleanStepLabel } from '@/lib/computer-redact';
-import { PREVIOUS_ATTEMPT, previousAttemptId, screenHeldByPerson } from '@/lib/computer-values';
+import { goalStopOf, PREVIOUS_ATTEMPT, previousAttemptId, screenHeldByPerson } from '@/lib/computer-values';
 import { endingFacts, effectsOf, fileNameOf, filesMadeBy, outwardOf, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
 
@@ -141,7 +141,8 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       continuesJobId: previousAttemptId(row.continues, botId, personId),
       title: row.title,
       status: row.status as EndedJobNow['status'],
-      endedBy: row.endedBy,
+      // A goal or task's job Orbit stopped by its own rules says which, never "a limit you set"
+      endedBy: goalStopOf(row) ?? row.endedBy,
       endedAt: row.endedAt,
       files: files.slice(0, JOBS_NOW_FILES_MAX),
       why: facts.get(row.id)?.why ?? null,
