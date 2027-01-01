@@ -162,6 +162,7 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
  * That name carries the number of the note that brought it back (`seq` only ever goes up), and once a job has one such name every file added to it is named so too, so a name left behind is never handed out again.
  * The mark is not part of what a person reads (`shownName`): the names under the marks stay unlike one another.
  * One taken back AFTER its copy stays so: the job's folder went with it, and the job ends on it.
+ * `added` stays as it was: a file the job was started with is still one it cannot do without when it is copied again.
  */
 async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number; number: number }, seq: number): Promise<void> {
   const given = await tx.computerJobInput.findUnique({ where: { jobId_botFileId: { jobId, botFileId: file.id } }, select: { id: true, state: true, copiedAt: true } });
@@ -173,7 +174,7 @@ async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { i
     const name = held.some((one) => one !== shownName(one)) ? nameAgain(held) : freeName(file.name.slice(0, 255), held);
     await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name, bytes: file.bytes, added: true, fileNumber: file.number } });
   } else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removing' || given.state === 'dropped' || given.state === 'removed') {
-    await tx.computerJobInput.update({ where: { id: given.id }, data: { name: nameAgain(await others()), state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true, ...(given.copiedAt ? { arrivedBeforeAt: given.copiedAt } : {}) } });
+    await tx.computerJobInput.update({ where: { id: given.id }, data: { name: nameAgain(await others()), state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, ...(given.copiedAt ? { arrivedBeforeAt: given.copiedAt } : {}) } });
   }
 }
 

@@ -25,7 +25,7 @@ import { bringJobFiles } from '@/lib/computer-broker';
 import { jobsNow } from '@/lib/computer-jobs-now';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList } from '@/lib/computer-files';
-import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, removeOneCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK, shownName } from '@/lib/computer-job-files';
+import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, arrivedCommand, removeOneCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK, shownName } from '@/lib/computer-job-files';
 import { POST } from '@/app/api/bots/[id]/computer-jobs/route';
 import { POST as BRING } from '@/app/api/computer/jobs/[jobId]/bring/route';
 import { POST as CONTROL } from '@/app/api/bots/[id]/computer-jobs/control/route';
@@ -2256,6 +2256,19 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await now()).toMatchObject({ name: newest, state: 'pending', failWhy: null });
     });
 
+    it('a file the job was started with stays one it cannot do without when it is given again after a failed copy', async () => {
+      const sara = await owner('stillneeded');
+      const file = await fileOf(sara, { name: 'old.mp3' });
+      const jobId = (await post(sara, { files: [{ ref: file.number }] })).job.id as string;
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      // The copy failed and the runner never heard it: the person gives the file again
+      await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'failed', failWhy: 'machine' } });
+      expect(await tell(sara, jobId, [{ ref: file.number }])).toMatchObject({ ok: true });
+      expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ state: 'pending', added: false });
+      const answer = await bringJobFiles(jobId, { links: { [row.id]: 'http://files.example.test/not-https' } });
+      expect(answer).toEqual({ ok: false, reason: 'file_failed', file: 'old.mp3', why: 'link' });
+    });
+
     /** The server stopped after the file was marked as taken back and before the computer answered the removal. */
     async function stoppedMidRemoval(name: string) {
       const { jobId, old } = await carriedOn(name);
@@ -2585,6 +2598,26 @@ describe('the command that copies a file (a real shell, a pretend curl)', () => 
     spawnSync('ln', ['-s', outside, join(home, 'Inputs', 'job-8')]);
     spawnSync('sh', ['-c', removeCommand('job-8')], { env: envOf(home) });
     expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
+  it('a copy counts as arrived only in the job’s own real folder: through a linked folder nothing is said either way', () => {
+    const home = mkdtempSync(join(dir, 'home-'));
+    const look = (jobId: string) => spawnSync('sh', ['-c', arrivedCommand(jobId, 'a.zip', 5)], { env: envOf(home) }).status;
+    expect(look('job-30')).toBe(1);
+    mkdirSync(join(home, 'Inputs', 'job-30'), { recursive: true });
+    expect(look('job-30')).toBe(1);
+    writeFileSync(join(home, 'Inputs', 'job-30', 'a.zip'), '12345');
+    expect(look('job-30')).toBe(0);
+    // another folder holding a file of that name and size, reached through a link
+    const outside = mkdtempSync(join(dir, 'outside-'));
+    writeFileSync(join(outside, 'a.zip'), '12345');
+    symlinkSync(outside, join(home, 'Inputs', 'job-31'));
+    expect(look('job-31')).toBe(2);
+    const other = mkdtempSync(join(dir, 'home-'));
+    mkdirSync(join(outside, 'job-32'));
+    writeFileSync(join(outside, 'job-32', 'a.zip'), '12345');
+    symlinkSync(outside, join(other, 'Inputs'));
+    expect(spawnSync('sh', ['-c', arrivedCommand('job-32', 'a.zip', 5)], { env: envOf(other) }).status).toBe(2);
   });
 
   it('removing one copy takes that file and nothing else, never through a link, and says when it could not make sure', () => {

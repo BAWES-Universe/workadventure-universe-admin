@@ -167,11 +167,16 @@ export function linkOk(link: unknown): link is string {
 
 /**
  * Whether a copy's file is on the computer: under its name, with the recorded size (a file gets its name only after its size is checked, so one that is there is that copy). Exit 0: there. 1: not there.
- * Anything else says nothing.
+ * Anything else says nothing. As for a copy and a removal, a link where a folder should be says nothing: a file reached through one is not this job's copy.
  */
 export function arrivedCommand(jobId: string, name: string, bytes: number): string {
+  const folder = inputFolder(jobId);
   return [
     'cd "${HOME:-/home/node}" 2>/dev/null || exit 2',
+    `d=${shellQuote(folder)}`,
+    '[ ! -L Inputs ] && [ ! -L "$d" ] || exit 2',
+    '[ -d "$d" ] || exit 1',
+    `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${folder}" ] || exit 2`,
     `f=${shellQuote(copiedPath(jobId, name))}`,
     '[ -f "$f" ] && [ ! -L "$f" ] || exit 1',
     `[ "$(wc -c < "$f" | tr -d '[:space:]')" = "${bytes}" ] || exit 1`,
