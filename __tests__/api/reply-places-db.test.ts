@@ -350,6 +350,24 @@ run('a reply holds its place while it is being made', () => {
       expect(await counted(who)).toBe(1);
     });
 
+    it('names the saved row’s own provider in the books, whatever the report sent again resolves to', async () => {
+      const who = await person('rpprovider');
+      const other = `rp-other-${tag}`;
+      await prisma.botsAiProvider.create({ data: { providerId: other, name: 'Other', type: 'universe-ai', enabled: true } });
+      const sent = { replyId: '$provider', reportId: randomUUID() };
+      const down = [jest.spyOn(prisma.meterEvent, 'createMany').mockRejectedValue(new Error('away') as never), quietly()];
+      expect((await send(who, sent)).status).toBe(503);
+      down.forEach((one) => one.mockRestore());
+
+      expect(await answerOf(send(who, { ...sent, providerId: other }))).toEqual(TRACKED);
+      const [row] = await rowsOf(who);
+      const line = await prisma.meterEvent.findFirstOrThrow({ where: { sourceRef: `bots_ai_usage:${row.id}` }, select: { detail: true } });
+      const saved = await prisma.botsAiUsage.findUniqueOrThrow({ where: { id: row.id }, select: { providerId: true } });
+      expect(saved.providerId).not.toBe(other);
+      expect((line.detail as { providerId?: string }).providerId).toBe(saved.providerId);
+      await prisma.botsAiProvider.delete({ where: { providerId: other } });
+    });
+
     it('is not called tracked while the books lack it, and reaches them when sent again with no second row', async () => {
       const who = await person('rpnobooks');
       const sent = { replyId: '$nobooks', reportId: randomUUID() };
@@ -722,6 +740,89 @@ run('a reply holds its place while it is being made', () => {
       expect(await allowed(busy, '$taking', at(HOUR + 30 * SEC))).toBe(true);
       await claimWork(at(HOUR + MIN), 4);
       expect(await prisma.brickItemRun.count({ where: { itemId: { in: asked }, manual: true, state: 'claimed' } })).toBe(4);
+    });
+
+    /** A look the owner asked for, handed out, then met by their own message before its first paid step. */
+    async function askedThenCrowded(name: string) {
+      await prisma.brickItemRun.updateMany({ where: { state: { in: ['queued', 'claimed'] } }, data: { state: 'dropped', finishedAt: at(HOUR) } });
+      const who = await person(name);
+      await used(who, 27);
+      const item = await watch(who, 'Now');
+      const asked = await changeItem(who.brickId, item, { userId: who.uuid, action: 'run' }, at(HOUR));
+      if (!asked.ok) throw new Error(asked.error);
+      const [look] = (await claim(at(HOUR + SEC), item)).runs;
+      expect(await allowed(who, '$taking', at(HOUR + MIN))).toBe(true);
+      expect(await checkRun(look.runId, look.attempt, at(HOUR + MIN + SEC), 'universe')).toEqual({ ok: false, reason: 'no_room' });
+      const row = () => prisma.brickItemRun.findUniqueOrThrow({ where: { id: look.runId } });
+      return { who, item, look, row };
+    }
+
+    it('keeps a run that was asked for waiting when only a reply on its way is in front of it', async () => {
+      const { item, look, row } = await askedThenCrowded('rpasked');
+      // Waiting, from the moment of the tap, and not one of the runs a day while it does
+      expect(await row()).toMatchObject({ state: 'queued', attempts: 1, claimedAt: at(HOUR), universeAi: false, checkedAttempt: null, countedAt: null });
+      expect(await done(look, at(HOUR + MIN + 2 * SEC))).toMatchObject({ ok: false, status: 409 });
+      expect((await claim(at(HOUR + 2 * MIN), item)).runs).toEqual([]);
+      // The reply's place is gone: it is handed out as a newer try, and the old one can do nothing
+      const [again] = (await claim(at(HOUR + 5 * MIN), item)).runs;
+      expect(again).toMatchObject({ runId: look.runId, attempt: 2 });
+      expect(await checkRun(look.runId, look.attempt, at(HOUR + 5 * MIN + SEC), 'universe')).toEqual({ ok: false, reason: 'stale' });
+      expect(await checkRun(again.runId, again.attempt, at(HOUR + 5 * MIN + SEC), 'universe')).toEqual({ ok: true });
+    });
+
+    it('drops a run that was asked for and still waits too long after the tap', async () => {
+      const { item, row } = await askedThenCrowded('rpaskedlate');
+      expect((await claim(at(HOUR + 16 * MIN), item)).runs).toEqual([]);
+      expect(await row()).toMatchObject({ state: 'dropped', error: 'It was not taken up in time' });
+    });
+
+    it('drops a run that was asked for when the usage is really used up', async () => {
+      await prisma.brickItemRun.updateMany({ where: { state: { in: ['queued', 'claimed'] } }, data: { state: 'dropped', finishedAt: at(HOUR) } });
+      const who = await person('rpaskedspent');
+      await used(who, 27);
+      const item = await watch(who, 'Now');
+      const asked = await changeItem(who.brickId, item, { userId: who.uuid, action: 'run' }, at(HOUR));
+      if (!asked.ok) throw new Error(asked.error);
+      const [look] = (await claim(at(HOUR + SEC), item)).runs;
+      await used(who, 3, 'dm', HOUR + MIN);
+      expect(await checkRun(look.runId, look.attempt, at(HOUR + MIN + SEC), 'universe')).toEqual({ ok: false, reason: 'no_room' });
+      expect(await prisma.brickItemRun.findUniqueOrThrow({ where: { id: look.runId } })).toMatchObject({ state: 'dropped' });
+    });
+
+    /** Nothing left over from other cases is handed out or falls due. */
+    async function quiet() {
+      await prisma.brickItemRun.updateMany({ where: { state: { in: ['queued', 'claimed'] } }, data: { state: 'dropped', finishedAt: at(HOUR) } });
+      await prisma.brickItem.updateMany({ where: { state: 'on' }, data: { state: 'paused', nextDueAt: null, snoozedUntil: null, regularDueAt: null } });
+    }
+
+    it('reaches a run that ran out of time behind one that has to wait', async () => {
+      await quiet();
+      const busy = await person('rpexpiredbusy');
+      const free = await person('rpexpiredfree');
+      await used(busy, 27);
+      const first = await watch(busy, 'Waits');
+      expect((await claim(at(HOUR + MIN), first)).runs).toHaveLength(1);
+      const second = await watch(free, 'Goes on');
+      expect((await claim(at(HOUR + 2 * MIN), second)).runs).toHaveLength(1);
+      expect(await allowed(busy, '$taking', at(HOUR + 29 * MIN))).toBe(true);
+      const work = await claimWork(at(HOUR + 30 * MIN), 1);
+      expect(work.runs).toEqual([expect.objectContaining({ itemId: second, attempt: 2 })]);
+      expect(await prisma.brickItemRun.findFirstOrThrow({ where: { itemId: first } })).toMatchObject({ state: 'claimed', attempts: 1 });
+    });
+
+    it('reaches the same person’s run that needs one reply behind one that needs a whole look', async () => {
+      await quiet();
+      const who = await person('rpexpiredone');
+      const whole = await watch(who, 'Not begun');
+      expect((await claim(at(HOUR + MIN), whole)).runs).toHaveLength(1);
+      const begun = await watch(who, 'Begun');
+      const [look] = (await claim(at(HOUR + 2 * MIN), begun)).runs;
+      expect(await checkRun(look.runId, look.attempt, at(HOUR + 3 * MIN), 'universe')).toEqual({ ok: true });
+      await step(who, look.runId, at(HOUR + 3 * MIN));
+      await used(who, 25, 'dm', HOUR + 4 * MIN);
+      for (const replyId of ['$one', '$two']) expect(await allowed(who, replyId, at(HOUR + 29 * MIN))).toBe(true);
+      const work = await claimWork(at(HOUR + 30 * MIN), 1);
+      expect(work.runs).toEqual([expect.objectContaining({ itemId: begun, runId: look.runId, attempt: 2 })]);
     });
 
     it('counts a look let in a moment before the window was begun in that window', async () => {

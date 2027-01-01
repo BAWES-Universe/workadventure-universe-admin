@@ -280,7 +280,8 @@ export async function POST(request: NextRequest) {
           botId,
           // The bot server's own id for the call, when it sends one, so a report it sends twice is one event in the books
           clientEventId: typeof clientEventId === 'string' && clientEventId ? clientEventId.slice(0, 200) : null,
-          providerId,
+          // The saved row's own: one sent again may resolve the provider differently, and the row and its line name the same one
+          providerId: row.providerId ?? providerId,
           sentProviderId: work?.source === 'universe-ai' ? UNIVERSE_AI_REF : sentProviderId,
           keyOwnerId: row.keyOwnerId,
           talkedUserId: row.talkedUserId,
