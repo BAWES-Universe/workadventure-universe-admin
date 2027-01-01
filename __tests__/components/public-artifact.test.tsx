@@ -6,10 +6,10 @@ import { HEIGHT_SCRIPT, HEIGHT_SCRIPT_HASH, markdownDocument } from '@/lib/artif
 import type { PublicView } from '@/lib/artifact-service';
 
 const UNIVERSE = 'https://play.example';
-const app: PublicView = { title: 'Quests board', kind: 'app', makerName: 'Scout', version: 2, url: 'https://artifacts.example/a/v2.html', content: null };
+const app: PublicView = { title: 'Quests board', kind: 'app', makerName: 'Brick', byName: null, version: 2, url: 'https://artifacts.example/a/v2.html', content: null };
 
 describe('the public artifact page', () => {
-  it('is just the artifact filling the window in a locked frame, with only the floating pill to Universe', () => {
+  it('is just the artifact filling the window in a locked frame, with nothing else on it from the server', () => {
     const html = renderToStaticMarkup(<PublicArtifact view={app} universeUrl={UNIVERSE} />);
     // A link in it opens in a new tab when tapped (a booking, a map), never in place of the game or this page
     expect(html).toContain('sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"');
@@ -17,13 +17,10 @@ describe('the public artifact page', () => {
     expect(html).not.toContain('allow-top-navigation');
     expect(html).toContain('src="https://artifacts.example/a/v2.html"');
     expect(html).toContain('title="Quests board"');
-    expect(html).toContain('Made with Universe');
-    expect(html).toContain(`href="${UNIVERSE}"`);
-    // Opens Universe in a new tab, so the artifact stays open
-    expect(html).toContain('target="_blank"');
-    // No header, box or footer: name, maker and version stay in the game's window
+    // The one button is drawn in the browser (shared-page-button.test), which knows whether this device removed it
+    expect(html).not.toContain('Made with Universe');
+    // No header, box or footer: title and version stay in the game's window
     expect(html).not.toContain('publicArtifactHeader');
-    expect(html).not.toContain('By Scout');
     expect(html).not.toContain('Version 2');
     expect(html).not.toContain('<footer');
     expect(html).not.toContain('<h1');
@@ -35,10 +32,15 @@ describe('the public artifact page', () => {
     expect(html).toContain('data-shared-page');
   });
 
+  it('tells the owner in Orbit it is by them with the Brick', () => {
+    const html = renderToStaticMarkup(<ArtifactBox view={{ ...app, byName: null, makerName: 'Brick' }} mine />);
+    expect(html.replace(/<!-- -->/g, '')).toContain('By you with Brick');
+  });
+
   it('keeps the header and the locked box for the owner in Orbit', () => {
     const html = renderToStaticMarkup(<ArtifactBox view={app} />);
     expect(html).toContain('publicArtifactHeader');
-    expect(html).toContain('By Scout');
+    expect(html).toContain('By Brick');
     // No version numbers in a header (Publish round 2): people have no clue what they mean
     expect(html).not.toContain('Version 2');
     // The address sits in the holder page the frame draws
@@ -122,7 +124,6 @@ describe('the public artifact page', () => {
     const hidden = html.indexOf('print:hidden');
     expect(hidden).toBeGreaterThan(-1);
     expect(html.indexOf('data-testid="downloadPill"')).toBeGreaterThan(hidden);
-    expect(html.indexOf('data-testid="madeWithUniverse"')).toBeGreaterThan(hidden);
     expect(html).toContain('print:h-[var(--document-height,100dvh)]');
   });
 

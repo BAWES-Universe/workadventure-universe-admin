@@ -1,11 +1,12 @@
+import type { Prisma } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { authorizeBotManager, json } from '@/lib/bot-access-api';
 import { isBotHidden } from '@/lib/bot-privacy';
 import { botStands } from '@/lib/brick-purge-lock';
+import { purgeTrash } from '@/lib/drive-trash';
 import { accountOfSaved, addressesLast, addressesStillKept, adoptEmailRows, idsOfAccount, lockPeople, lockForgetNumbers, lockRowMoves } from '@/lib/bot-memory-person';
 import { currentIdOf, earlierIdOf, isSetAsideId, storedPlayerId } from '@/lib/player-id';
 import { forgetFilesWhere, nextFileNumber } from '@/lib/bot-files';
@@ -45,6 +46,11 @@ export async function OPTIONS(request: NextRequest) {
  *
  * Auth: whoever manages the bot.
  */
+/** Forget leaves nothing to put back: the matching deleted files are removed for good. */
+async function forgetTrash(where: Prisma.DriveTrashWhereInput): Promise<void> {
+  while ((await purgeTrash(where)) > 0);
+}
+
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
@@ -60,6 +66,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     // The mark, the memory and the files go together or not at all: a step that fails leaves everything, the button too
     if ('everyone' in parsed.data) {
+      // Before the rest, so a try that stops here can be made again; and after it, for what was deleted meanwhile
+      await forgetTrash({ botId: id });
       const files = forgetFilesWhere(id, 'everyone');
       const locks = async (tx: Prisma.TransactionClient) => {
         await lockRowMoves(tx, id);
@@ -75,9 +83,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // look takes out all the others, so the counter is not held for long
         await nextFileNumber(tx, id);
         await deleteFileRowsIn(tx, files);
+        await tx.brickCorrection.deleteMany({ where: { botId: id } });
         return rows.count;
       }, { first: locks });
       if (deleted === null) return json(request, { error: 'Brick not found' }, 404);
+      await forgetTrash({ botId: id });
       return json(request, { forgotten: deleted, everyone: true });
     }
 
@@ -95,6 +105,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const pickedUserId = person.userId ?? movedAs ?? null;
     const who = storedPlayerId(currentIdOf(pickedAs));
     const history = earlierIdOf(who);
+    // Their deleted files of this Brick go too, for good. Only an account has a Drive, so only a picked account has any.
+    // Before the memory goes (a try that stops here can be made again: the person is still listed)
+    if (pickedUserId) await forgetTrash({ botId: id, ownerId: pickedUserId });
     // Who the person is: their account, where the picked row named one, and every name it goes by
     const identify = async (tx: Prisma.TransactionClient) => {
       const now = await tx.botsMemory.findFirst({ where: { id: person.id }, select: { userUuid: true, userId: true } });
@@ -158,6 +171,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       for (const userUuid of addressesLast(names)) if (tell(userUuid)) await tx.botMemoryForget.create({ data: { botId: id, userUuid } });
       const picked = await tx.botsMemory.deleteMany({ where: { id: person.id } });
       const others = theirs.length > 0 ? await tx.botsMemory.deleteMany({ where: { botId: id, AND: [{ OR: theirs }, ownRows] } }) : { count: 0 };
+      // Deleted files first: one put back meanwhile is then there for the statements below
+      for (const name of names) {
+        // So putting one back never brings them back
+        if (name) await tx.$executeRaw`UPDATE "drive_trash" SET "row" = jsonb_set("row", '{seenBy}', ("row"->'seenBy') - ${name}::text) WHERE "bot_id" = ${id} AND jsonb_exists("row"->'seenBy', ${name}::text)`;
+      }
       const deleteFiles = async () => {
         for (const name of names) if (name) await deleteFileRowsIn(tx, { AND: [forgetFilesWhere(id, { userUuid: name, userId: ownerId }), ownFiles] });
       };
@@ -170,6 +188,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       for (const name of names) {
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
       }
+      if (ownerId) await tx.brickCorrection.deleteMany({ where: { botId: id, ownerId } });
       if (removed) return 'gone' as const;
       // One person, even where the row picked was folded into their other one a moment ago
       return picked.count || Math.min(others.count, 1);
@@ -178,6 +197,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     let forgotten = await forget();
     for (let again = 0; forgotten === null && again < 2; again++) forgotten = await forget();
     if (forgotten === null) throw new Error('Who to forget kept changing');
+    // And any deleted while this ran
+    if (pickedUserId) await forgetTrash({ botId: id, ownerId: pickedUserId });
     if (forgotten === 'gone') return json(request, { error: 'The Brick does not remember that person.' }, 404);
     return json(request, { forgotten, everyone: false });
   } catch (error) {

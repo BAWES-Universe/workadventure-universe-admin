@@ -15,6 +15,7 @@ import { prisma } from '@/lib/db';
 import { setAdapterForTests, type InstantAdapter, type InstantCall, type InstantLog, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { applyLateEvidence, evaluatePause, exposureIn, giveBack, instantRunKey, reconcileRun, runInstant, setInstantHooks } from '@/lib/instant/executor';
 import { setInstantFunds, shutFunds, type InstantFunds } from '@/lib/instant/funds';
+import { createInstantFunds } from '@/lib/funding/instant-funds';
 import { getInstantPause, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
 import { checkPriceDrift, forgetDriftClock, sweepInstant } from '@/lib/instant/sweep';
 import { customerAmountOf, instantReportingGaps, instantRunsUnsettled, reportInstantRun, repairInstantReporting } from '@/lib/instant/report';
@@ -638,6 +639,25 @@ run('the bounded Instant executor, in a real database', () => {
       expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_over_top' });
     });
 
+    it('an over-price charge stops every action even while customer settlement is waiting', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      f.state.settleOk = false;
+      const key = callId();
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'pending', chargeMicros: TOP * 5 });
+      await runInstant(ask({ callId: key }), { adapter: p.adapter, funds: f.funds });
+      const rowId = await runIdOf(key);
+      const stopped = await getInstantPause();
+      expect(stopped).toMatchObject({ paused: true, reason: 'price_over_top' });
+      expect(await runInstant(ask({ tool: 'TAVILY_SEARCH' }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'paused' });
+      expect(p.sent).toHaveLength(1);
+      f.state.settleOk = true;
+      await reconcileRun(rowId, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + MIN) });
+      expect(await runOf(rowId)).toMatchObject({ customerState: 'charged', customerMicros: BigInt(TOP) });
+      expect(await getInstantPause()).toEqual(stopped);
+    });
+
     it('our provider cost counts the call fee the same way measured or estimated: the table price settles at the top price, one micro more stops Instant', async () => {
       await setLimits();
       const p = fakeProvider();
@@ -775,6 +795,44 @@ run('the bounded Instant executor, in a real database', () => {
       await reconcileRun(open.id, { funds: f.funds, adapter: p.adapter, now: new Date(Date.now() + 6 * MIN) });
       expect(await runOf(open.id)).toMatchObject({ state: 'refused' });
       expect(f.left()).toBe(1_000_000);
+    });
+
+    it('with the real credit books: a hold written before the books failed is given back, never left held under a closed run', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const month = new Date().toISOString().slice(0, 7);
+      const account = await prisma.fundingAccount.create({ data: { kind: 'person', ownerKey: `${sara}-real-${tag}`, name: 'Sara', budgetMicros: BigInt(100_000_000) } });
+      const lot = await prisma.creditLot.create({
+        data: { slotKey: 'base:instant_apps', subjectKey: `person:${sara}`, periodKey: month, fundingAccountId: account.id, personId: sara, source: 'default', amountMicros: BigInt(1_000_000), covers: ['instant_apps'], startsAt: new Date(`${month}-01T00:00:00Z`) },
+      });
+      const funds = createInstantFunds();
+      // The hold is written and committed, then the connection is lost before the answer reaches the adapter
+      const original = prisma.$transaction.bind(prisma) as (...args: unknown[]) => Promise<unknown>;
+      let failed = false;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementation(((...args: unknown[]) =>
+        original(...args).then(async (result) => {
+          if (!failed && (await prisma.creditHold.count({ where: { personId: sara } })) > 0) {
+            failed = true;
+            throw new Error('connection lost after commit');
+          }
+          return result;
+        })) as never);
+      jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const outcome = await runInstant(ask({ arguments: { query: 'real-lost' } }), { adapter: p.adapter, funds });
+        expect(outcome).toMatchObject({ status: 'refused', reason: 'credit_unavailable' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(failed).toBe(true);
+      // Nothing is left held: the person's credit is whole again, and the provider was never called
+      const holds = await prisma.creditHold.findMany({ where: { personId: sara } });
+      expect(holds.length).toBeGreaterThan(0);
+      expect(holds.every((hold) => hold.state === 'released')).toBe(true);
+      expect(p.sent).toHaveLength(0);
+      await prisma.creditHold.deleteMany({ where: { personId: sara } });
+      await prisma.creditLot.deleteMany({ where: { id: lot.id } });
+      await prisma.fundingAccount.deleteMany({ where: { id: account.id } });
     });
 
     it('when the books do not take the release, the hold stays and the sweep says it again', async () => {
@@ -1211,7 +1269,7 @@ run('the bounded Instant executor, in a real database', () => {
       const world = await prisma.world.create({ data: { universeId: universe.id, slug: 'hq', name: 'HQ' } });
       const room = await prisma.room.create({ data: { worldId: world.id, slug: 'lobby', name: 'Lobby' } });
       const roomBot = (await prisma.bot.create({ data: { name: `Room ${tag}`, roomId: room.id } as never })).id;
-      const gone = (await prisma.bot.create({ data: { name: `Gone ${tag}`, ownerId: sara, roomId: null, deletedAt: new Date(), goneAt: new Date(Date.now() + 86_400_000), enabled: false } as never })).id;
+      const gone = (await prisma.bot.create({ data: { name: `Gone ${tag}`, ownerId: sara, roomId: null, deletedAt: new Date(), goneAt: new Date(Date.now() + 86_400_000), enabled: false, enabledBeforeDelete: true } as never })).id;
       const off = (await prisma.bot.create({ data: { name: `Off ${tag}`, ownerId: sara, roomId: null, enabled: false } as never })).id;
       try {
         for (const id of [roomBot, gone, off, randomUUID(), null]) expect(await listFor(id)).toMatchObject({ ready: true, tools: [] });
@@ -1852,17 +1910,19 @@ run('the bounded Instant executor, in a real database', () => {
   describe('review findings on pausing and on what the books confirm', () => {
     afterEach(() => setInstantHooks(undefined));
 
-    it('an ask that waited for the person’s rules while Instant was paused is stopped, and holds and sends nothing', async () => {
+    it.each(['manual', 'failure_rate', 'price_over_top'])('a %s stop while the ask waited for the person’s rules holds and sends nothing and records who noticed', async (reason) => {
       await setLimits();
       const p = fakeProvider();
       const f = fakeFunds(1_000_000);
       const { pauseInstant } = await import('@/lib/instant/state');
-      setInstantHooks({ beforeRun: async () => { await pauseInstant('manual', sara); return null; } });
+      await prisma.stopSeen.deleteMany({ where: { stopKey: 'instant', personId: sara } });
+      setInstantHooks({ beforeRun: async () => { await pauseInstant(reason, sara); return null; } });
       const key = callId();
       expect(await runInstant(ask({ callId: key }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'paused' });
       expect(f.funds.reserve).not.toHaveBeenCalled();
       expect(p.instant.run).not.toHaveBeenCalled();
       expect(await prisma.instantRun.count({ where: { runKey: instantRunKey(brick, key) } })).toBe(0);
+      expect(await prisma.stopSeen.count({ where: { stopKey: 'instant', personId: sara } })).toBe(1);
     });
 
     it('a duplicate of a call whose run was saved while it waited is answered with that run, not "paused"; another person’s is "not_owner"', async () => {
@@ -4248,6 +4308,17 @@ run('the bounded Instant executor, in a real database', () => {
       const after = await runOf(rowId);
       expect(after.detail).toMatchObject({ lateBatch: 1, lateToldAt: expect.any(String), lateEvidence: { status: 'success', chargeMicros: TOP - 1_000 }, adjustment: { estimatedMicros: TOP, verifiedMicros: TOP - 1_000 + FEE } });
       expect(after.providerBasis).toBe('measured');
+    });
+
+    it.each(['failed', 'success'] as const)('late %s evidence within the price cannot reopen a global stop', async (status) => {
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      const one = await released(p, f);
+      const { pauseInstant } = await import('@/lib/instant/state');
+      const stopped = await pauseInstant('price_over_top', sara);
+      await prisma.$transaction((tx) => applyLateEvidence(one.row, p.line(one.row.providerUserId, status, TOP - FEE), tx, new Date(one.at.getTime() + 60 * MIN)));
+      expect(await getInstantPause()).toEqual(stopped);
+      expect(f.left()).toBe(1_000_000);
     });
 
     it('a late charge counts the call fee before it is held against the top price: the table price stops nothing, one micro more stops Instant', async () => {

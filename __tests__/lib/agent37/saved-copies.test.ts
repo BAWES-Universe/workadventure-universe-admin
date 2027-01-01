@@ -1,12 +1,18 @@
 import { randomBytes } from 'node:crypto';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { Readable } from 'node:stream';
 
 const stored = new Map<string, Buffer>();
+// When the bucket says an object was written, where a test sets it
+const writtenAt = new Map<string, Date>();
+// The database's clock, where a test holds it apart from this server's
+let databaseNow: number | null = null;
 // The signal each copy into place was sent with (a copy that is not bounded could land after the row that names it was taken)
 const copySignals: Array<AbortSignal | undefined> = [];
 const deleteSignals: Array<AbortSignal | undefined> = [];
 const getSignals: Array<AbortSignal | undefined> = [];
+const listSignals: Array<AbortSignal | undefined> = [];
+const headSignals: Array<AbortSignal | undefined> = [];
 // Bodies a test hands out for a key to read (a download that is still coming)
 const openBodies = new Map<string, Readable>();
 let abortCalled = false;
@@ -16,10 +22,13 @@ let failCopy = false;
 let purged = false;
 const writes = new Map<string, { botId: string; expiresAt: Date }>();
 let failDeletes = false;
+// What else reaches the bucket while a delete is on its way, where a test sets it
+let whileDeleting: ((key: string) => void) | null = null;
 let copyTimesOut = false;
 let failGet: false | 'unavailable' | 'bucket' = false;
 jest.mock('@/lib/db', () => ({
   prisma: {
+    $queryRaw: async () => [{ ms: databaseNow ?? Date.now() }],
     brickPurge: { count: async () => (purged ? 1 : 0) },
     savedCopyWrite: {
       create: async ({ data }: { data: { botId: string; expiresAt: Date } }) => {
@@ -39,6 +48,7 @@ jest.mock('@/lib/artifact-storage', () => ({
       send: async (command: { input: { Key: string; CopySource?: string } }, options?: { abortSignal?: AbortSignal }) => {
         const kind = command.constructor.name;
         if (kind === 'GetObjectCommand') getSignals.push(options?.abortSignal);
+        if (kind === 'HeadObjectCommand') headSignals.push(options?.abortSignal);
         if (kind === 'CopyObjectCommand') {
           if (failCopy) throw new Error('bucket could not copy');
           copySignals.push(options?.abortSignal);
@@ -47,6 +57,7 @@ jest.mock('@/lib/artifact-storage', () => ({
           return {};
         }
         if (kind === 'ListObjectsV2Command') {
+          listSignals.push(options?.abortSignal);
           const input = command.input as unknown as { Prefix: string; ContinuationToken?: string; StartAfter?: string };
           // As a real bucket: the token is the last key read, so deleting while listing never skips one. Two to a page.
           const keys = [...stored.keys()].filter((key) => key.startsWith(input.Prefix) && (!input.ContinuationToken || key > input.ContinuationToken) && (!input.StartAfter || key > input.StartAfter)).sort();
@@ -61,12 +72,13 @@ jest.mock('@/lib/artifact-storage', () => ({
         if (kind === 'DeleteObjectCommand') {
           deleteSignals.push(options?.abortSignal);
           if (failDeletes) throw new Error('bucket would not delete');
+          whileDeleting?.(command.input.Key);
           stored.delete(command.input.Key);
           return {};
         }
         const file = stored.get(command.input.Key);
         if (!file) throw Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } });
-        return { ContentLength: file.length, LastModified: new Date('2026-11-14T12:00:00Z') };
+        return { ContentLength: file.length, LastModified: writtenAt.get(command.input.Key) ?? new Date('2026-11-14T12:00:00Z') };
       },
     },
   }),
@@ -91,7 +103,11 @@ jest.mock('@aws-sdk/lib-storage', () => ({
   },
 }));
 
-import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, savedCopyKey, savedCopyOf, storeSavedCopy } from '@/lib/agent37/saved-copies';
+import { COPY_OVERHEAD, CopyOutcomeUnknown, SavedCopyMissing, deleteSavedCopy, listSealed, openSavedCopy, openSealedStream, legacyCopyKey, latestSavedCopy, savedCopyOf, sealedInfo, storeSavedCopy } from '@/lib/agent37/saved-copies';
+
+/** The names of a Brick's published copies, oldest first, and the newest of them. */
+const published = (botId: string) => [...stored.keys()].filter((key) => key.startsWith(`computer-saves/${botId}.v`)).sort();
+const saved = (botId: string) => published(botId).pop() as string;
 
 const webStream = (...parts: Buffer[]) => Readable.toWeb(Readable.from(parts)) as unknown as ReadableStream<Uint8Array>;
 
@@ -100,15 +116,20 @@ beforeAll(() => {
 });
 beforeEach(() => {
   stored.clear();
+  writtenAt.clear();
+  databaseNow = null;
   copySignals.length = 0;
   deleteSignals.length = 0;
   getSignals.length = 0;
+  headSignals.length = 0;
+  listSignals.length = 0;
   abortCalled = false;
   failUpload = false;
   failCopy = false;
   purged = false;
   writes.clear();
   failDeletes = false;
+  whileDeleting = null;
   copyTimesOut = false;
   failGet = false;
 });
@@ -139,6 +160,12 @@ describe('opening a stored copy: the request and the response are let go', () =>
     expect(getSignals[1]).toBeUndefined();
   });
 
+  it('sends the signal with the request for what is known of a copy, so that wait can be given up too', async () => {
+    const give = new AbortController();
+    await sealedInfo('computer-saves/none.ubc', give.signal).catch(() => undefined);
+    expect(headSignals).toEqual([give.signal]);
+  });
+
   it('lets go of the response when the bucket answered but the copy cannot be opened (no key to open it with)', async () => {
     const body = new Readable({ read() {} });
     openBodies.set('computer-cold/bot-1/x', body);
@@ -159,7 +186,7 @@ describe('the saved copy of a Brick computer’s files', () => {
 
   it('stores the folder encrypted, so the bucket never holds anything readable, and reads back whole', async () => {
     const info = await storeSavedCopy('bot-1', webStream(archive.subarray(0, 100), archive.subarray(100)));
-    const file = stored.get(savedCopyKey('bot-1')) as Buffer;
+    const file = stored.get(saved('bot-1')) as Buffer;
     expect(file.includes(archive.subarray(20, 60))).toBe(false);
     expect(file.length).toBe(archive.length + COPY_OVERHEAD);
     expect(info.bytes).toBe(archive.length);
@@ -227,7 +254,7 @@ describe('the saved copy of a Brick computer’s files', () => {
       })(),
     );
     await expect(storeSavedCopy('bot-late', Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>)).rejects.toThrow('deleted while its files were being saved');
-    expect(stored.has(savedCopyKey('bot-late'))).toBe(false);
+    expect(published('bot-late')).toEqual([]);
     expect(writes.size).toBe(0);
   });
 
@@ -240,7 +267,7 @@ describe('the saved copy of a Brick computer’s files', () => {
       })(),
     );
     await expect(storeSavedCopy('bot-slow', Readable.toWeb(settledStream) as unknown as ReadableStream<Uint8Array>)).rejects.toThrow('no longer allowed');
-    expect(stored.has(savedCopyKey('bot-slow'))).toBe(false);
+    expect(published('bot-slow')).toEqual([]);
     expect([...stored.keys()].filter((key) => key.includes('bot-slow'))).toEqual([]);
     // Its window ran out while it was uploading
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
@@ -252,7 +279,7 @@ describe('the saved copy of a Brick computer’s files', () => {
         })(),
       );
       await expect(storeSavedCopy('bot-slow', Readable.toWeb(slowStream) as unknown as ReadableStream<Uint8Array>)).rejects.toThrow('no longer allowed');
-      expect(stored.has(savedCopyKey('bot-slow'))).toBe(false);
+      expect(published('bot-slow')).toEqual([]);
     } finally {
       jest.useRealTimers();
     }
@@ -271,32 +298,34 @@ describe('the saved copy of a Brick computer’s files', () => {
     );
     await expect(storeSavedCopy('bot-late', Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>)).rejects.toThrow();
     expect(writes.size).toBe(1);
-    expect(stored.has(savedCopyKey('bot-late'))).toBe(true);
+    expect(published('bot-late')).toHaveLength(1);
   });
 
   it('refuses a copy that was changed', async () => {
     await storeSavedCopy('bot-1', webStream(archive));
-    const file = Buffer.from(stored.get(savedCopyKey('bot-1')) as Buffer);
+    const file = Buffer.from(stored.get(saved('bot-1')) as Buffer);
     file[30] ^= 1;
     expect(() => openSavedCopy(file)).toThrow();
   });
 
   it('a stream that ends before the gzip does is not saved, and the earlier copy stays', async () => {
     await storeSavedCopy('bot-1', webStream(archive));
-    const before = Buffer.from(stored.get(savedCopyKey('bot-1')) as Buffer);
+    const name = saved('bot-1');
+    const before = Buffer.from(stored.get(name) as Buffer);
     await expect(storeSavedCopy('bot-1', webStream(archive.subarray(0, archive.length - 40)))).rejects.toThrow();
     expect(abortCalled).toBe(true);
-    expect([...stored.keys()]).toEqual([savedCopyKey('bot-1')]);
-    expect((stored.get(savedCopyKey('bot-1')) as Buffer).equals(before)).toBe(true);
+    expect([...stored.keys()]).toEqual([name]);
+    expect((stored.get(name) as Buffer).equals(before)).toBe(true);
   });
 
   it('a copy step that throws leaves no staging object behind, the earlier copy stays, and its row is kept for the purge to settle', async () => {
     await storeSavedCopy('bot-1', webStream(archive));
-    const before = Buffer.from(stored.get(savedCopyKey('bot-1')) as Buffer);
+    const name = saved('bot-1');
+    const before = Buffer.from(stored.get(name) as Buffer);
     failCopy = true;
     await expect(storeSavedCopy('bot-1', webStream(archive))).rejects.toThrow('bucket could not copy');
-    expect([...stored.keys()]).toEqual([savedCopyKey('bot-1')]);
-    expect((stored.get(savedCopyKey('bot-1')) as Buffer).equals(before)).toBe(true);
+    expect([...stored.keys()]).toEqual([name]);
+    expect((stored.get(name) as Buffer).equals(before)).toBe(true);
     // The save's row stays: a reset connection after the request went out may still let the copy land, so only the purge may settle the row once it is stale
     expect(writes.size).toBe(1);
   });
@@ -315,19 +344,140 @@ describe('the saved copy of a Brick computer’s files', () => {
     await expect(storeSavedCopy('bot-1', endless)).rejects.toThrow('bucket refused');
   }, 10_000);
 
+  const at = (minute: number) => new Date(Date.UTC(2026, 10, 14, 12, minute));
+  const savedText = (botId: string) => gunzipSync(openSavedCopy(stored.get(saved(botId)) as Buffer)).toString();
+
+  it('never lets a save asked for earlier take the place of a newer one, however late it finishes', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slow = Readable.from(
+      (async function* () {
+        await gate;
+        yield gzipSync(Buffer.from('older'));
+      })(),
+    );
+    const older = storeSavedCopy('bot-1', Readable.toWeb(slow) as unknown as ReadableStream<Uint8Array>, at(1));
+    await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('newer'))), at(2));
+    release();
+    await older;
+    expect(published('bot-1')).toHaveLength(1);
+    expect(savedText('bot-1')).toBe('newer');
+  });
+
+  it('does not take a copy that lands late at the bucket, under an older name, for the saved one; the next save takes it away', async () => {
+    await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('newer'))), at(2));
+    const name = saved('bot-1');
+    stored.set('computer-saves/bot-1.v000000000000001.late.ubc', Buffer.alloc(COPY_OVERHEAD + 1));
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe((stored.get(name) as Buffer).length - COPY_OVERHEAD);
+    await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('newest'))), at(3));
+    expect(published('bot-1')).toHaveLength(1);
+    expect(savedText('bot-1')).toBe('newest');
+  });
+
+  it('returns the exact object to open and the request time even when the upload finishes late', async () => {
+    const key = `computer-saves/bot-1.v${String(at(1).getTime()).padStart(15, '0')}.second.ubc`;
+    stored.set(key, Buffer.alloc(COPY_OVERHEAD + 14));
+    stored.set('computer-saves/bot-1.vpending.ubc.new', Buffer.alloc(COPY_OVERHEAD + 3));
+    writtenAt.set(key, at(9));
+    const { signal } = new AbortController();
+    const copy = await latestSavedCopy('bot-1', signal);
+    expect(copy?.key).toBe(key);
+    expect(copy?.info.savedAt).toEqual(at(1));
+    expect(listSignals).toEqual([signal]);
+    expect(headSignals).toEqual([signal, signal]);
+    expect(await savedCopyOf('bot-1')).toEqual(copy?.info);
+    stored.set(legacyCopyKey('bot-1'), Buffer.alloc(COPY_OVERHEAD + 7));
+    writtenAt.set(legacyCopyKey('bot-1'), at(3));
+    expect((await latestSavedCopy('bot-1'))?.key).toBe(legacyCopyKey('bot-1'));
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
+  });
+
+  it('still reads a copy kept under the one older name, and reads the newer one once it is published', async () => {
+    stored.set(legacyCopyKey('bot-1'), Buffer.alloc(COPY_OVERHEAD + 7));
+    stored.set(legacyCopyKey('bot-10'), Buffer.from('another Brick whose id starts the same'));
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
+    await storeSavedCopy('bot-1', webStream(archive));
+    expect(stored.has(legacyCopyKey('bot-10'))).toBe(true);
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(archive.length);
+  });
+
+  /** As a server from before each save had its own name writes its copy. */
+  const saveUnderTheOldName = (botId: string, bytes: number, when: Date) => {
+    stored.set(legacyCopyKey(botId), Buffer.alloc(COPY_OVERHEAD + bytes));
+    writtenAt.set(legacyCopyKey(botId), when);
+  };
+
+  it('keeps a copy an older server saved while this save was running, and reads it as the saved one', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slow = Readable.from(
+      (async function* () {
+        await gate;
+        yield archive;
+      })(),
+    );
+    const mine = storeSavedCopy('bot-1', Readable.toWeb(slow) as unknown as ReadableStream<Uint8Array>, at(1));
+    saveUnderTheOldName('bot-1', 7, at(2));
+    release();
+    expect((await mine).bytes).toBe(7);
+    expect(stored.has(legacyCopyKey('bot-1'))).toBe(true);
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
+  });
+
+  it('reads a copy saved under the old name after a roll back, until a newer save outranks it', async () => {
+    await storeSavedCopy('bot-1', webStream(archive), at(1));
+    saveUnderTheOldName('bot-1', 7, at(3));
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
+    await storeSavedCopy('bot-1', webStream(archive), at(4));
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(archive.length);
+  });
+
+  it('keeps a copy an older server saves while the earlier ones are being taken away', async () => {
+    saveUnderTheOldName('bot-1', 3, at(0));
+    await storeSavedCopy('bot-1', webStream(archive), at(1));
+    whileDeleting = (key) => {
+      if (!key.startsWith('computer-saves/bot-1.v')) return;
+      whileDeleting = null;
+      saveUnderTheOldName('bot-1', 7, at(3));
+    };
+    await storeSavedCopy('bot-1', webStream(archive), at(2));
+    expect(whileDeleting).toBeNull();
+    expect(published('bot-1')).toHaveLength(1);
+    expect((await savedCopyOf('bot-1'))?.bytes).toBe(7);
+  });
+
+  it('tells the names by the database’s clock, so a server whose own runs ahead does not beat the saves made after it', async () => {
+    const real = Date.now();
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      // This server is ten minutes ahead of the database
+      jest.setSystemTime(real + 10 * 60_000);
+      databaseNow = real;
+      await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('older'))));
+      // A minute later, from a server whose clock agrees with the database
+      jest.setSystemTime(real + 60_000);
+      databaseNow = real + 60_000;
+      await storeSavedCopy('bot-1', webStream(gzipSync(Buffer.from('newer'))));
+      expect(savedText('bot-1')).toBe('newer');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('says nothing is saved for a Brick that has no copy', async () => {
     expect(await savedCopyOf('nobody')).toBeNull();
   });
 
   it('deletes everything kept of a Brick for good: the saved copy and every staged object, across pages, and nobody else\'s', async () => {
-    stored.set(savedCopyKey('bot-1'), Buffer.from('saved'));
+    stored.set(legacyCopyKey('bot-1'), Buffer.from('saved'));
+    stored.set('computer-saves/bot-1.v000000000000001.old.ubc', Buffer.from('a published copy'));
     stored.set('computer-saves/bot-1.attempt-a.ubc.new', Buffer.from('staged a'));
     stored.set('computer-saves/bot-1.attempt-b.ubc.new', Buffer.from('staged b'));
     stored.set('computer-saves/bot-1.attempt-c.ubc.new', Buffer.from('staged c'));
-    stored.set(savedCopyKey('bot-10'), Buffer.from('another Brick whose id starts the same'));
-    stored.set(savedCopyKey('bot-2'), Buffer.from('another Brick'));
+    stored.set(legacyCopyKey('bot-10'), Buffer.from('another Brick whose id starts the same'));
+    stored.set(legacyCopyKey('bot-2'), Buffer.from('another Brick'));
     await deleteSavedCopy('bot-1');
-    expect([...stored.keys()].sort()).toEqual([savedCopyKey('bot-10'), savedCopyKey('bot-2')].sort());
+    expect([...stored.keys()].sort()).toEqual([legacyCopyKey('bot-10'), legacyCopyKey('bot-2')].sort());
     expect(await savedCopyOf('bot-1')).toBeNull();
     // Asked for a Brick with nothing kept it is the same answer
     await expect(deleteSavedCopy('bot-1')).resolves.toBeUndefined();

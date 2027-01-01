@@ -912,8 +912,8 @@ run('a Brick’s computer, in a real database', () => {
       await giveComputer(sara.brickId, sara.id);
       const failed = await startJob({ botId: sara.brickId, personId: sara.id, title: 'A' }, NOW);
       if (!failed.ok) throw new Error('no');
-      // The first write of its time fails; the sweep writes it again, and the decision is the same
-      (meter.recordMeterEvent as jest.Mock).mockRejectedValueOnce(new Error('books down'));
+      // Every try of the ending to write its time fails; the sweep writes it again, and the decision is the same
+      (meter.recordMeterEvent as jest.Mock).mockRejectedValueOnce(new Error('books down')).mockRejectedValueOnce(new Error('books down')).mockRejectedValueOnce(new Error('books down'));
       await finishJob(failed.job.id, 'failed', minutes(4), null, 'ours');
       expect(await prisma.meterEvent.count({ where: { eventId: `computer:${failed.job.id}:time` } })).toBe(0);
       await sweepComputers(minutes(10));
@@ -1181,7 +1181,7 @@ run('a Brick’s computer, in a real database', () => {
       const b = await startJob({ botId: sara.brickId, personId: sara.id, title: 'B' }, NOW);
       if (!a.ok || !b.ok) throw new Error('no');
       // The Brick is marked deleted, but this job was made after the stop listed its jobs: it is still in line
-      await prisma.bot.update({ where: { id: sara.brickId }, data: { deletedAt: NOW, goneAt: minutes(60 * 24 * 30), enabled: false } });
+      await prisma.bot.update({ where: { id: sara.brickId }, data: { deletedAt: NOW, goneAt: minutes(60 * 24 * 30), enabled: false, enabledBeforeDelete: true } });
       // Its ending is closed (its files were handed over): a finished job whose ending is still open keeps the machine awake for its hand-over
       await prisma.computerJob.update({ where: { id: a.job.id }, data: { status: 'done', endedAt: NOW, endClosedAt: NOW } });
       const before = woke();

@@ -418,6 +418,8 @@ export async function forgetMyEverything(botId: string, who: Remembering): Promi
     // What the Brick kept of a long file review (notes it wrote about their files) is something it remembers about them too: it goes with the rest. The files themselves stay
     await tx.fileReview.deleteMany({ where: { botId, personId: who.userId } });
     await clearOwnerCheckReferences(tx, botId, who.userId);
+    // And how they like things done, when it is their own Brick
+    await tx.brickCorrection.deleteMany({ where: { botId, ownerId: who.userId } });
     return count;
   }, { timeout: 70_000, maxWait: 10_000 });
 }
@@ -510,6 +512,8 @@ export async function addressesStillKept(tx: MemoryTx, botId: string, savedIds: 
       SELECT "user_uuid" AS "ref" FROM "bots_memory" WHERE "bot_id" = ${botId}
       UNION SELECT "person_ref" FROM "bot_files" WHERE "bot_id" = ${botId}
       UNION SELECT unnest("seen_by") FROM "bot_files" WHERE "bot_id" = ${botId}
+      UNION SELECT "row"->>'personRef' FROM "drive_trash" WHERE "bot_id" = ${botId}
+      UNION SELECT jsonb_array_elements_text("row"->'seenBy') FROM "drive_trash" WHERE "bot_id" = ${botId} AND jsonb_typeof("row"->'seenBy') = 'array'
     ) x WHERE x."ref" ~ ${email}`;
   const wanted = new Set(savedIds);
   return found.flatMap(({ ref }) => (wanted.has(storedPlayerId(ref)) ? [ref] : []));
