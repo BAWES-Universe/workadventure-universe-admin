@@ -22,6 +22,7 @@ Going back to the Orbit before this one, after this one has served:
 
 - `20261231110000_discover_maker_pages_always_on` turns off a saved maker name that is the account's own. The older Orbit reads that as "page off", so those maker pages do not show until this Orbit serves again. Nothing is deleted.
 - It does not fill the new Library and pin columns; they stay empty for what it writes.
+- A hidden maker page that showed the account's own name, and was given a new name while an older Orbit served beside this one, is on in it.
 
 ## Cutover for 0.5.14: in this order
 

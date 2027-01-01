@@ -338,10 +338,13 @@ async function saveWords(tx: Tx, userId: string, sent: { name?: string; bio?: st
     await tx.discoverMaker.update({ where: { userId }, data: { name: parsed.data, enabled: parsed.data !== shownName(account.name)?.slice(0, 100).trim() } });
   }
   const bio = sent.bio?.trim();
-  // A line that is the one kept on the page is a form an older Orbit filled, not a change of the profile
-  if (bio !== undefined && bio !== (account.visitCard?.bio ?? '').trim() && !(bio && bio === page.bio.trim())) {
-    await tx.visitCard.upsert({ where: { userId }, create: { userId, bio: bio || null, links: [] }, update: { bio: bio || null } });
-  }
+  const said = (account.visitCard?.bio ?? '').trim();
+  // The line kept on the page, sent over a profile that says something else, is a form an older Orbit filled and not a change
+  if (bio === undefined || bio === said || (bio && said && bio === page.bio.trim())) return;
+  await tx.visitCard.upsert({ where: { userId }, create: { userId, bio: bio || null, links: [] }, update: { bio: bio || null } });
+  // Kept on the page too, where it fits, for an older Orbit and so the next change is told from this one. The profile is written first:
+  // the trigger on this column then finds its words already there
+  await tx.discoverMaker.update({ where: { userId }, data: { bio: [...bio].length <= 280 ? bio : '' } });
 }
 
 /**

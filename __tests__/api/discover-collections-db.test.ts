@@ -1406,6 +1406,18 @@ run('Discover collections and makers', () => {
     await answer(saveProfile(author, { bio: 'Newest' }));
     await answer(save('Form Owner', 'Kept on the page'));
     expect((await card()).bio).toBe('Newest');
+    // A line changed and then changed back in the form is written both times, and kept on the page where it fits
+    for (const line of ['First', 'Second', 'First']) {
+      await answer(save('Form Owner', line));
+      expect([(await card()).bio, (await row()).bio]).toEqual([line, line]);
+    }
+    await answer(save('Form Owner', 'x'.repeat(281)));
+    expect([(await card()).bio, (await row()).bio]).toEqual(['x'.repeat(281), '']);
+    // Over a profile that says nothing, the line kept on the page is written
+    await prisma.discoverMaker.update({ where: { userId: author.id }, data: { bio: 'Kept on the page' } });
+    await prisma.visitCard.update({ where: { userId: author.id }, data: { bio: null } });
+    await answer(save('Form Owner', 'Kept on the page'));
+    expect((await card()).bio).toBe('Kept on the page');
     await answer(save('Form Owner', ''));
     // A name it cannot take saves nothing, the address included
     await answer(save('n'.repeat(101), 'Kept out', 'other-' + tag), 400);
