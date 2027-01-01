@@ -1765,6 +1765,15 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const locked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "brick_items" WHERE "id" = ${id} AND "state" = 'on' AND "next_due_at" <= ${now} FOR UPDATE SKIP LOCKED`);
         if (!locked.length) return null;
         const item = await tx.brickItem.findUniqueOrThrow({ where: { id } });
+        // Match the normal claim path after a late poll. The notice is still due when the next window opens.
+        const cadence = readCadence(item.cadence);
+        const dueAt = item.nextDueAt!;
+        if (cadence && hasHours(cadence) && !withinHours(cadence, item.timeZone, now) &&
+            !(now.getTime() - dueAt.getTime() <= HOURS_SLACK && item.heldSince === null &&
+              (item.snoozedUntil !== null || withinHours(cadence, item.timeZone, dueAt)))) {
+          await tx.brickItem.update({ where: { id }, data: { nextDueAt: withinCheckHours(cadence, item.timeZone, now) } });
+          return null;
+        }
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
         // The initial list can be stale by the time we have the person's lock.
         const bot = await tx.bot.findUnique({ where: { id: item.botId }, select: { enabled: true, deletedAt: true, roomId: true, aiProviderRef: true, ownerId: true, aiModel: true } });

@@ -168,6 +168,21 @@ run('goals and tasks on the Usage page', () => {
     expect(now.waiting).toEqual([expect.objectContaining({ itemId: due.id, reason: 'daily_runs', eligibleAt: new Date(oldest.getTime() + 24 * 60 * 60_000).toISOString() })]);
   });
 
+  it('names a time inside a check’s hours when the run that frees up falls outside them', async () => {
+    const noor = await person('noor');
+    const { runsPerDay } = await getBrickLimits();
+    const done = await item(noor);
+    const oldest = new Date(Date.now() - 20 * 60 * 60_000);
+    await ran(done.id, { claimedAt: oldest });
+    for (let n = 1; n < runsPerDay; n += 1) await ran(done.id, { claimedAt: new Date(Date.now() - 60 * 60_000) });
+    // A run frees up in 4 hours; the check's hours start 2 hours after that
+    const start = new Date(oldest.getTime() + 26 * 60 * 60_000);
+    start.setUTCMinutes(0, 0, 0);
+    const clock = (hours: number) => `${String(new Date(start.getTime() + hours * 60 * 60_000).getUTCHours()).padStart(2, '0')}:00`;
+    const due = await item(noor, { timeZone: 'UTC', cadence: { type: 'every', minutes: 60, from: clock(0), to: clock(2) }, nextDueAt: new Date(Date.now() - 60_000) });
+    expect((await goalUsage(noor.id)).waiting).toEqual([expect.objectContaining({ itemId: due.id, eligibleAt: start.toISOString() })]);
+  });
+
   it('counts nothing of a Brick on the person’s own key, and names it', async () => {
     const noor = await person('noor');
     await openWindow(noor);
