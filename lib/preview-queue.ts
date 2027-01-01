@@ -20,10 +20,13 @@ export async function enqueuePreview(
   await tx.previewJob.createMany({ data: [{ ...job, method: METHOD }], skipDuplicates: true });
 }
 
-/** Asks for the pictures of a version again, whatever became of the last try. A try still running can no longer land. */
-export async function retakePreviews(tx: Prisma.TransactionClient, target: string, kinds: Kind[]): Promise<void> {
+/**
+ * Asks for the pictures of a version again, whatever became of the last try. A try still running can no longer land.
+ * With `onlyRunning`, only such a try is asked again: pictures already taken stay as they are.
+ */
+export async function retakePreviews(tx: Prisma.TransactionClient, target: string, kinds: Kind[], { onlyRunning = false } = {}): Promise<void> {
   await tx.previewJob.updateMany({
-    where: { target, kind: { in: kinds }, method: METHOD },
+    where: { target, kind: { in: kinds }, method: METHOD, ...(onlyRunning ? { state: 'running' } : {}) },
     data: { state: 'waiting', tries: 0, lease: null, leaseUntil: null, notBefore: new Date() },
   });
 }
