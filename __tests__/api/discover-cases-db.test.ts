@@ -11,7 +11,7 @@ import { DELETE as liftAll } from '@/app/api/admin/discover/listings/[id]/hold/r
 import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/[holdGen]/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileDiscover, reconcileMissing, orphanSources, reviewHoldSource } from '@/lib/discover';
+import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileDiscover, reconcileMissing, orphanSources, reviewHoldSource, approveRefused } from '@/lib/discover';
 import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
@@ -576,6 +576,25 @@ db('Pages on Discover private cases', () => {
     // A late answer to the old question cannot take it back
     expect((await acceptCheckResult({ listingId, epoch: before.epoch, outcome: { kind: 'needs_changes', reason: 'policy' } })).accepted).toBe(false);
     expect((await review(game({ itemId }, sara))).status).toBe(404); // nothing left to ask about
+  });
+
+  it('never lists on the old answer once another check has replaced the finding', async () => {
+    const { itemId, listingId, ref } = await page(true);
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const opened = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    const old = opened.heldRev!;
+    // The picture check answers after the words did, on the same question, and finds something else
+    const { epoch } = await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } });
+    const prior = { jobId: 'job-' + randomUUID(), fingerprint: 'print-' + randomUUID() };
+    await prisma.decisionReceipt.create({ data: { ...prior, slot: 'text-check', subjectRef: 'l:' + listingId, claim: 1, verdict: {}, applied: true } });
+    const replaced = await prisma.$transaction((tx) => acceptCheckResult(
+      { listingId, epoch, outcome: { kind: 'needs_changes', reason: 'policy_hate' } }, undefined, { tx, replace: { ...prior, claim: 2, waitForPicture: false } }));
+    await prisma.decisionReceipt.delete({ where: { jobId: prior.jobId } });
+    expect(replaced.accepted).toBe(true);
+    // The request ended with the answer it was about, and that answer can no longer be approved
+    expect((await read(opened.number)).closedAt).toBeInstanceOf(Date);
+    expect(await approveRefused(listingId, old, 'admin-' + id)).toBe(false);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'open' } });
   });
 
   it('remembers a person kept it off: the maker is told, and that finding on that version is not asked about again', async () => {
