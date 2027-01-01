@@ -174,8 +174,8 @@
     }
   ],
   "shipping": {
-    "lastMigration": "20270105100900_computer_job_counted_from",
-    "count": 316,
+    "lastMigration": "20270106090300_goal_computer_time",
+    "count": 317,
     "migrations": [
       "20251205145742_init",
       "20251207200516_add_wam_url_and_auth_to_rooms_remove_from_worlds",
@@ -492,7 +492,8 @@
       "20270105100600_brick_item_held_again",
       "20270105100700_brick_deleted_keeps_switch",
       "20270105100800_computer_job_step_background",
-      "20270105100900_computer_job_counted_from"
+      "20270105100900_computer_job_counted_from",
+      "20270106090300_goal_computer_time"
     ]
   }
 }
