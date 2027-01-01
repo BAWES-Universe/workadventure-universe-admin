@@ -473,7 +473,7 @@ function WorldDetail({ view }: { view: WorldView }) {
                 <SettingSwitch
                   id="featured"
                   label="Featured"
-                  hint="Pinned to the top of Space and Discover. Only super admins can change this."
+                  hint="Pinned to the top of Space and the Worlds list. Only super admins can change this."
                   checked={formData.featured}
                   onChange={(checked) => setFormData({ ...formData, featured: checked })}
                 />

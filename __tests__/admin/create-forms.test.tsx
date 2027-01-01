@@ -241,7 +241,9 @@ describe('Public and Featured', () => {
     unmount();
 
     render(asSuperAdmin(<NewUniversePage />));
-    expect(hint(screen.getByRole('switch', { name: 'Featured' }))).toMatch(/Pinned to the top/);
+    // "Discover" is the game's gallery of creations; featuring a universe pins it in Orbit's lists, not there.
+    expect(hint(screen.getByRole('switch', { name: 'Featured' }))).toMatch(/Pinned to the top of Space and the Universes list/);
+    expect(hint(screen.getByRole('switch', { name: 'Featured' }))).not.toMatch(/Discover/);
   });
 
   it('never send Featured from someone who may not set it, even from an old draft', async () => {
