@@ -11,7 +11,7 @@ const fetcher = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace, usePageBack: (label: string, go: () => void) => pageBack(label, go) }));
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetcher(...args) }));
 
-const selected = { kind: 'artifact', subjectId: 'quiz', title: 'Pixel Quiz', version: 2, makerName: 'Sara', brickName: 'Scout', listingId: 'listing-a', epoch: 3 };
+const selected = { kind: 'artifact', subjectId: 'quiz', title: 'Pixel Quiz', version: 2, makerName: 'Sara', brickName: 'Midas', listingId: 'listing-a', epoch: 3 };
 const second = { kind: 'brick_template', subjectId: 'racer', title: 'Racer', version: 1, makerName: 'Omar', brickName: 'Racer', listingId: 'listing-b', epoch: 1 };
 const row = { id: 'arcade', title: 'Friday Arcade', intro: '', state: 'private', pinned: false, entries: [selected] };
 const ok = (data: object) => ({ ok: true, json: () => Promise.resolve(data) });
@@ -60,7 +60,7 @@ it('hides the shelf manager from ordinary accounts and exits on a refused sessio
 it('offers Save only after a change, and sends everything in one', async () => {
   await openArcade();
   expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
-  expect(screen.getAllByText('Sara with Scout').length).toBeGreaterThan(0);
+  expect(screen.getAllByText('Sara with Midas Brick').length).toBeGreaterThan(0);
   fireEvent.focus(screen.getByRole('searchbox'));
   await press(/Racer/);
   expect(screen.getByText('Not saved yet')).toBeTruthy();
