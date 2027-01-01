@@ -65,4 +65,4 @@ export const ACT_CONSENT = 2;
  * once links have been made under it. The first two sentences are the owner's words of 31 Dec 2026.
  */
 export const LINK_WARNING =
-  'This gives that device access to your Bricks and your Apps. Paying and deleting still need your phone. Be careful who holds it if it can reach private things, or if you’re watching your usage.';
+  'This gives that device access to your Bricks and your Apps. Paying and deleting still need a tap in Universe. Be careful who holds it if it can reach private things, or if you’re watching your usage.';
