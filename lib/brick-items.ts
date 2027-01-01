@@ -19,7 +19,7 @@ import { clearCheckReferences } from '@/lib/brick-check-clear';
 import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
-import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, hasHours, withinHours, intoHours, type Cadence } from '@/lib/brick-item-time';
+import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, hasHours, withinHours, type Cadence } from '@/lib/brick-item-time';
 
 /**
  * Goals and tasks (game #2002, Brick 11): Universe's own scheduler.
@@ -1708,7 +1708,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id) : ({ ok: true } as const);
           if (!room.ok) {
             // A check that keeps to hours carries on inside them, and that is the time it is told
-            notice = await holdItem(tx, item, { ...room, resumesAt: intoHours(cadence, item.timeZone, room.resumesAt) });
+            const resumesAt = windowed && !withinHours(windowed, item.timeZone, room.resumesAt) ? firstDue(windowed, item.timeZone, room.resumesAt) ?? room.resumesAt : room.resumesAt;
+            notice = await holdItem(tx, item, { ...room, resumesAt });
             return null;
           }
         }
@@ -1719,7 +1720,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (item.kind !== 'reminder' && onUniverse && !counted) {
           const freeAt = await dayRunFreeAt(item.ownerId, now, limits.runsPerDay, tx);
           if (freeAt) {
-            notice = await holdItem(tx, item, { resumesAt: intoHours(cadence, item.timeZone, freeAt) });
+            notice = await holdItem(tx, item, { resumesAt: freeAt });
             return null;
           }
         }
@@ -1777,18 +1778,11 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const locked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`SELECT "id" FROM "brick_items" WHERE "id" = ${id} AND "state" = 'on' AND "next_due_at" <= ${now} FOR UPDATE SKIP LOCKED`);
         if (!locked.length) return null;
         const item = await tx.brickItem.findUniqueOrThrow({ where: { id } });
-        // Nobody is told at night that a check is waiting: outside its hours it is looked at again when they start, by the same rule as above
-        const cadence = readCadence(item.cadence);
-        const dueAt = item.nextDueAt!;
-        if (cadence && hasHours(cadence) && !withinHours(cadence, item.timeZone, now) && !(now.getTime() - dueAt.getTime() <= HOURS_SLACK && item.heldSince === null && (item.snoozedUntil !== null || withinHours(cadence, item.timeZone, dueAt)))) {
-          await tx.brickItem.update({ where: { id }, data: { nextDueAt: intoHours(cadence, item.timeZone, now) } });
-          return null;
-        }
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
         const room = await goalsRoom(item.ownerId, now, tx, roomSettings);
-        if (!room.ok) return holdItem(tx, item, { ...room, resumesAt: intoHours(cadence, item.timeZone, room.resumesAt) });
+        if (!room.ok) return holdItem(tx, item, room);
         const freeAt = await dayRunFreeAt(item.ownerId, now, limits.runsPerDay, tx);
-        return freeAt ? holdItem(tx, item, { resumesAt: intoHours(cadence, item.timeZone, freeAt) }) : null;
+        return freeAt ? holdItem(tx, item, { resumesAt: freeAt }) : null;
       });
       if (notice) held.push(notice);
     } catch (error) {

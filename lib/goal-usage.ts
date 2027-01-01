@@ -2,7 +2,6 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, wordFor, type GoalsHold, type WaitsForWord } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
-import { intoHours, readCadence } from '@/lib/brick-item-time';
 
 /**
  * What a person's Usage page says about goals and tasks (universe-ux #71, step 1): how much of their share is used, what is waiting and
@@ -107,7 +106,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
         bot: { ...liveBrick, enabled: true },
         OR: [{ heldSince: { not: null } }, { nextDueAt: { lte: now } }],
       },
-      select: { id: true, botId: true, kind: true, cadence: true, words: true, heldSince: true, heldGoOnRef: true, nextDueAt: true, timeZone: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
+      select: { id: true, botId: true, kind: true, cadence: true, words: true, heldSince: true, heldGoOnRef: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
       orderBy: { nextDueAt: 'asc' },
     }),
   ]);
@@ -143,7 +142,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     if (!reason) continue;
     // With both used up, the later of the two is when it can run
     const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
-    forUsage.push({ ...row, reason, eligibleAt: standing.noUsage || !eligible ? null : intoHours(readCadence(item.cadence), item.timeZone, eligible).toISOString() });
+    forUsage.push({ ...row, reason, eligibleAt: standing.noUsage ? null : eligible?.toISOString() ?? null });
   }
   // What needs their word comes first: it is the one thing here that only they can move
   const everyWait = [...forWord, ...forUsage];

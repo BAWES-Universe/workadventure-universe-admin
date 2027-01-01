@@ -2185,24 +2185,6 @@ run('goals and tasks, in a real database', () => {
       }
     });
 
-    it('tells a check with hours that the runs a day are used up only inside them, and names a time inside them', async () => {
-      const gshours = await person('gshours');
-      await saveServerLimits({ bricks: { runsPerDay: 1 } }, gshours.id);
-      try {
-        // 9 AM to 5 PM in Kuwait: NOW is 9 AM there
-        const watch = await set(gshours, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60, from: '09:00', to: '17:00' } });
-        await prisma.brickItemRun.create({ data: { itemId: watch.id, dueAt: at(MIN), claimedAt: at(10 * HOUR), leaseUntil: at(11 * HOUR), revision: 1, state: 'done', attempts: 1 } });
-        const mine = (work: { held: { itemId: string; resumesAt: string }[] }) => work.held.filter((one) => one.itemId === watch.id);
-        // 9 PM: nothing is said, and it is looked at again when its hours start
-        expect(mine(await claimWork(at(12 * HOUR), 1000))).toEqual([]);
-        expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ nextDueAt: at(24 * HOUR), heldSince: null });
-        // A run is free again at 7 PM, after its hours: the time said is the next morning
-        expect(mine(await claimWork(at(24 * HOUR + MIN), 1000))).toEqual([expect.objectContaining({ resumesAt: at(48 * HOUR).toISOString() })]);
-      } finally {
-        await saveServerLimits({ bricks: { runsPerDay: 24 } }, gshours.id);
-      }
-    });
-
     it('says that a check waits when the runs a day are used up, once, with the figures of the card', async () => {
       const gsday2 = await person('gsday2');
       await saveServerLimits({ bricks: { runsPerDay: 1 } }, gsday2.id);
