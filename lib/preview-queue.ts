@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 
 // Also used by schedule_version_preview for new saves. Backfill sees a new method as new work.
-export const METHOD = 3;
+export const METHOD = 2;
 type Kind = 'still' | 'clip' | 'office';
 export type PreviewJob = { target: string; kind: string; method: number; owner: string; lease: string; tries: number };
 
@@ -62,14 +62,6 @@ export async function finishPreview(job: PreviewJob, success: boolean): Promise<
       leaseUntil: null,
       notBefore: new Date(Date.now() + (success ? 0 : 1500)),
     },
-  });
-}
-
-/** Gives a claimed job back with its try unspent: nothing was tried. */
-export async function postponePreview(job: PreviewJob): Promise<void> {
-  await prisma.previewJob.updateMany({
-    where: { ...job, state: 'running' },
-    data: { state: 'waiting', tries: job.tries - 1, lease: null, leaseUntil: null, notBefore: new Date(Date.now() + 30_000) },
   });
 }
 

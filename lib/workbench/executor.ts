@@ -7,7 +7,6 @@ import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import { personKeyOf } from '@/lib/meter-values';
 import { keepResult, keptBytes as keptResultBytes, openResult, purgeOrphanedResults, removeResultsOf, resultsOfSource } from '@/lib/owned-results';
 import { firstReadNotAllowed } from '@/lib/workbench/policy';
-import { noteStopped } from '@/lib/stops/noticed';
 import { STATE_LOCK, getCodeJobLimits, getCodeJobPause, pauseCodeJobs } from '@/lib/workbench/state';
 import { getOutputStore, type OutputStore } from '@/lib/workbench/store';
 import {
@@ -165,10 +164,7 @@ export async function startCodeJob(input: StartInput, deps: Deps = {}): Promise<
   if (!bot || bot.roomId !== null || bot.deletedAt !== null || bot.ownerId !== input.personId) return refuse('not_owner');
   const limits = filledLimits(await getCodeJobLimits());
   if (!limits) return refuse('not_set');
-  if ((await getCodeJobPause()).paused) {
-    await noteStopped('code-jobs', input.personId);
-    return refuse('paused');
-  }
+  if ((await getCodeJobPause()).paused) return refuse('paused');
 
   const request = readJobRequest(input.args, limits, input.toolkit);
   if (!request.ok) return refuse(request.reason, request.error);

@@ -5,10 +5,9 @@ import { artifactFiles } from '@/lib/artifact-storage';
 import { LINK_OPENER_BYTES, withoutLinkOpener } from '@/lib/page-links';
 import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
 import { notHeldSql, staleSql, stillEligibleSql } from '@/lib/discover';
-import { isShowcaseWords, showcaseWords } from '@/lib/showcase-words';
 import { collectionSubject } from './collections';
 import { MAX_REF_CHARS, MAX_TEXT_CHARS } from './engine';
-import { htmlBringsUnreadWords, markdownBringsUnreadWords } from './page-words';
+import { htmlUnreadCause, markdownUnreadCause } from './page-words';
 import { DECISION_IMAGE_BYTES } from './provider-media';
 import type { GateCurrent, GateLoad, GatePurpose } from './subject-gate';
 import type { DecisionSubject, Modality } from './types';
@@ -29,8 +28,7 @@ type Listing = {
   size: number | null;
   media: unknown;
 };
-type Words = NonNullable<Awaited<ReturnType<typeof showcaseWords>>>;
-type Allowed = { eligible: true; fingerprint: string; held: false } & ({ collection: Collection } | { words: Words } | { listing: Listing });
+type Allowed = { eligible: true; fingerprint: string; held: false } & ({ collection: Collection } | { listing: Listing });
 type Refused = { eligible: false; fingerprint: ''; held: boolean };
 const refused = (held = false): Refused => ({ eligible: false, fingerprint: '', held });
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -56,18 +54,6 @@ async function allowed(tx: Tx, ref: string, purpose: GatePurpose): Promise<Allow
     if (state === 'checking' || (state === 'public' && purpose === 'shadow') ||
       ((state === 'public' || state === 'needs_changes') && await hasVerdict(tx, ref, fingerprint))) {
       return { eligible: true, held: false, fingerprint, collection };
-    }
-    return refused();
-  }
-  if (isShowcaseWords(ref)) {
-    const found = await showcaseWords(tx, ref);
-    if (!found) return refused();
-    const { revision, state, title, intro } = found;
-    const fingerprint = revision + '.' + digest([id, revision, title, intro]);
-    // Words that could not be verified are asked again under a new revision (recheckShowcaseWords); until then only the answer they
-    // already have may be given again
-    if (state === 'checking' || (state === 'passed' && purpose === 'shadow') || await hasVerdict(tx, ref, fingerprint)) {
-      return { eligible: true, held: false, fingerprint, words: found };
     }
     return refused();
   }
@@ -142,7 +128,7 @@ async function published(key: string, size: number): Promise<string> {
   return text.replace(/^\uFEFF/, '');
 }
 
-type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'contains' | 'media'>;
+type Evidence = Pick<DecisionSubject, 'text' | 'textTruncated' | 'unread' | 'contains' | 'media'>;
 // With `runs`, what stands in a <script> is read for keys as a program: there a name like "token" set to something worked out is no key
 function words(text: string, runs = false): Evidence {
   const truncated = text.length > MAX_TEXT_CHARS;
@@ -151,19 +137,16 @@ function words(text: string, runs = false): Evidence {
   const prose = runs ? bounded.replace(/(<script\b[^<>]*>)([\s\S]*?)(?=<\/script\b|$)/gi, (_all, open: string, body: string) => (code.push(body), open)) : bounded;
   // A potential credential is never sent. The normalizer forbids a pass over incomplete text.
   if (blocksSharing(findInText(prose, 'published')) || blocksSharing(findInText(code.join('\n'), 'published', { code: true }))) {
-    return { text: '', textTruncated: true, contains: ['text'], media: [] };
+    // Only that there may be one is kept, never what it was
+    return { text: '', textTruncated: true, unread: 'secret', contains: ['text'], media: [] };
   }
-  return { text: bounded, textTruncated: truncated, contains: ['text'], media: [] };
+  return { text: bounded, textTruncated: truncated, ...(truncated ? { unread: 'long' as const } : {}), contains: ['text'], media: [] };
 }
 
 async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
   if ('collection' in item) {
     const { title, intro, entries } = item.collection;
     return words(JSON.stringify({ title, intro, entries: entries.map(({ kind, title }) => ({ kind, title })) }));
-  }
-  if ('words' in item) {
-    const { title, intro } = item.words;
-    return words(JSON.stringify({ title, intro }));
   }
   const { template, version, title, file, size, kind, media } = item.listing;
   if (template) {
@@ -177,7 +160,10 @@ async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
   if (!file || !kind || !size || !Array.isArray(media)) throw new Error('invalid_version');
   // UTF-8 uses at most four bytes per scalar. Inline pictures, which are taken out before reading, get room of their own.
   const wordsShown = item.listing.line ? title + '\n' + item.listing.line : title;
-  if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) return { ...words(wordsShown), textTruncated: true };
+  if (size > MAX_TEXT_CHARS * 4 + DECISION_IMAGE_BYTES) {
+    const shown = words(wordsShown);
+    return { ...shown, textTruncated: true, unread: shown.unread ?? 'long' };
+  }
   const body = await published(file, size);
   return pageEvidence(wordsShown, kind, body, file, media);
 }
@@ -187,7 +173,7 @@ export async function readSubject(tx: Tx, subjectRef: string, purpose: GatePurpo
   const deny = (held: boolean): GateLoad => ({ ok: false, reason: held ? 'not_authorized' : 'not_on_discover' });
   if (!item.eligible) return deny(item.held);
   const content = await evidence(tx, item);
-  const shelves = !('listing' in item) ? [] : await tx.discoverShelf.findMany({
+  const shelves = 'collection' in item ? [] : await tx.discoverShelf.findMany({
     where: { retiredAt: null, ...(item.listing.template ? { artifactsOnly: false } : {}) },
     select: { id: true, labelEn: true, labelAr: true },
     orderBy: [{ order: 'asc' }, { id: 'asc' }],
@@ -225,6 +211,8 @@ function pageEvidence(title: string, kind: ArtifactKind, body: string, file: str
   if (/<audio\b|data:audio|\bnew\s+Audio\s*\(|createElement\s*\(\s*["'`]audio["'`]/i.test(text)) contains.add('audio');
   if (/<video\b|data:video|createElement\s*\(\s*["'`]video["'`]/i.test(text)) contains.add('video');
   const read = words(title + '\n' + text, kind === 'app' || kind === 'page');
-  const unread = kind === 'markdown' ? markdownBringsUnreadWords(body, text.length) : htmlBringsUnreadWords(body, text.length);
-  return { ...read, textTruncated: read.textTruncated || unread, contains: [...contains] };
+  const outside = kind === 'markdown' ? markdownUnreadCause(body, text.length) : htmlUnreadCause(body, text.length);
+  // One cause is told: a possible key first; then what the maker's Brick cannot fix (sound, video); then what it can
+  const unread = read.unread === 'secret' ? 'secret' : contains.has('audio') || contains.has('video') ? 'media' : outside ?? read.unread;
+  return { ...read, textTruncated: read.textTruncated || !!outside, ...(unread ? { unread } : {}), contains: [...contains] };
 }

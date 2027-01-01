@@ -1,6 +1,5 @@
 'use client';
 
-import { useAdminLanguage } from '../../use-admin-language';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Cpu, ExternalLink } from 'lucide-react';
@@ -22,7 +21,6 @@ type GitHubApp = { made: boolean; slug?: string; url?: string } | null;
 
 /** The page a super admin opens to see which Apps are used and wanted (spec "Paying for Apps", section 22), and to choose what each runs on (section 21). */
 export default function AppsDemandPage() {
-  const { ar } = useAdminLanguage();
   const replacePage = useReplacePage();
   const [days, setDays] = useState(30);
   const [loaded, setReport] = useState<DemandReport | null>(null);
@@ -119,7 +117,7 @@ export default function AppsDemandPage() {
               <Link href="/admin/ai-providers/apps-asked" data-testid="apps-asked-link">Asked for</Link>
             </Button>
             <Button asChild variant="outline" className="h-11">
-              <Link href="/admin/ai-providers/costs">{ar ? 'الميزانية' : 'Budget'}</Link>
+              <Link href="/admin/ai-providers/costs">Costs</Link>
             </Button>
             {RANGES.map((range) => (
               <PickChip key={range} picked={days === range} onClick={() => setDays(range)} data-testid={`apps-range-${range}`}>

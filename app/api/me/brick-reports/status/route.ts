@@ -29,7 +29,9 @@ export async function POST(request: NextRequest) {
   const body = bodySchema.safeParse(raw);
   if (!body.success) return respond(request, { error: 'Invalid body' }, 400);
   try {
-    return respond(request, await reportNoteStatus(body.data.id, body.data.key, new Date(), readerLang(request.headers.get('accept-language'))));
+    // `states=2`: a game that has the newer status lines
+    const knows = request.nextUrl.searchParams.get('states') === '2';
+    return respond(request, await reportNoteStatus(body.data.id, body.data.key, new Date(), readerLang(request.headers.get('accept-language')), knows));
   } catch (error) {
     console.error('[Brick reports] Could not read a note:', error instanceof Error ? error.message : 'unknown');
     return respond(request, { error: 'Internal server error' }, 500);

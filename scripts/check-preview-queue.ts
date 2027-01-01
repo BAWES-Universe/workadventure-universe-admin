@@ -14,8 +14,7 @@ async function check() {
     CREATE TABLE artifact_retired_files(key text PRIMARY KEY);
     INSERT INTO artifacts VALUES ('a','one',null),('b','two',null),('c','three',null);
     INSERT INTO artifact_versions SELECT 'old'||n,'a','file'||n,now()-n*interval '1 hour' FROM generate_series(1,200) n;`);
-  for (const name of ['20261230210000_version_previews', '20261231200000_draw_previews_again'])
-    await db.exec(readFileSync(`prisma/migrations/${name}/migration.sql`, 'utf8'));
+  await db.exec(readFileSync('prisma/migrations/20261230210000_version_previews/migration.sql', 'utf8'));
   const port = 20000 + (process.pid % 20000);
   const server = new PGLiteSocketServer({ db, host: '127.0.0.1', port });
   await server.start();
