@@ -1022,8 +1022,43 @@ run('goals and tasks, in a real database', () => {
     const item = await set(ula, { kind: 'schedule', cadence: { type: 'every', minutes: 60 } });
     const [run] = (await claimDueRuns(at(HOUR + MIN))).filter((one) => one.itemId === item.id);
     expect(await checkRun(run.runId, run.attempt, at(HOUR + 5 * MIN))).toEqual({ ok: true });
+    await prisma.botsAiUsage.create({ data: { botId: ula.brickId, talkedPersonId: ula.id, channel: 'task', brickRunId: run.runId, timestamp: at(HOUR + 6 * MIN) } });
     expect(await checkRun(run.runId, run.attempt, at(HOUR + 12 * MIN))).toEqual({ ok: false, reason: 'expired' });
     expect(await finishRun(run.runId, { attempt: run.attempt, state: 'done', outcome: 'quiet' }, at(HOUR + 13 * MIN))).toMatchObject({ ok: true, applied: true });
+    expect(await runsOf(item.id)).toMatchObject([{ state: 'done', error: null }]);
+  });
+
+  it.each(['goal', 'watch', 'schedule'] as const)('does not replay the earlier steps of a %s refused halfway through its run', async (kind) => {
+    const who = await person(`partial-${kind}`);
+    const item = await set(who, { kind, cadence: { type: 'every', minutes: 60 }, ...(kind === 'goal' ? { outcome: 'Booked' } : kind === 'watch' ? { condition: 'Seats available' } : {}) });
+    const [run] = (await claimDueRuns(at(HOUR + MIN), 1000)).filter((one) => one.itemId === item.id);
+    expect(await checkRun(run.runId, run.attempt, at(HOUR + 2 * MIN), 'universe')).toEqual({ ok: true });
+    await prisma.botsAiUsage.create({ data: { botId: who.brickId, talkedPersonId: who.id, channel: 'task', brickRunId: run.runId, timestamp: at(HOUR + 3 * MIN) } });
+    // The next step is refused. The worker stops without a final report.
+    expect(await checkRun(run.runId, run.attempt, at(HOUR + 12 * MIN), 'universe')).toEqual({ ok: false, reason: 'expired' });
+    const poll = await claimWork(at(HOUR + 13 * MIN), 1000);
+    expect(poll.runs.filter((one) => one.itemId === item.id)).toEqual([]);
+    expect(await runsOf(item.id)).toMatchObject([{ id: run.runId, state: 'failed', attempts: 1 }]);
+    expect(poll.failed.some((one) => one.runId === run.runId)).toBe(kind === 'schedule');
+    // The next scheduled occurrence is a new run, not a second try of this one.
+    const [next] = (await claimDueRuns(at(2 * HOUR + MIN), 1000)).filter((one) => one.itemId === item.id);
+    expect(next.runId).not.toBe(run.runId);
+    expect(next.attempt).toBe(1);
+  });
+
+  it('still recovers an unsuccessful call and a delivered run that only needs reporting', async () => {
+    const who = await person('recover-call');
+    const item = await set(who, { kind: 'schedule', cadence: { type: 'every', minutes: 60 } });
+    const [run] = (await claimDueRuns(at(HOUR + MIN), 1000)).filter((one) => one.itemId === item.id);
+    const call = { botId: who.brickId, talkedPersonId: who.id, channel: 'task', brickRunId: run.runId };
+    await prisma.botsAiUsage.createMany({ data: [{ ...call, error: true, timestamp: at(HOUR + 2 * MIN) }, { ...call, channel: 'dm', timestamp: at(HOUR + 3 * MIN) }] });
+    const forThisRun = async (minutes: number) => (await claimDueRuns(at(HOUR + minutes * MIN), 1000)).filter((one) => one.runId === run.runId);
+    expect(await checkRun(run.runId, 1, at(HOUR + 11 * MIN))).toEqual({ ok: false, reason: 'expired' });
+    expect(await forThisRun(12)).toMatchObject([{ attempt: 2 }]);
+    await prisma.botsAiUsage.create({ data: { ...call, timestamp: at(HOUR + 13 * MIN) } });
+    expect(await checkRun(run.runId, 2, at(HOUR + 22 * MIN))).toEqual({ ok: false, reason: 'expired' });
+    await markDelivered(run.runId, '$already-sent', at(HOUR + 23 * MIN));
+    expect(await forThisRun(24)).toMatchObject([{ attempt: 3, deliveredEventId: '$already-sent' }]);
   });
 
   it('a run lost while its Brick was off is not handed out again, and a one-off comes back due now', async () => {
@@ -1857,6 +1892,19 @@ run('goals and tasks, in a real database', () => {
       expect(await checkRun(run.runId, run.attempt, at(HOUR + 3 * MIN), 'universe')).toEqual({ ok: false, reason: 'no_room' });
       expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'dropped', universeAi: false });
       expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).nextDueAt).toEqual(at(HOUR + 8 * MIN));
+    });
+
+    it('does not replay an own-key step when Universe AI is refused halfway through a check', async () => {
+      const who = await person('gsstarted');
+      await ownKey(who, {});
+      const watch = await set(who, { kind: 'watch', condition: 'Seats available', cadence: { type: 'every', minutes: 60 } });
+      await usage(who, 30, 'dm');
+      const [run] = (await claimDueRuns(at(HOUR + MIN), 1000)).filter((one) => one.itemId === watch.id);
+      await prisma.botsAiUsage.create({ data: { botId: who.brickId, keyOwnerId: who.id, talkedPersonId: who.id, channel: 'task', brickRunId: run.runId, timestamp: at(HOUR + 2 * MIN) } });
+      expect(await checkRun(run.runId, run.attempt, at(HOUR + 3 * MIN), 'universe')).toEqual({ ok: false, reason: 'no_room' });
+      expect(mineIn(await claimWork(at(HOUR + 9 * MIN), 1000), watch.id)).toEqual([]);
+      expect(await runsOf(watch.id)).toMatchObject([{ id: run.runId, state: 'failed', attempts: 1 }]);
+      expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).nextDueAt).toEqual(at(2 * HOUR));
     });
 
     it('takes such a run on as Universe AI\u2019s when there is room, and counts it from then', async () => {
