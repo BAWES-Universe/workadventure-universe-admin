@@ -130,7 +130,9 @@ async function largestLeftOut(now: Date): Promise<number> {
   if (!skips.length) return 0;
   // Only a grant still being given: nobody is due one whose claim period has ended (the same test `rolloutThisMonth` makes)
   const giving = { claimStartsAt: { lte: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }] };
-  const rules = await prisma.grantRule.findMany({ where: { fundingAccountId: PLATFORM_ACCOUNT_ID, programId: { in: skips.map((skip) => skip.programId) }, state: 'current', program: { status: 'active' }, ...giving }, select: { amount: true } });
+  // A version a later one will replace still gives until the replacement starts, as in `currentRules`
+  const inForce = { OR: [{ state: 'current' }, { state: 'superseded', supersededAt: { gt: now } }] };
+  const rules = await prisma.grantRule.findMany({ where: { fundingAccountId: PLATFORM_ACCOUNT_ID, programId: { in: skips.map((skip) => skip.programId) }, program: { status: 'active' }, AND: [inForce, giving] }, select: { amount: true } });
   return Math.max(0, ...rules.map((rule) => Number(rule.amount ?? 0)));
 }
 
@@ -351,7 +353,9 @@ async function monthState(now: Date, settings: MeterSettings): Promise<{ month: 
   // The checks keep one sum for the month and no days, so their pace is the month's own average, once there are days enough to average
   const daysIn = (now.getTime() - month.start.getTime()) / DAY_MS;
   const checksPace = checks > 0 && daysIn >= MIN_FORECAST_DAYS ? checks / daysIn : 0;
-  const forecastMicros = pace === null || spentMicros === null ? null : Math.round(spentMicros + (pace + checksPace) * ((month.end.getTime() - now.getTime()) / DAY_MS));
+  // With no other use at all, the checks alone say where the month ends
+  const usePace = pace ?? (firstEver === null && checksPace ? 0 : null);
+  const forecastMicros = usePace === null || spentMicros === null ? null : Math.round(spentMicros + (usePace + checksPace) * ((month.end.getTime() - now.getTime()) / DAY_MS));
   return {
     month: {
       start: month.start.toISOString(),

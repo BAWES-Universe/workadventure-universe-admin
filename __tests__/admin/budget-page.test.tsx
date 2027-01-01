@@ -175,6 +175,14 @@ it('keeps a choice that is a word a word in Arabic history', () => {
   expect(lines.map((line) => line.to)).toEqual(['دائمًا']);
 });
 
+it.each([false, true])('lists a change too small for the usual words, with more digits (Arabic %s)', (ar) => {
+  const view = (value: number) => ({ maxInputBytes: { value, range: { min: 0, max: 524_288_000 }, recommended: null, label: 'Data put into a job', help: '', unit: 'bytes' as const, required: true } });
+  const lines = changeLines([{ id: 'a', at: '2026-12-20T00:00:00.000Z', by: null, setting: 'code-job-limits', before: view(10_485_760), after: view(10_485_761) }], ar);
+  expect(lines).toHaveLength(1);
+  expect(lines[0].from).not.toBe(lines[0].to);
+  expect(lines[0].to).toContain('10.000001');
+});
+
 it('lists who changed which limit, from what to what', async () => {
   render(<BudgetPage />);
   const changes = await screen.findByTestId('budget-changes');

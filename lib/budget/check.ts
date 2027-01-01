@@ -262,14 +262,20 @@ async function inTurn(began: string, settle: () => Promise<void>): Promise<void>
         const theirs = (last?.value as { began?: string } | null)?.began ?? '';
         // One that is ahead of the database's clock itself is from a clock since put right, and is not believed
         if (theirs > began && theirs <= (await clock(lock))) return;
-        await settle();
+        // A settle that fails halfway keeps what it already wrote, so its place in the order is marked too and the error passed on after
+        const failed = await settle().then(
+          () => null,
+          (error: unknown) => ({ error }),
+        );
         await lock.appSetting.upsert({ where: { key: SETTLED_SETTING }, create: { key: SETTLED_SETTING, value: { began } }, update: { value: { began } } });
+        return failed;
       },
       { maxWait: 30_000, timeout: 60_000 },
     ),
   );
   turns.budgetSettling = next;
-  await next;
+  const failed = await next;
+  if (failed) throw failed.error;
 }
 
 /** Looks at everything and tells whoever needs telling. `force` skips the every-so-often claim (a changed setting, a test). */

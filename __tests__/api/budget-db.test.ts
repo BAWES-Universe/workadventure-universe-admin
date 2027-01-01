@@ -420,6 +420,56 @@ run('the Budget page and its warnings', () => {
     expect((await readBudgetState({ now, services: [] })).month.areas.map((area) => area.key)).not.toContain('checks');
   });
 
+  it('says where the month ends when the automatic checks are the only cost', async () => {
+    await prisma.decisionMonth.create({ data: { id: 'all', period: '2031-03', committedMicros: BigInt(2_000_000) } });
+    const { month } = await readBudgetState({ now, services: [] });
+    expect(month.forecastMicros).toBeGreaterThan(2_000_000);
+    expect(month.forecastPartial).toBe(false);
+    // Other use with too few days to average still holds it back
+    await used('model_call', 'chat', 'universe-ai', 1_000_000, at(-1));
+    expect((await readBudgetState({ now, services: [] })).month.forecastMicros).toBeNull();
+  });
+
+  it('does not let a slow check reopen what a newer one closed before it failed halfway', async () => {
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 1.5);
+    left = 1;
+    await check(now);
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+    let release = () => {};
+    let readNow = () => {};
+    const hasRead = new Promise<void>((resolve) => (readNow = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const slow = checkBudget({
+      now: at(0.01),
+      force: true,
+      read: async (options) => {
+        const state = await readBudgetState({ ...options, services: [service], fetchImpl });
+        readNow();
+        await held;
+        return state;
+      },
+    });
+    await hasRead;
+    left = 100;
+    // Closes the warning, then breaks before the rest is settled
+    const halfway = checkBudget({
+      now: at(0.1),
+      force: true,
+      read: async (options) => Object.defineProperty({ ...(await readBudgetState({ ...options, services: [service], fetchImpl })) }, 'shares', {
+        get: () => {
+          throw new Error('halfway');
+        },
+      }),
+    });
+    await expect(halfway).rejects.toThrow('halfway');
+    expect(await openWarnings()).toEqual([]);
+    release();
+    await slow;
+    expect(await openWarnings()).toEqual([]);
+    expect(await openNotices(people.boss.id)).toEqual([]);
+  });
+
   it('writes again after a database clock that was ahead is put right', async () => {
     await prisma.appSetting.create({ data: { key: 'budget-settled', value: { began: '2999-01-01T00:00:00.000000' } } });
     await reading(at(-3), 25);
@@ -945,6 +995,12 @@ run('the Budget page and its warnings', () => {
     const program = await prisma.grantProgram.create({ data: { categoryId: category.id, kind: 'gift', label: 'budget-test', createdById: people.boss.id } });
     await prisma.grantRule.create({ data: { programId: program.id, version: 1, fundingAccountId: 'funding-platform', covers: ['computer'], benefitKind: 'add_credit', amount: BigInt(2_000_000), schedule: 'once', share: 'shared', recipientType: 'all', claimStartsAt: at(-1), createdById: people.boss.id } });
     await prisma.creditIssueSkip.create({ data: { personId: people.quiet.id, programId: program.id, monthKey: '2031-03', reason: 'over_budget' } });
+    // A rule a later one will replace still gives until the replacement starts
+    await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { state: 'superseded', supersededAt: at(5) } });
+    expect(await gifts()).toMatchObject({ percent: 100, reached: 100 });
+    await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { supersededAt: at(-0.5) } });
+    expect(await gifts()).toMatchObject({ percent: 90, reached: 75 });
+    await prisma.grantRule.updateMany({ where: { programId: program.id }, data: { state: 'current', supersededAt: null } });
     expect(await gifts()).toMatchObject({ percent: 100, reached: 100 });
     await look(now);
     expect(await homeTitles()).toEqual(['Gifts and extra: monthly limit reached']);
