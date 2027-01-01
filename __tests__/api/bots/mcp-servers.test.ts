@@ -26,6 +26,8 @@ jest.mock('@/lib/db', () => {
   };
   const mockRoom = {
     findUnique: jest.fn(),
+    // No room here is open to chosen roles only
+    findMany: jest.fn(async () => []),
   };
   const mockWorldMember = {
     findFirst: jest.fn(),

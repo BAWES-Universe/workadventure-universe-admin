@@ -8,7 +8,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     universe: { findUnique: jest.fn() },
     world: { findUnique: jest.fn() },
-    room: { findUnique: jest.fn(), update: jest.fn() },
+    room: { findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn(async () => []) },
     worldMember: { findMany: jest.fn(), findFirst: jest.fn() },
     favorite: { groupBy: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), findFirst: jest.fn() },
     userAvatar: { count: jest.fn() },
@@ -216,6 +216,14 @@ describe('starred rooms', () => {
     { favoritedAt: new Date(), room: { ...room('w-public', true, true), id: 'r-public', name: 'Public' } },
     { favoritedAt: new Date(), room: { ...room('w-private', false, false), id: 'r-private', name: 'Private' } },
   ];
+
+  it('leaves a room since closed to you out of your own stars', async () => {
+    db.favorite.findMany.mockResolvedValue(starred);
+    db.room.findMany.mockResolvedValueOnce([{ id: 'r-private', isPublic: false, enterRoleIds: ['r-accountant'], world: { id: 'w-private', universe: { ownerId: 'someone-else' } } }]);
+    db.worldMember.findMany.mockResolvedValue([]);
+    const own = await (await getStarredRooms(req('/api/admin/users/u-stranger/starred-rooms', 'stranger'), params('u-stranger'))).json();
+    expect(own.rooms.map((r: { id: string }) => r.id)).toEqual(['r-public']);
+  });
 
   it("shows a stranger only the public rooms in someone else's stars", async () => {
     db.favorite.findMany.mockResolvedValue(starred);

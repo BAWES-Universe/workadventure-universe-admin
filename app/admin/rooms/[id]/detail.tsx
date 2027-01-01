@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { localPeakHour } from '@/lib/analytics-peak';
 import { AlsoIn, Crumb, PlaceHero, SectionHead, StarButton, playPathOf, type RoomCardData } from '../../components/place-hero';
 import { useEntitySummaries } from '../../hooks/use-entity-summaries';
@@ -37,6 +39,7 @@ import { TemplateDetail } from '@/components/templates/TemplateDetail';
 import { cn } from '@/lib/utils';
 import { timeAgoShort } from '@/lib/time-ago';
 import { authenticatedFetch } from '@/lib/client-auth';
+import { LeavingSheet, useEntryRoles, WhoCanEnter, type LeavingPreview } from '../../components/rooms/who-can-enter';
 import { EmptyCard, Figure, Figures, InContext, KindIcon, LoadingRows, PageHeader, SectionHeader, SettingSwitch, Settings, StatusPill } from '../../components/ds';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 
@@ -62,6 +65,8 @@ interface Room {
     };
   } | null;
   isPublic: boolean;
+  /** "Who can enter" a private room: role ids, empty for every member. */
+  enterRoleIds?: string[];
   canEdit?: boolean;
   /** Runs the room's world (a super admin can edit and delete without running it). */
   manages?: boolean;
@@ -94,6 +99,7 @@ const tabClass = (active: boolean) =>
 
 
 export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visitors' }) {
+  const ar = useArabic();
   const router = useRouter();
   const replacePage = useReplacePage();
   const params = useParams();
@@ -147,6 +153,10 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
     isPublic: true,
   });
   const [useCustomMap, setUseCustomMap] = useState(false);
+  // "Who can enter": what was tapped since opening the form (null: nothing), and who a save would send out
+  const [chosenRoles, setChosenRoles] = useState<string[] | null>(null);
+  const [leaving, setLeaving] = useState<{ preview: LeavingPreview; body: Partial<Room> } | null>(null);
+  const { entry, failed: entryFailed } = useEntryRoles(id, isEditing);
   const [typedMapUrl, setTypedMapUrl] = useState(false);
   const [selectedTemplateSlug, setSelectedTemplateSlug] = useState<string | null>(null);
   const [selectedMapId, setSelectedMapId] = useState<string | null>(null);
@@ -196,6 +206,8 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
 
   async function fetchRoom() {
     // Cancel and Save both reload the room. A selection belongs only to the edit that made it.
+    setChosenRoles(null);
+    setLeaving(null);
     setTypedMapUrl(false);
     setSelectedMapId(null);
     setSelectedMapUrl(null);
@@ -346,6 +358,11 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
         // A map chosen again is sent even when nothing looks different: Orbit then checks the saved file.
         requestBody.templateMapId = formData.templateMapId;
       }
+      const saved = room.enterRoleIds ?? [];
+      // An empty choice (Member) is a change only when the room has a list
+      if (!formData.isPublic && chosenRoles && [...chosenRoles].sort().join() !== [...saved].sort().join()) {
+        requestBody.enterRoleIds = chosenRoles;
+      }
       if (Object.keys(requestBody).length === 0) {
         setIsEditing(false);
         // An earlier save may have landed without its answer: show what is saved now.
@@ -353,34 +370,69 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
         return;
       }
 
-      const response = await authenticatedFetch(`/api/admin/rooms/${id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          ...requestBody,
-          // Orbit refuses to change these when someone else has changed them since this page loaded.
-          loaded: { slug: room.slug, isPublic: room.isPublic, mapUrl: room.mapUrl, templateMapId: room.templateMapId ?? null },
-        }),
-      });
+      // Orbit refuses to change these when someone else has changed them since this page loaded.
+      const loaded = { slug: room.slug, isPublic: room.isPublic, mapUrl: room.mapUrl,
+        templateMapId: room.templateMapId ?? null, enterRoleIds: saved };
+      const body = { ...requestBody, loaded };
 
-      if (!response.ok) {
-        const data = await response.json();
-        if (data.code === ADDRESS_BUILT) {
-          setAddressError(data.error);
+      // A change that closes the room shows who is inside and would have to leave, before it is saved
+      if (requestBody.isPublic === false || requestBody.enterRoleIds !== undefined) {
+        const check = await authenticatedFetch(`/api/admin/rooms/${id}/entry`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ isPublic: formData.isPublic, ...(chosenRoles ? { enterRoleIds: chosenRoles } : {}) }),
+        });
+        // A check that failed is not an empty room: say so before saving
+        const preview: LeavingPreview = check.ok ? ((await check.json()) as LeavingPreview) : { leaving: [], unnamed: 0, unknown: true };
+        if (preview.unknown || (preview.leaving?.length ?? 0) + (preview.unnamed ?? 0) > 0) {
+          setLeaving({ preview, body });
           return;
         }
-        throw new Error(data.error || 'Failed to update room');
       }
 
-      // The page and its form are refreshed together. Taking only the answer here would leave the form older than
-      // what the page says it loaded, if the refresh then failed.
-      setIsEditing(false);
-      await fetchRoom();
+      await send(body);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update room');
     } finally {
+      setSaving(false);
+    }
+  }
+
+  async function send(requestBody: Partial<Room>) {
+    const { authenticatedFetch } = await import('@/lib/client-auth');
+    const response = await authenticatedFetch(`/api/admin/rooms/${id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!response.ok) {
+      const data = await response.json();
+      if (data.code === ADDRESS_BUILT) {
+        setAddressError(data.error);
+        return;
+      }
+      throw new Error(data.error || 'Failed to update room');
+    }
+
+    // The page and its form are refreshed together. Taking only the answer here would leave the form older than
+    // what the page says it loaded, if the refresh then failed.
+    setIsEditing(false);
+    await fetchRoom();
+  }
+
+  async function saveAfterWarning() {
+    if (!leaving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await send(leaving.body);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update room');
+    } finally {
+      setLeaving(null);
       setSaving(false);
     }
   }
@@ -976,15 +1028,30 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                   </div>
                 )}
 
-                <Settings label="Visibility">
-                  <SettingSwitch
-                    id="isPublic"
-                    label="Public"
-                    hint="Anyone can enter, if its world and universe are public too. Off: members only."
-                    checked={formData.isPublic}
-                    onChange={(checked) => setFormData({ ...formData, isPublic: checked })}
-                  />
-                </Settings>
+                <div className="space-y-3">
+                  <h2 className="orbit-display text-lg font-bold">{ar ? 'من يمكنه الدخول' : 'Who can enter'}</h2>
+                  <Settings label={ar ? 'من يمكنه الدخول' : 'Who can enter'}>
+                    <SettingSwitch
+                      id="isPublic"
+                      label={ar ? 'عامة' : 'Public'}
+                      hint={ar ? 'يمكن للجميع الدخول إذا كان العالم والكون عامّين أيضًا. عند الإيقاف، يقتصر الدخول على الأدوار التي تختارها.' : 'Anyone can enter, if its world and universe are public too. Off: only the roles you pick.'}
+                      checked={formData.isPublic}
+                      onChange={(checked) => setFormData({ ...formData, isPublic: checked })}
+                    />
+                  </Settings>
+                  {!formData.isPublic &&
+                    (entry ? (
+                      <WhoCanEnter
+                        entry={entry}
+                        // A room saved as public starts with every member when it is made private
+                        saved={room.isPublic ? [] : room.enterRoleIds ?? []}
+                        chosen={chosenRoles}
+                        onChoose={setChosenRoles}
+                      />
+                    ) : (
+                      <p className="text-sm text-muted-foreground">{ar ? (entryFailed ? 'تعذّر تحميل الأدوار. أعد تحميل الصفحة للاختيار.' : 'جارٍ تحميل الأدوار…') : entryFailed ? 'Couldn’t load the roles. Reload to choose.' : 'Loading the roles…'}</p>
+                    ))}
+                </div>
 
                 <div className="flex flex-col-reverse sm:flex-row justify-end gap-3 pt-4">
                   <Button
@@ -1011,6 +1078,14 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
               </CardContent>
             </Card>
           )}
+          <LeavingSheet
+            preview={leaving?.preview ?? null}
+            roomName={room.name}
+            roles={(entry?.roles ?? []).filter((role) => role.key !== 'member' && (chosenRoles ?? room.enterRoleIds ?? []).includes(role.id))}
+            saving={saving}
+            onSave={() => void saveAfterWarning()}
+            onCancel={() => setLeaving(null)}
+          />
         </>
       ) : (
         <>

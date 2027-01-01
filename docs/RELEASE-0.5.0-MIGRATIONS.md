@@ -405,6 +405,8 @@ the statements it sends keep working against the new columns, which are all null
   not send one as far as the code that was read shows (the game repository was not searched beyond its default branch); reserving the prefix at that route would make
   the single writer a rule rather than a habit.
 
+**Room roles** (`20270106092300_room_enter_roles`). Release both Game changes first. Release the room settings and lookup changes in Orbit together. Before changing versions the operator can list rooms with specific roles using `SELECT id, name, slug FROM rooms WHERE is_public = false AND cardinality(enter_role_ids) > 0;`
+
 ## The list
 
 <!-- migrations:start -->
@@ -718,6 +720,7 @@ the statements it sends keep working against the new columns, which are all null
 308. `20261231103000_library_follows`
 309. `20261231110000_discover_maker_pages_always_on`
 310. `20261231132000_profile_pin_order`
+311. `20270106092300_room_enter_roles`
 <!-- migrations:end -->
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.

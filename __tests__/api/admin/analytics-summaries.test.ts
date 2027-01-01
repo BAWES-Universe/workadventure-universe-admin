@@ -3,6 +3,8 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/db', () => ({
   prisma: {
     roomAccess: { groupBy: jest.fn() },
+    // No room here is open to chosen roles only
+    room: { findMany: jest.fn(async () => []) },
     $queryRaw: jest.fn(),
   },
 }));

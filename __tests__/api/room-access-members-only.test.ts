@@ -116,6 +116,25 @@ describe('GET /api/room/access, members-only places', () => {
     expect(await enter(who)).toBe('ok');
   });
 
+  it.each([
+    ['says a room in a private world is private', { world: false }, true, undefined],
+    ['marks a room private in a public world, where visitors stand beside members', { room: false }, true, '*'],
+    ['says nothing of the sort for an open one', {}, undefined, undefined],
+  ])('%s at the door', async (_label, visibility, roomPrivate, roomOpenTo) => {
+    place(visibility);
+    (authenticateRequest as jest.Mock).mockResolvedValue({
+      isAuthenticated: true,
+      identifier: 'uuid-member',
+      email: USERS['uuid-member'].email,
+    });
+    const url = `http://localhost/api/room/access?userIdentifier=uuid-member&playUri=${encodeURIComponent(
+      'http://play.test/@/uni/world/room',
+    )}&accessToken=signed-in-token`;
+    const request = new NextRequest(url, { headers: { Authorization: process.env.ADMIN_API_TOKEN as string } });
+    const answer = await (await roomAccess(request)).json();
+    expect([answer.roomPrivate, answer.roomOpenTo]).toEqual([roomPrivate, roomOpenTo]);
+  });
+
   it.each(['uuid-member', 'uuid-owner', 'uuid-root'])(
     "does not let somebody who has not signed in in as %s by naming them",
     async (who) => {

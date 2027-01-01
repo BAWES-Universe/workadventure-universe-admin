@@ -134,7 +134,7 @@ describe('room details page save', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(patches[0]).toEqual({ description: 'New words' }); // not the name, not the slug, not the map
-    expect(loads[0]).toEqual({ slug: 'lounge', isPublic: true, mapUrl: room.mapUrl, templateMapId: null });
+    expect(loads[0]).toEqual({ slug: 'lounge', isPublic: true, mapUrl: room.mapUrl, templateMapId: null, enterRoleIds: [] });
   });
 
   it('sends nothing when nothing was changed', async () => {

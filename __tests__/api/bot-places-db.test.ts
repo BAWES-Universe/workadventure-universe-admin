@@ -126,6 +126,25 @@ run('rooms a Brick may show, in a real database', () => {
     }
   });
 
+  it('shows a room open to chosen roles only to someone its door lets in', async () => {
+    await startVisit(brickId, sara, first.roomUrl);
+    const world = await prisma.world.findFirstOrThrow({ where: { universeId: first.id } });
+    const usher = await prisma.role.create({ data: { universeId: first.id, key: 'usher', name: 'Usher', position: 11 } });
+    await prisma.room.create({ data: { worldId: world.id, slug: 'studio', name: 'Studio', isPublic: false, enterRoleIds: [usher.id] } });
+    const member = await prisma.worldMember.create({ data: { worldId: world.id, userId: sara, tags: ['editor', 'member'] } });
+    try {
+      // A member, even an editor, without the role is told neither by words nor by address
+      expect(await names({ query: 'studio' })).toEqual([]);
+      expect(await names({ roomUrl: first.roomUrl.replace('/lounge', '/studio') })).toEqual([]);
+      await prisma.worldMember.update({ where: { id: member.id }, data: { tags: ['member', 'usher'] } });
+      expect(await names({ query: 'studio' })).toEqual([`first ${tag}/Studio`]);
+    } finally {
+      await prisma.worldMember.delete({ where: { id: member.id } });
+      await prisma.room.deleteMany({ where: { worldId: world.id, slug: 'studio' } });
+      await prisma.role.delete({ where: { id: usher.id } });
+    }
+  });
+
   it("gives a template's picture only while the room still uses that template's map", async () => {
     await startVisit(brickId, sara, first.roomUrl);
     const picture = async () => (await findPlaces(brickId, saraUuid, { query: 'lounge', signedIn: true }))![0].pictureUrl;

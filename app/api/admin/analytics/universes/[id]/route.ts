@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, accessDetailFor, detailForRecord, redactAccess, unauthorizedResponse } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
+import { lockedRooms } from '@/lib/room-entry';
 import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { utcHourBucketsFor } from '@/lib/analytics-hours';
@@ -21,6 +22,9 @@ export async function GET(
     const page = parseInt(searchParams.get('page') || '1');
     const limit = parseInt(searchParams.get('limit') || '50');
     const skip = (page - 1) * limit;
+    // Totals count every visit; no room open to chosen roles only is named to somebody it keeps out
+    const locked = viewer.kind === 'admin-token' ? new Set<string>() : await lockedRooms(viewer.user, { world: { universeId: id } });
+    const named = locked.size > 0 ? { roomId: { notIn: [...locked] } } : {};
     
     // Get total accesses for this universe
     const totalAccesses = await prisma.roomAccess.count({
@@ -61,7 +65,7 @@ export async function GET(
     // Get most active world
     const worldStats = await prisma.roomAccess.groupBy({
       by: ['worldId'],
-      where: { universeId: id },
+      where: { universeId: id, ...named },
       _count: { worldId: true },
       orderBy: { _count: { worldId: 'desc' } },
       take: 1,
@@ -91,7 +95,7 @@ export async function GET(
     
     // Get recent activity with pagination
     const recentActivity = await prisma.roomAccess.findMany({
-      where: { universeId: id },
+      where: { universeId: id, ...named },
       include: {
         world: {
           select: {
@@ -115,7 +119,7 @@ export async function GET(
     
     // Get total count for pagination
     const totalRecentActivity = await prisma.roomAccess.count({
-      where: { universeId: id },
+      where: { universeId: id, ...named },
     });
     
     // Get last visited by current user (if session user exists)

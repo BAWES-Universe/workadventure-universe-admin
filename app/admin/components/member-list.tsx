@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import {
@@ -65,6 +67,7 @@ interface MemberListProps {
 
 
 export default function MemberList({ worldId, onRefresh }: MemberListProps) {
+  const ar = useArabic();
   const [members, setMembers] = useState<Member[]>([]);
   const [invitations, setInvitations] = useState<Invitation[]>([]);
   const [loading, setLoading] = useState(true);
@@ -392,9 +395,8 @@ export default function MemberList({ worldId, onRefresh }: MemberListProps) {
           <AlertDialogHeader>
             <AlertDialogTitle>Remove member</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to remove{' '}
-              {deletingMember?.user.name || deletingMember?.user.email || 'this member'}? They will
-              lose access to this world.
+              {ar ? `هل تريد إزالة ${deletingMember?.user.name || deletingMember?.user.email || 'هذا العضو'}؟ سيفقد إمكانية الدخول إلى هذا العالم وسيغادر أي غرفة خاصة يوجد فيها الآن.` :
+                `Are you sure you want to remove ${deletingMember?.user.name || deletingMember?.user.email || 'this member'}? They will lose access to this world, and leave any private room in it they’re in now.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

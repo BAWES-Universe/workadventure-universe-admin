@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getViewer, accessDetailFor, detailForRecord, redactAccess, unauthorizedResponse } from '@/lib/access-scope';
 import { prisma } from '@/lib/db';
+import { lockedRooms } from '@/lib/room-entry';
 import { withWokas } from '@/lib/woka-avatar';
 import { viewerWorldId } from '@/lib/viewer-world';
 import { utcHourBucketsFor } from '@/lib/analytics-hours';
@@ -17,6 +18,10 @@ export async function GET(
     }
     
     const { id } = await params;
+    // A room open to chosen roles only does not exist for somebody it keeps out, its visits included
+    if (viewer.kind !== 'admin-token' && (await lockedRooms(viewer.user, { id })).size > 0) {
+      return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+    }
     const { searchParams } = new URL(request.url);
     const page = parseInt(searchParams.get('page') || '1');
     const limit = parseInt(searchParams.get('limit') || '50');
