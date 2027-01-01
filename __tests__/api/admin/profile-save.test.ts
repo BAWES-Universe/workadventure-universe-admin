@@ -2,9 +2,10 @@ import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    $transaction: jest.fn((operations: Promise<unknown>[]) => Promise.all(operations)),
+    $transaction: jest.fn(),
     visitCard: { upsert: jest.fn() },
     user: { update: jest.fn(), findUniqueOrThrow: jest.fn() },
+    discoverMaker: { updateMany: jest.fn(), findUnique: jest.fn() },
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ requireSession: jest.fn() }));
@@ -22,6 +23,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   (requireSession as jest.Mock).mockResolvedValue({ id: 'me' });
   db.visitCard.upsert.mockResolvedValue({ bio: 'Hello', links: [] });
+  (prisma.$transaction as jest.Mock).mockImplementation((run: (tx: unknown) => unknown) => run(prisma));
 });
 
 describe('PUT /api/admin/profile', () => {
@@ -29,7 +31,7 @@ describe('PUT /api/admin/profile', () => {
     db.user.findUniqueOrThrow.mockResolvedValue({ name: 'Khalid' });
     const response = await put({ bio: 'Hello' });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ name: 'Khalid', bio: 'Hello', links: [] });
+    expect(await response.json()).toEqual({ name: 'Khalid', bio: 'Hello', links: [], address: null });
     expect(db.user.update).not.toHaveBeenCalled();
   });
 
