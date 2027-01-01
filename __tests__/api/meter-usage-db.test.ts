@@ -14,6 +14,7 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: jest.fn((email: string | null) => email === 'admin@example.test') }));
+jest.mock('@/lib/credit-replies', () => ({ repliesPerWindowFor: jest.fn(jest.requireActual('@/lib/credit-replies').repliesPerWindowFor) }));
 
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
@@ -25,6 +26,7 @@ import { memberUsage } from '@/lib/meter-usage';
 import { personUsage } from '@/lib/meter-person';
 import { GIVEN_RECENT, costsReport, readDay } from '@/lib/meter-costs';
 import { checkReplyAllowance } from '@/lib/reply-limits';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { readMeterEvent, type MeterEventInput } from '@/lib/meter-values';
 import { GET as usageGet } from '@/app/api/me/usage/route';
 import { POST as askThroughBrick } from '@/app/api/bricks/[id]/usage/ask-for-more/route';
@@ -528,6 +530,19 @@ run('usage for people, and cost for us, in a real database', () => {
       const usage = await memberUsage(sara.id, new Date());
       expect(usage.computer).toMatchObject({ words: 'plenty', canAskForMore: false });
       expect(usage.computer?.left).toBeCloseTo(0.8, 5);
+    });
+
+    it('keeps an ask for replies waiting when the person has none to multiply', async () => {
+      await setUp();
+      const sara = await person('sara');
+      await askForMore(sara.id, new Date(), 'replies');
+      asAdmin();
+      const give = (amount: string) => personPost(body('POST', `/api/admin/users/${sara.id}/extra-usage`, { grantKey: randomUUID(), amount, endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'gift' }), { params: Promise.resolve({ id: sara.id }) });
+      (repliesPerWindowFor as jest.Mock).mockResolvedValueOnce(0);
+      expect((await give('double')).status).toBe(201);
+      expect(await openRequests()).toHaveLength(1);
+      expect((await give('none')).status).toBe(201);
+      expect(await openRequests()).toEqual([]);
     });
 
     it('leaves a newer ask open when an old grant is sent again', async () => {
