@@ -24,8 +24,14 @@ export interface OpenRequest {
 
 export class BrickAskDenied extends Error {}
 
+/** Where an ask was made, so an answer of "no" is said in that chat and names a time in their own time zone. Either may be unknown. */
+export interface AskedFrom {
+  chatBotId?: string;
+  timeZone?: string;
+}
+
 /** Asks for more. Returns the open request and whether this call made it (a second ask while one waits makes nothing new). */
-export async function askForMore(personId: string, now: Date = new Date(), what: AskedFor = 'computer', viaBrickId: string | null = null): Promise<{ request: OpenRequest; created: boolean }> {
+export async function askForMore(personId: string, now: Date = new Date(), what: AskedFor = 'computer', viaBrickId: string | null = null, from: AskedFrom = {}): Promise<{ request: OpenRequest; created: boolean }> {
   // One request is open per person. Asks from the same person take turns (a lock held for the length of this one write), so two
   // taps at the same moment make one request on any database, also one built from the schema alone, where the partial unique
   // index (made by the migration) does not exist. If an admin answers the open one between the insert finding it and our read of
@@ -43,13 +49,15 @@ export async function askForMore(personId: string, now: Date = new Date(), what:
       }
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
       const made = await tx.$queryRaw<{ id: string; person_id: string; what: string; created_at: Date }[]>(Prisma.sql`
-        INSERT INTO "meter_requests" ("id", "person_id", "what", "created_at", "asked_by_brick_id")
-        SELECT ${randomUUID()}::text, ${personId}::text, ${what}::text, ${now}::timestamp, ${viaBrickId}::text
+        INSERT INTO "meter_requests" ("id", "person_id", "what", "created_at", "asked_by_brick_id", "chat_bot_id", "time_zone")
+        SELECT ${randomUUID()}::text, ${personId}::text, ${what}::text, ${now}::timestamp, ${viaBrickId}::text, ${from.chatBotId ?? null}::text, ${from.timeZone ?? null}::text
         WHERE NOT EXISTS (SELECT 1 FROM "meter_requests" WHERE "person_id" = ${personId} AND "what" = ${what} AND "answered_at" IS NULL)
         ON CONFLICT DO NOTHING
         RETURNING "id", "person_id", "what", "created_at"`);
       if (made[0]) return { request: { id: made[0].id, personId: made[0].person_id, what: made[0].what, createdAt: made[0].created_at }, created: true };
       const open = await tx.meterRequest.findFirst({ where: { personId, what, answeredAt: null } });
+      // The latest chat they asked in is the one the answer goes to
+      if (open && (from.chatBotId || from.timeZone)) await tx.meterRequest.update({ where: { id: open.id }, data: from });
       return open ? { request: { id: open.id, personId: open.personId, what: open.what, createdAt: open.createdAt }, created: false } : null;
     });
     if (result) return result;
@@ -57,13 +65,21 @@ export async function askForMore(personId: string, now: Date = new Date(), what:
   throw new Error('Could not record the ask for more');
 }
 
+/** The lock an ask holds until it is saved. A grant takes it before it reads the clock, so it never skips an ask that was saved meanwhile. */
+export const lockRequests = (tx: Prisma.TransactionClient, personId: string, what: AskedFor) => tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
+
 /** The request a person has open, if any. */
 export async function openRequestFor(personId: string, what?: AskedFor, db: Pick<typeof prisma, 'meterRequest'> = prisma): Promise<OpenRequest | null> {
   const open = await db.meterRequest.findFirst({ where: { personId, answeredAt: null, ...(what ? { what } : {}) }, orderBy: { createdAt: 'desc' } });
   return open ? { id: open.id, personId: open.personId, what: open.what, createdAt: open.createdAt, askedByBrickId: open.askedByBrickId } : null;
 }
 
-/** Everyone waiting, oldest first. */
+/** Everyone waiting, each with the ask they have waited on longest, oldest first. All of them: a page's counts and search are over everyone. */
+export async function everyoneWaiting(): Promise<{ personId: string; what: string; createdAt: Date }[]> {
+  return prisma.meterRequest.findMany({ where: { answeredAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], distinct: ['personId'], select: { personId: true, what: true, createdAt: true } });
+}
+
+/** The longest waiting, oldest first. */
 export async function openRequests(): Promise<OpenRequest[]> {
   const rows = await prisma.meterRequest.findMany({ where: { answeredAt: null }, orderBy: { createdAt: 'asc' }, take: 200 });
   return rows.map((row) => ({ id: row.id, personId: row.personId, what: row.what, createdAt: row.createdAt }));
@@ -78,7 +94,7 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   // Under the lock an ask holds until it is saved: a grant that answers while an ask is being written waits for it, so it never misses one
   // that was already asked for before the grant began
   const answer = async (tx: Prisma.TransactionClient) => {
-    await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`meter_request:${personId}:${what}`}))`);
+    await lockRequests(tx, personId, what);
     const { count } = await tx.meterRequest.updateMany({ where: { personId, what, answeredAt: null, createdAt: { lte: askedUntil } }, data: { answeredAt: now, grantKey } });
     return count;
   };

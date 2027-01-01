@@ -215,7 +215,8 @@ export const readSchema = z.object({ ...botCall, version: versionNumber.nullish(
 
 export const inChatSchema = z.object({ ...botCall, everyoneHere }).strict();
 
-export const openSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
+/** `seen`: the proof an earlier opening by link answered with, so a page taken back since can say so. */
+export const openSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish(), seen: z.string().max(100).nullish() }).strict();
 
 export const viewerOnlySchema = z.object({ viewer: viewerSchema }).strict();
 
@@ -231,7 +232,7 @@ export const gameZone = (headers: Pick<Headers, 'get'>): string | undefined => h
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
 
-/** `shelf`: "auto" (Universe chooses), "none" (New only) or a shelf id. */
+/** `shelf`, `second`: "auto" (Universe chooses), "none" or a shelf id. `tags`: "auto" or up to five tags. */
 export const discoverSchema = z.object({ viewer: viewerSchema, ...discoverFields }).strict();
 
 export const deleteSchema = z.object({ viewer: viewerSchema }).strict();

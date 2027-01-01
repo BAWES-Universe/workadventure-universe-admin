@@ -3,8 +3,6 @@ import { randomBytes } from 'crypto';
 import { Prisma, type AppConnection, type BotMcpServer } from '@prisma/client';
 import { z } from 'zod';
 import { readOverrides } from '@/lib/app-adapter/settings';
-import { configuredOrigin } from '@/lib/origin-policy';
-import { finishDisconnectedSignIn, recordDisconnectedSignIn } from '@/lib/disconnected-sign-ins';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { prisma } from '@/lib/db';
 import { lendAccess } from '@/lib/ai-key-lend';
@@ -27,7 +25,6 @@ import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connec
 import { logoPath } from '@/lib/provider-apps/directory';
 import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { appCallIsPaused } from '@/lib/capability-pause';
-import { noteStopped } from '@/lib/stops/noticed';
 import { ownCopyOf, ownGrantsOf } from '@/lib/app-same';
 
 /**
@@ -74,9 +71,6 @@ export function effectiveServer<T extends ServerRow>(row: T): T {
     headers: connection.kind === 'direct' ? null : connection.headers,
     signInLostAt: connection.signInLostAt,
     signInLostStatus: connection.signInLostStatus,
-    signInLostOnCall: connection.signInLostOnCall,
-    lastWorkedAt: connection.lastWorkedAt,
-    keyHeader: null,
     noAnswerAt: connection.noAnswerAt,
     reconnectedAt: connection.reconnectedAt,
     connectedById: connection.connectedById,
@@ -150,10 +144,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   const connection = row.connection;
   if (!connection) return refuse('gone');
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
-  if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) {
-    if (connection.ownerId) await noteStopped('apps', connection.ownerId);
-    return refuse('paused');
-  }
+  if (input.callId && connection.source === 'ready_made' && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
 
   // A room bot: through a lend of a person's app, or through its universe's own app
   if (row.bot.roomId !== null) {
@@ -277,7 +268,6 @@ export async function createConnection(ownerId: string, input: NewConnection, db
       requestKey: input.requestKey ?? null,
       providerToolkit: input.providerToolkit ?? null,
       providerAccountId: input.providerAccountId ?? null,
-      signInOrigin: input.source === 'ready_made' && input.providerAccountId ? configuredOrigin() ?? null : null,
       connectKind: input.connectKind ?? null,
     },
   });
@@ -536,34 +526,21 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
 
 /**
  * "Disconnect": the app is taken away from every Brick at once. The connection and every grant of it are deleted, and every
- * approval for them ends. The named ready-made sign-in is retired separately from the person's data inside the App.
- * False when it is not theirs or has been reconnected while we waited.
+ * approval for them ends. Nothing in the person's account at the app is touched. False when it is not theirs.
  */
 export async function disconnect(ownerId: string, connectionId: string): Promise<boolean> {
-  const opened = await getManagedConnection(connectionId, ownerId);
-  if (!opened) return false;
+  if (!(await getManagedConnection(connectionId, ownerId))) return false;
   // A renewal of the sign-in may be in flight: wait for it, then read the sign-in as it is now, so the app is asked to take back the
   // newest token and not one the renewal has just replaced
   const letGo = await holdRefreshLease(connectionId);
   let connection: AppConnection | null;
   let bots: string[];
-  let queued = false;
   try {
     connection = await getManagedConnection(connectionId, ownerId);
     if (!connection) return false;
-    const affected = await prisma.$transaction(async (tx) => {
+    bots = await prisma.$transaction(async (tx) => {
       // A concurrent grant must finish before we list the references to erase, or wait until its App is gone.
       await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} FOR UPDATE`;
-      if (opened.source === 'ready_made') {
-        // Re-read ownership and the named sign-in after the lock. A replacement that
-        // finished while Disconnect waited belongs to the new connection.
-        const current = await tx.appConnection.findUnique({ where: { id: connectionId } });
-        if (!current || current.ownerId !== ownerId || current.source !== opened.source ||
-            current.providerAccountId !== opened.providerAccountId || current.providerToolkit !== opened.providerToolkit ||
-            current.signInOrigin !== opened.signInOrigin || current.signInGeneration !== opened.signInGeneration ||
-            current.reconnectedAt?.getTime() !== opened.reconnectedAt?.getTime()) return null;
-        queued = await recordDisconnectedSignIn(tx, current);
-      }
       const rows = await tx.botMcpServer.findMany({ where: { connectionId }, select: { id: true, botId: true } });
       await clearAppCheckReferences(tx, rows);
       await endApprovalsForServers(tx, rows.map((row) => row.id));
@@ -571,8 +548,6 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
       await tx.appConnection.delete({ where: { id: connectionId } });
       return [...new Set(rows.map((row) => row.botId))];
     });
-    if (!affected) return false;
-    bots = affected;
   } finally {
     await letGo();
   }
@@ -581,7 +556,6 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
   // Best effort, after everything above: the app takes the sign-in back when it said where (never throws)
   if (connection.source === 'github') await revokeGitHub(connection);
   else await revokeAtApp(connection);
-  if (queued) await finishDisconnectedSignIn(connectionId);
   return true;
 }
 

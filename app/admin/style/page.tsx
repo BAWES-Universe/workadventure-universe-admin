@@ -209,7 +209,7 @@ function SettingsSample() {
   return (
     <Settings label="Visibility">
       <SettingSwitch id="style-public" label="Public" hint="Shown in Space, and its public rooms are open to everyone. Off: members only." checked={isPublic} onChange={setPublic} />
-      <SettingSwitch id="style-featured" label="Featured" hint="Pinned to the top of Space and Discover. Only super admins can change this." checked={featured} onChange={setFeatured} />
+      <SettingSwitch id="style-featured" label="Featured" hint="Pinned to the top of Space. Only super admins can change this." checked={featured} onChange={setFeatured} />
     </Settings>
   );
 }

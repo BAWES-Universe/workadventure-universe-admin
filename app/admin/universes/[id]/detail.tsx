@@ -447,7 +447,7 @@ export function UniverseDetailPage({ view = 'details' }: { view?: 'details' | 'v
                 <SettingSwitch
                   id="featured"
                   label="Featured"
-                  hint="Pinned to the top of Space and Discover. Only super admins can change this."
+                  hint="Pinned to the top of Space and the Universes list. Only super admins can change this."
                   checked={formData.featured}
                   onChange={(checked) => setFormData({ ...formData, featured: checked })}
                 />

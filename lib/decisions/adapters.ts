@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { cleanTags } from '@/lib/discover-tags';
 import type {
   Calibration,
   Coverage,
@@ -110,6 +111,9 @@ export const STRUCTURED_ANSWER = z
     reason: z.string().max(80).optional(),
     uncertainty: z.number().min(0).max(1).optional(),
     shelf: z.object({ id: z.string().max(80), confidence: z.number().min(0).max(1) }).nullable().optional(),
+    // Already held to their thresholds by the question that asked (lib/decisions/ask.ts)
+    second: z.string().max(80).optional(),
+    tags: z.array(z.string().max(40)).max(5).optional(),
     coverage: coverageMap.optional(),
   })
   .strict();
@@ -122,6 +126,8 @@ export const NATIVE_ANSWER = z
     reason: z.string().max(80).optional(),
     shelf: z.string().max(80).nullable().optional(),
     shelfScore: z.number().min(0).max(1).optional(),
+    second: z.string().max(80).optional(),
+    tags: z.array(z.string().max(40)).max(5).optional(),
     covered: coverageMap.optional(),
   })
   .strict();
@@ -131,6 +137,8 @@ interface Parsed {
   reason: unknown;
   uncertainty: number | null;
   shelf: { id: string | null; confidence: number | null };
+  second?: string;
+  tags?: string[];
   stated: Partial<Record<Modality, Coverage>>;
 }
 
@@ -144,6 +152,8 @@ function parseBody(protocol: Protocol, body: unknown): Parsed | null {
       reason: answer.reason,
       uncertainty: unit(answer.score),
       shelf: { id: answer.shelf ?? null, confidence: unit(answer.shelfScore) },
+      second: answer.second,
+      tags: answer.tags,
       stated: answer.covered ?? {},
     };
   }
@@ -155,12 +165,17 @@ function parseBody(protocol: Protocol, body: unknown): Parsed | null {
     reason: answer.reason,
     uncertainty: unit(answer.uncertainty),
     shelf: { id: answer.shelf?.id ?? null, confidence: unit(answer.shelf?.confidence) },
+    second: answer.second,
+    tags: answer.tags,
     stated: answer.coverage ?? {},
   };
 }
 
-/** Below this a shelf choice is not taken; a placeholder until the held-out test measures how the chosen route's numbers behave. */
-export const SHELF_MIN_CONFIDENCE = 0.5;
+/**
+ * Below this a main category is not taken; a placeholder until a held-out test measures how the chosen route's numbers behave. With
+ * twenty categories to choose from, a third of the model's certainty on one is already a clear lead.
+ */
+export const SHELF_MIN_CONFIDENCE = 0.35;
 
 /**
  * What a route read, per modality: only what the route is proven to read (its capabilities), never more than it says it
@@ -224,6 +239,8 @@ export function normalizeAnswer(adapter: DecisionAdapter, input: DecisionInput, 
   const covered = input.required.every((modality) => coverage[modality] === 'full');
   const shelfKnown = parsed.shelf.id !== null && input.shelves.includes(parsed.shelf.id);
   const shelfSure = shelfKnown && parsed.shelf.confidence !== null && parsed.shelf.confidence >= SHELF_MIN_CONFIDENCE;
+  const second = shelfSure && parsed.second && parsed.second !== parsed.shelf.id && input.shelves.includes(parsed.second) ? parsed.second : null;
+  const tags = cleanTags(parsed.tags ?? []);
   let status: NormalizedResult['status'];
   let reasonCode = safeReason(parsed.reason, parsed.policy === 'pass' ? 'clean' : 'unspecified');
   if (parsed.policy === 'flag' || parsed.policy === 'severe') {
@@ -241,6 +258,8 @@ export function normalizeAnswer(adapter: DecisionAdapter, input: DecisionInput, 
     status,
     policy: parsed.policy,
     shelf: shelfSure ? { choice: parsed.shelf.id, confidence: parsed.shelf.confidence } : { choice: null, confidence: null },
+    ...(second && { second }),
+    ...(tags.length && { tags }),
     coverage,
     uncertainty: parsed.uncertainty,
     reasonCode,

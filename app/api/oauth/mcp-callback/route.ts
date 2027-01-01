@@ -13,8 +13,6 @@ export const runtime = 'nodejs';
 
 /** OAuth provider config stored in the MCP server's authConfig. */
 interface OAuthConfig {
-  /** When these tokens were signed in for (epoch ms) */
-  signedInAt?: number;
   clientId: string;
   clientSecret?: string;
   authorizeUrl?: string;
@@ -264,8 +262,6 @@ export async function GET(request: NextRequest) {
       revocationUrl: oauthConfig.revocationUrl,
       // A fresh authorization clears any previous reconnect-required verdict.
       reconnectRequired: undefined,
-      // Which sign-in these tokens are (lib/mcp/credential-stamp.ts): a renewal keeps it
-      signedInAt: Date.now(),
     };
 
     // Save only onto the connection this authorization was started for. The exchange
@@ -344,8 +340,7 @@ async function storeAuthorizedTokens(
   for (let attempt = 0; attempt < STORE_ATTEMPTS; attempt += 1) {
     // Only while this is still the newest sign-in: the generation is part of the guard
     const where = { id: serverId, serverUrl, authConfig: expected, signInGeneration: generation };
-    // What the sign-in before this one did says nothing about this one. Cleared with the tokens, so a use of them is never undone
-    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)), lastWorkedAt: null };
+    const data = { authConfig: encryptApiKey(JSON.stringify(toStore)) };
     const result = onConnection ? await prisma.appConnection.updateMany({ where, data }) : await prisma.botMcpServer.updateMany({ where, data });
     if (result.count === 1) return 'stored';
 
@@ -374,7 +369,6 @@ async function storeAuthorizedTokens(
       accessToken: authorized.accessToken,
       refreshToken: authorized.refreshToken,
       expiresAt: authorized.expiresAt,
-      signedInAt: authorized.signedInAt,
       reconnectRequired: undefined,
     };
   }

@@ -19,6 +19,7 @@ import { recordPublish, wasShown, zoneOf, type PublishEvent } from '@/lib/daily-
 import { keepTies, reconcileWork } from '@/lib/daily-publishing/reconcile';
 import { getServerLimits } from '@/lib/bot-limits';
 import { artifactBytes, artifactMediaBytes, type ArtifactLimits } from '@/lib/bot-limit-values';
+import { provesSeen, seenProof } from '@/lib/artifact-seen';
 import {
   ARTIFACT_KINDS,
   ArtifactError,
@@ -998,14 +999,23 @@ export interface Opened {
   /** The version the box opens on (the latest unless one was asked for). */
   version: VersionView;
   you: Rights;
+  /** For someone who opened it by its link: keep it, and send it when opening again (lib/artifact-seen). */
+  seen?: string;
 }
 
-export async function openArtifact(id: string, viewer: Viewer, version?: number | null, ctx: Context = defaultContext()): Promise<Opened> {
+/** Shared by link, and its owner has taken back what this person would be shown. */
+function takenBack(artifact: ArtifactRow, asker: Asker): boolean {
+  return seesPublishedOnly(artifact, asker) && artifact.publishedVersion === null && !linkFollowsLatest(artifact);
+}
+
+export async function openArtifact(id: string, viewer: Viewer, version?: number | null, ctx: Context = defaultContext(), seen?: string | null): Promise<Opened> {
   const { files, now } = ctx;
   pruneSometimes(ctx);
   const artifact = await loadArtifact(id, now);
   const who = await whoIsLooking(artifact, viewer);
   requireOpen(artifact, who, now);
+  // Only with proof of an earlier visit: everyone else hears what they hear for an id that is not there
+  if (takenBack(artifact, who) && provesSeen(artifact.id, seen)) throw new ArtifactError('unpublished', 404, 'This page isn\u2019t published any more.');
   const shown = shownTo(artifact, who, version);
   const row = await findShown(artifact, shown);
   // Only its owner gets this far with a private one: the address is theirs, for this opening
@@ -1013,7 +1023,15 @@ export async function openArtifact(id: string, viewer: Viewer, version?: number 
   const view = await asSeenBy(viewOf(artifact, shown), artifact, who);
   // Its owner is told whether the published version is still there, so Share can offer to publish again if it is not
   if (view.published && isOwner(artifact, who)) view.published.available = !!(await prisma.artifactVersion.findUnique({ where: { artifactId_number: { artifactId: artifact.id, number: view.published.version } }, select: { id: true } }));
-  return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now) };
+  const proof = seesPublishedOnly(artifact, who) ? seenProof(artifact.id) : undefined;
+  return { artifact: view, version: versionView(row, addressOf(artifact, row, files, pass), pass, shown), you: rightsOf(artifact, who, now), ...(proof ? { seen: proof } : {}) };
+}
+
+/** Whether to tell a browser, which shows proof that it opened this link before, that the page was taken back. */
+export async function linkWasTakenBack(id: string, seen: unknown, ctx: Context = defaultContext()): Promise<boolean> {
+  if (!provesSeen(id, seen)) return false;
+  const artifact = await prisma.artifact.findUnique({ where: { id }, include: ARTIFACT_INCLUDE });
+  return !!artifact && !hasExpired(artifact, ctx.now) && takenBack(artifact, { userId: null, inChat: false });
 }
 
 /**
@@ -1073,7 +1091,9 @@ export async function readVersionPicture(id: string, number: number, viewer: Vie
     ? `من ${byName ? byName+' مع ' : ''}${brickCalled(artifact.makerName)}`
     : 'By '+artifactCredit({makerName:artifact.makerName,byName});
   const title = number === artifact.publishedVersion ? artifact.publishedTitle ?? shown.title : row.title ?? shown.title;
-  return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title};
+  // The owner's card says "New, not published" for the latest version, when it was made after the one their link shows
+  const newer = owner && artifact.publishedVersion !== null && number === artifact.latestVersion && number > artifact.publishedVersion;
+  return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title, ...(newer ? { newer } : {})};
 }
 
 type PictureEdit = { locale?:string; line?: string | null; choice?: string; image?: string };

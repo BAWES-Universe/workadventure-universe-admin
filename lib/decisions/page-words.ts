@@ -76,7 +76,11 @@ function cssBringsWords(source: string): PageUnread | null {
     for (const [, hex] of string.matchAll(/\\([0-9a-f]{1,6})|\\[\s\S]/gi)) if (hex && /[\p{L}\p{N}]/u.test(fromHex(hex))) return 'other';
   }
   // Google's font sheets hold no words and nobody else can put a file there
-  return /@import/i.test(readCss(css).replace(/@import\s*(?:url\(\s*)?["']?https:\/\/fonts\.googleapis\.com\/[^;]*;?/gi, '')) ? 'code' : null;
+  const imports = readCss(css).replace(/@import\s*(?:url\(\s*)?["']?https:\/\/fonts\.googleapis\.com\/[^;]*;?/gi, '');
+  if (!/@import/i.test(imports)) return null;
+  // A file beside the page is unread too, but nothing of it comes from another website, and the maker is not told that it does
+  const addresses = [...imports.matchAll(/@import\s*(?:url\(\s*)?["']?\s*([^"')\s;]*)/gi)];
+  return addresses.some(([, address]) => elsewhere(address)) ? 'code' : 'other';
 }
 
 /** What a page holds, each piece once: a browser-like parser can copy one element thousands of times, and each copy says the same. */

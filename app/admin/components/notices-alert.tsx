@@ -122,34 +122,19 @@ export function NoticesAlert() {
         const Glyph = glyphOf(notice.kind);
         // A lost tool sign-in is written here so its times are in the viewer's clock
         const signIn = notice.kind === 'tool-signin' && notice.data?.servers?.length ? notice.data : null;
-        const words = signIn ? describeToolSignIn(signIn, clock, typeof navigator !== 'undefined' && navigator.language.startsWith('ar')) : notice;
-        // Only a refused key is written in Arabic, and the page around it is in English, so those words say their own language
-        const inArabic = words.badge === 'المفتاح مرفوض';
-        // A refused key is said in red, as its app's card says it
-        const red = inArabic || words.badge === 'Key refused';
-        const heading = (
+        const words = signIn ? describeToolSignIn(signIn, clock) : notice;
+        const text = (
           <>
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <strong className="orbit-display text-[17px] font-bold leading-tight">{words.title}</strong>
               {words.badge && (
-                <span className={`inline-flex h-[22px] items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11px] font-semibold ${red ? 'border-[rgb(248_113_113/0.55)] text-[#f87171]' : 'border-[rgb(245_196_81/0.55)] text-[#F5C451]'}`}>
-                  <i aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${red ? 'bg-[#f87171]' : 'bg-[#F5C451]'}`} />
+                <span className="inline-flex h-[22px] items-center gap-1.5 whitespace-nowrap rounded-full border border-[rgb(245_196_81/0.55)] px-2.5 text-[11px] font-semibold text-[#F5C451]">
+                  <i aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#F5C451]" />
                   {words.badge}
                 </span>
               )}
             </span>
             <span className="mt-1 block text-[14px] leading-snug text-muted-foreground">{words.body}</span>
-          </>
-        );
-        const text = (
-          <>
-            {inArabic ? (
-              <span lang="ar" dir="rtl" className="block text-start">
-                {heading}
-              </span>
-            ) : (
-              heading
-            )}
             {failed === notice.id && (
               <span role="alert" className="mt-1 block text-xs text-[#fca5a5]">
                 That didn’t work. Try again.
@@ -175,7 +160,7 @@ export function NoticesAlert() {
               {signIn && (
                 <span className="mt-3 flex flex-wrap gap-2">
                   {signIn.servers
-                    .filter((server) => server.kind === 'oauth' && !server.borrowed)
+                    .filter((server) => server.kind === 'oauth')
                     .map((server) => (
                       <button
                         key={server.id}

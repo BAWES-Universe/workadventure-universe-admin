@@ -74,16 +74,6 @@ export interface TestResultSummary {
 /** The most pages of a long list of tools that are read: a server that keeps offering another page is stopped here (and the list says it is incomplete). */
 export const MAX_TOOL_PAGES = 20;
 
-/** The longest one request of a Test may take. */
-export const MCP_REQUEST_MS = 10_000;
-
-/**
- * A new key is written only when its check ended within this long of the request, so a page that lost the answer knows that after
- * it nothing more is written. A check opens the App up to four times; this allows each open its three answers (the open, the list,
- * a call) at the very end of their time.
- */
-export const KEY_SAVE_LIMIT_MS = 4 * 3 * MCP_REQUEST_MS;
-
 /** Cap on any stored free text, so one hostile response cannot bloat a row. */
 export const MAX_DETAIL_LENGTH = 300;
 
@@ -138,9 +128,7 @@ export const MAX_ERROR_BODY_BYTES = 8 * 1024;
  */
 export async function readBodyWithLimit(
   response: Response,
-  maxBytes: number = MAX_ERROR_BODY_BYTES,
-  /** Told when what is returned may not be all of it: the limit was reached, or the stream broke. */
-  onCutShort?: () => void
+  maxBytes: number = MAX_ERROR_BODY_BYTES
 ): Promise<string> {
   const stream = response.body;
   if (!stream) return '';
@@ -157,11 +145,9 @@ export async function readBodyWithLimit(
       chunks.push(value.length > remaining ? value.subarray(0, remaining) : value);
       total += Math.min(value.length, remaining);
     }
-    if (total >= maxBytes) onCutShort?.();
   } catch {
     // A stream that dies mid-read still yields what arrived before it did; the caller
     // redacts and truncates whatever comes back.
-    onCutShort?.();
   } finally {
     // Stop the transfer rather than letting the rest of the body drain.
     await reader.cancel().catch(() => {});

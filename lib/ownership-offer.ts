@@ -15,7 +15,7 @@ import { prisma } from '@/lib/db';
 import { clearOffered, nameOf, tell, tellOwnerAndStarter } from '@/lib/ownership-offer-ends';
 import { ADMIN_KEY, ensureBuiltInRoles } from '@/lib/roles';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { joinUniverse } from '@/lib/universe-members';
+import { joinUniverse, memberSinceOwning } from '@/lib/universe-members';
 
 /** A reason an offer, take back or answer was refused, with the status the route sends. */
 export class OfferError extends Error {
@@ -150,7 +150,7 @@ export async function acceptOffer(input: { offerId: string; userId: string }) {
     async (tx) => {
       const offer = await tx.ownershipOffer.findUnique({
         where: { id: input.offerId },
-        include: { universe: { select: { id: true, name: true, ownerId: true } } },
+        include: { universe: { select: { id: true, name: true, ownerId: true, ownerSince: true, createdAt: true } } },
       });
       if (!offer || offer.toUserId !== input.userId) throw new OfferError('Offer not found', 404);
       const spent = await tx.ownershipOffer.deleteMany({ where: { id: offer.id, toUserId: input.userId } });
@@ -181,6 +181,7 @@ export async function acceptOffer(input: { offerId: string; userId: string }) {
       // The new owner keeps every other role; the old owner (who may never have joined) becomes a member with Admin
       await joinUniverse(tx, { universeId: universe.id, userId: input.userId, worlds: everywhere, roles: adminEverywhere });
       await joinUniverse(tx, { universeId: universe.id, userId: universe.ownerId, worlds: everywhere, roles: adminEverywhere });
+      await memberSinceOwning(tx, universe);
 
       // Only while the owner is still who the offer was made by: a change made some other way in the meantime wins
       const moved = await tx.universe.updateMany({

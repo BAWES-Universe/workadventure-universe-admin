@@ -336,7 +336,7 @@ export default function HerePanel({ live }: { live?: LiveView | null }) {
         <div className={timeline.hint}>
           <p>Rooms you visit will show up here.</p>
           <Link href="/admin/discover/rooms" className={styles.detailsLink}>
-            Discover rooms
+            Find rooms
             <ArrowUpRight size={15} aria-hidden="true" />
           </Link>
         </div>

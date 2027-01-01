@@ -7,6 +7,7 @@ import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
+import { recordLimitStop, turnedAwaySince } from '@/lib/limit-stops';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
@@ -50,6 +51,7 @@ import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } fro
 import { underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
 import { takeInventory } from '@/lib/computer-look-script';
 import { computersArePaused } from '@/lib/capability-pause';
+import { noteStopped as noteWhoMetStop } from '@/lib/stops/noticed';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
 import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles, insideFolder, outputFolder } from '@/lib/computer-file-cards';
 import { cleanEndNote } from '@/lib/computer-report';
@@ -1442,7 +1444,10 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   if (!routed.ok) return { done: { ok: false, reason: 'cheaper_route', app: routed.app } };
   // The team paused computers: no new job starts (one already going finishes, and a job already in line waits with its work saved).
   // A retry of a run that already has its job was answered above, so a pause never hides the job a run already made
-  if (await computersArePaused()) return { done: { ok: false, reason: 'paused' } };
+  if (await computersArePaused()) {
+    await noteWhoMetStop('computers', input.personId);
+    return { done: { ok: false, reason: 'paused' } };
+  }
   // The job this run (or this key) made while the file was looked at again: a start that is only a second delivery of it is answered by that job, never by a refusal (its insert would have met the unique run or key)
   const jobMadeMeanwhile = async (): Promise<Started | null> => {
     if (input.runId) {
@@ -1950,6 +1955,9 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   const room = await reserveRoom({ key, personId: job.personId, amountMicros: roomFor(settings.renewMinutes, provider.microsPerMinute()), botId: job.botId, jobId: job.id, ...(alsoFits > 0 ? { alsoFits } : {}) }, now);
   if (!room.ok) {
     if (room.reason === 'not_set') return 'not_set';
+    // Kept so an admin can count who their own month turned away: once, not on every later look at a job already waiting for it,
+    // and once more in each new month it is still turned away in
+    if (room.reason === 'allowance' && (job.queuedFor !== 'allowance' || !(await turnedAwaySince('computer', job.personId, monthOf(now).start)))) await recordLimitStop({ product: 'computer', personId: job.personId, botId: job.botId, reason: 'person' }, now);
     // A job that already ran and was paused (its time so far is charged) does not end because its month or a limit it was resumed under refuses its next start: it stays paused, saying why, and is carried on later.
     // Nothing is held and no stretch starts: zero new billable time (round 8, C). A carry-on that is paused again is not carrying on any more (its pending mark goes in the same write)
     if ((room.reason === 'rule' || room.reason === 'allowance') && job.pauses > 0) {
@@ -4249,6 +4257,12 @@ async function windDownFlag(db: Pick<typeof prisma, 'appSetting'> = prisma): Pro
   return { on: value.on === true, since: typeof value.since === 'string' ? value.since : null, by: typeof value.by === 'string' ? value.by : null };
 }
 
+/** When the wind-down that is on was started; null when none is on. */
+export async function windingDownSince(): Promise<string | null> {
+  const flag = await windDownFlag();
+  return flag.on ? flag.since : null;
+}
+
 /** True while the team's wind-down is on: no computer takes new work, and none is given. */
 export async function isWindingDown(db: Pick<typeof prisma, 'appSetting'> = prisma): Promise<boolean> {
   return (await windDownFlag(db)).on;
@@ -4331,6 +4345,12 @@ async function windDownBrick(botId: string, now: Date): Promise<void> {
 
 // ---------- Watching, taking over and handing back ----------
 
+/** The command id of one turn's hand-over of a job (a uuid made from both, so it is the same however often it is asked). */
+function handoverCommandId(jobId: string, responseId: string): string {
+  const hex = createHash('sha256').update(`handover:${jobId}:${responseId}`).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 /**
  * The job needs its person: before it sends their details, signs in, uploads, pays or submits. It waits, holding the machine for
  * them, and the person's Take over appears. Asked by the bot server.
@@ -4340,9 +4360,9 @@ export async function requestHandoverAs(
   waitingFor: WaitingFor,
   now: Date = new Date(),
   ready?: { what: string; where: string } | null,
-  /** Who asks: the epoch the worker owns the job by, the control generation it acts under and the turn it was on (`responseId`: when named, the write lands only while that is the job's turn). Left out, as a worker that knows none (only for a job nobody claimed). */
+  /** Who asks: the epoch the worker owns the job by, the control generation it acts under and the turn it was on (`responseId`: when named, the write lands only while no OTHER turn is the job's). Left out, as a worker that knows none (only for a job nobody claimed). */
   owner: { epoch?: EpochSaid; generation?: number | null; responseId?: string | null } = {},
-): Promise<{ job: JobView | null; /** `superseded`: another worker owns the job; `stale`: the control generation moved; `not_current`: the turn named is not the job's. Nothing was written. */ refused: 'superseded' | 'stale' | 'not_current' | null }> {
+): Promise<{ job: JobView | null; /** `superseded`: another worker owns the job; `stale`: the control generation moved; `not_current`: another turn than the one named is the job's. Nothing was written. */ refused: 'superseded' | 'stale' | 'not_current' | null }> {
   const readyData = waitingFor === 'details' && ready ? { readyWhat: cleanDetail(ready.what) || null, readyWhere: cleanDetail(ready.where) || null } : { readyWhat: null, readyWhere: null };
   // A wait at a step where something of the person's goes out or is paid is remembered for good: the report says whether anything was sent or paid only for such a job
   const outwardData = outwardWait(waitingFor) ? { outwardStep: true } : {};
@@ -4350,15 +4370,21 @@ export async function requestHandoverAs(
   const acts = {
     ...ownerWhere(owner.epoch),
     ...(owner.generation !== undefined && owner.generation !== null ? { controlGeneration: owner.generation } : {}),
-    ...(typeof owner.responseId === 'string' ? { agentResponseId: owner.responseId } : {}),
+    // A hand-over is sent after the runner read the turn to its end, and by then Orbit has let go of the id (`keeping` in computer-broker.ts): no turn kept is
+    // as good as the one named. Another id kept is a newer turn, and the hand-over is an old one
+    ...(typeof owner.responseId === 'string' ? { OR: [{ agentResponseId: owner.responseId }, { agentResponseId: null }] } : {}),
     ...noEndingWhere,
   };
   // The job's row is locked FIRST and everything is read and written under that lock: a finish intent that was kept while this waited for the row is seen by the write (it refuses), and the stretch read here is the
   // stored one. The write names the very `secondsRun` and `stretchStarted` it read, so a delayed handover can never land over a newer one (a second asking, a note that put the job back to running) or count seconds twice
+  // One turn hands over once. Its answer can be lost on the way, and by the time the runner asks again the person may have replied in words (the job is Brick's
+  // again) or a newer turn may be waiting for something else: that second ask writes nothing, in either state
+  const once = typeof owner.responseId === 'string' ? { id: handoverCommandId(jobId, owner.responseId) } : null;
   const found = await prisma.$transaction(async (tx) => {
     if (!(await lockJobRow(tx, jobId))) return null;
     const job = await tx.computerJob.findUniqueOrThrow({ where: { id: jobId } });
     let landed = 0;
+    if (once && (await tx.computerJobCommand.findUnique({ where: { commandId: once.id }, select: { commandId: true } }))) return { landed };
     if (job.status === 'running') {
       // The stretch so far is counted, and the machine stays awake for them
       const stretch = job.stretchStarted ? Math.max(0, Math.round((now.getTime() - job.stretchStarted.getTime()) / SECOND)) : 0;
@@ -4372,6 +4398,7 @@ export async function requestHandoverAs(
       const done = await tx.computerJob.updateMany({ where: { id: jobId, status: 'waiting', control: 'brick', secondsRun: job.secondsRun, stretchStarted: job.stretchStarted, ...acts }, data: { waitingFor, ...readyData, ...outwardData } });
       landed = done.count;
     }
+    if (landed > 0 && once) await claimCommandIn(tx, once, commandRow(job.botId, job.personId, jobId, 'handover'), { ok: true });
     return { landed };
   });
   if (!found) return { job: null, refused: null };
@@ -4383,8 +4410,10 @@ export async function requestHandoverAs(
   if (landed === 0 && after && (after.status === 'running' || after.status === 'waiting')) {
     if (!epochMatches(after.ownerEpoch, owner.epoch)) refused = 'superseded';
     else if (owner.generation !== undefined && owner.generation !== null && owner.generation !== after.controlGeneration) refused = 'stale';
-    else if (typeof owner.responseId === 'string' && owner.responseId !== after.agentResponseId) refused = 'not_current';
+    else if (typeof owner.responseId === 'string' && after.agentResponseId !== null && owner.responseId !== after.agentResponseId) refused = 'not_current';
   }
+  // The runner says nothing when this is refused, and a person who is never asked sees nothing either: leave a trace
+  if (refused === 'not_current') Sentry.captureMessage('Computer hand-over refused: another turn holds the job', { level: 'warning', tags: { area: 'computer', step: 'handover' } });
   return { job: after ? jobView(after) : null, refused };
 }
 

@@ -14,6 +14,7 @@ import { getViewer, memberWorldIdsOf } from '@/lib/access-scope';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { isStaleSave, staleMessage } from '@/lib/stale-save';
 import { keepBuiltAddress, RoomAddressError } from '@/lib/room-wam';
+import { memberSinceOwning } from '@/lib/universe-members';
 
 const updateUniverseSchema = z.object({
   slug: z.string().min(1).max(100).optional(),
@@ -297,6 +298,9 @@ export async function PATCH(
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
     if (data.ownerId !== undefined) updateData.ownerId = data.ownerId;
+    // Passed on here too (a service call): dated like an accepted offer, so nothing reads the new owner as owner all along
+    const passedOn = data.ownerId !== undefined && data.ownerId !== existing.ownerId;
+    if (passedOn) Object.assign(updateData, { ownerSince: new Date(), previousOwnerId: existing.ownerId });
     if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     if (data.featured !== undefined) updateData.featured = data.featured;
     if (data.hideBotConversations !== undefined && data.hideBotConversations !== existing.hideBotConversations) updateData.hideBotConversations = data.hideBotConversations;
@@ -331,6 +335,7 @@ export async function PATCH(
       return saved;
     }, { timeout: 120_000 });
     
+    if (passedOn) await memberSinceOwning(prisma, existing);
     return NextResponse.json(universe);
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {

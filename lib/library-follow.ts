@@ -20,8 +20,9 @@ const ATTEMPTS = 3;
 /** Is the maker still the unbroken member they were when the item began to follow them? */
 export async function follows(item: { universeId: string; addedById: string | null; followsSince: Date | null }, userId: string, now: Date, db: Prisma.TransactionClient = prisma): Promise<boolean> {
   if (!item.followsSince || item.addedById !== userId || !(await libraryAccess(item.universeId, userId, now, db))) return false;
-  const universe = await db.universe.findUnique({ where: { id: item.universeId }, select: { ownerId: true } });
-  if (universe?.ownerId === userId) return true;
+  const universe = await db.universe.findUnique({ where: { id: item.universeId }, select: { ownerId: true, ownerSince: true } });
+  // Its owner since before then (no date: since they made it). Ownership got later does not bring back a follow that ended
+  if (universe?.ownerId === userId && (!universe.ownerSince || universe.ownerSince <= item.followsSince)) return true;
   const member = await db.universeMember.findUnique({ where: { universeId_userId: { universeId: item.universeId, userId } }, select: { joinedAt: true } });
   return !!member && member.joinedAt <= item.followsSince;
 }
@@ -52,14 +53,28 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   const taking = { itemId: item.id, artifactId: source.id, person, timeZone };
-  await takeShared(taking, ctx);
-  const marked = await prisma.libraryItem.updateMany({ where: { id: item.id, withdrawnAt: null }, data: { followsSince: now } });
-  // Taken out or deleted while the version was on its way: nothing follows, and the answer does not say it does
-  if (marked.count !== 1) throw notFound();
-  // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
-  await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: now }, who.id, now)).catch((error) => {
-    if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
+  // The yes is written down first, so that a choice made after it (taken out, added back without following) takes it away again.
+  // Only onto the item as it was when the maker said yes, and only while they are still the member who asked, in the one
+  // statement: after leaving and joining again meanwhile, `follows` would refuse a mark from before
+  const marked = await prisma.libraryItem.updateMany({
+    where: { id: item.id, withdrawnAt: null, updatedAt: item.updatedAt, universe: { OR: [{ ownerId: who.id }, { members: { some: { userId: who.id, joinedAt: { lte: now } } } }] } },
+    data: { followsSince: now },
   });
+  if (marked.count !== 1) {
+    // Still here to them, so it changed at that moment: asking again starts from what is there now
+    const left = await loadForMember(item.id, person, now);
+    if (!left.item.withdrawnAt) throw new ArtifactError('stale_version', 409, 'This changed at the same moment; try again.');
+    throw notFound();
+  }
+  try {
+    await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: now }, who.id, now));
+  } catch (error) {
+    // Refused: nothing follows. Only this yes is taken back, never a later one
+    await prisma.libraryItem.updateMany({ where: { id: item.id, followsSince: now }, data: { followsSince: null } });
+    throw error;
+  }
+  // Taken out, or chosen again, while the version was on its way: the answer does not say it follows
+  if (!(await prisma.libraryItem.findFirst({ where: { id: item.id, withdrawnAt: null, followsSince: now }, select: { id: true } }))) throw notFound();
   return { follows: true };
 }
 

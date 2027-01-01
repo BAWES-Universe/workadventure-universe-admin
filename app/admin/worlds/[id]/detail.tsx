@@ -24,7 +24,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { Images, Loader2, Pencil, Plus, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
 import { activityStats } from '@/lib/analytics-peak';
 import { EmptyCard, EntityCard, Figure, Figures, InContext, LoadError, LoadingRows, PageHeader, RolePills, SectionHeader, SettingSwitch, Settings, StatusPill, VisitLine } from '../../components/ds';
 import InviteSheet from '../../components/invite-sheet';
@@ -34,6 +34,8 @@ import MembersRow from '../../components/members-row';
 import { AddButton, BrowseButton, Crumb, PlaceHero, RoomRows, SectionHead, StarButton, playPathOf, type RoomRowData } from '../../components/place-hero';
 import WorldSafety, { useWorldSafety, waitingCount } from '../../components/world-safety';
 import RecentVisitors from '../../components/recent-visitors';
+import WorldUploads from '../../components/world-uploads';
+import { useUploadWords } from '../../components/world-upload-words';
 import { VisitorPeople } from '../../components/visitor-people';
 import { useEntitySummaries } from '../../hooks/use-entity-summaries';
 import { useHere, useMembersPreview, useStarToggle } from '../../hooks/use-place-data';
@@ -79,7 +81,7 @@ const tabClass = (active: boolean) =>
   `${TAB_CLASS} ${active ? 'bg-[image:var(--brand-gradient)] text-white shadow-[0_6px_18px_-8px_rgb(134_41_252/0.8)]' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'}`;
 
 /** useSearchParams needs a Suspense boundary above it (the tab comes from ?tab=). */
-type WorldView = 'details' | 'visitors' | 'members' | 'safety';
+type WorldView = 'details' | 'visitors' | 'members' | 'safety' | 'uploads';
 
 export function WorldDetailPage({ view = 'details' }: { view?: WorldView }) {
   return (
@@ -89,9 +91,10 @@ export function WorldDetailPage({ view = 'details' }: { view?: WorldView }) {
   );
 }
 
-const VIEW_TITLE: Record<WorldView, string> = { details: '', visitors: 'Visitors', members: 'Members', safety: 'Safety' };
+const VIEW_TITLE: Record<WorldView, string> = { details: '', visitors: 'Visitors', members: 'Members', safety: 'Safety', uploads: 'Uploads' };
 
 function WorldDetail({ view }: { view: WorldView }) {
+  const uploads = useUploadWords();
   const router = useRouter();
   const replacePage = useReplacePage();
   const params = useParams();
@@ -324,13 +327,21 @@ function WorldDetail({ view }: { view: WorldView }) {
   // Your roles in this world: its members' tags, and owner when the universe is yours.
   const yourRoles = currentUser && world.universe.ownerId === currentUser.id ? ['owner'] : (membersPreview?.yourTags ?? []);
   const peakHour = summary?.peakHour ?? null;
+  const uploadsLink = (
+    <Button variant="outline" asChild>
+      <Link href={`/admin/worlds/${id}/uploads`}>
+        <Images aria-hidden="true" />
+        {uploads.title}
+      </Link>
+    </Button>
+  );
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-8" {...(view === 'uploads' ? uploads.attrs : {})}>
       {view !== 'details' ? (
         <PageHeader
-          kind={view === 'safety' ? 'world' : 'people'}
-          title={VIEW_TITLE[view]}
+          kind={view === 'safety' || view === 'uploads' ? 'world' : 'people'}
+          title={view === 'uploads' ? uploads.title : VIEW_TITLE[view]}
           context={
             <InContext
               parts={[
@@ -373,6 +384,8 @@ function WorldDetail({ view }: { view: WorldView }) {
           <>
             {!isEditing && world.rooms.length > 0 && <BrowseButton label="Browse rooms" targetId="world-rooms-section" />}
             {currentUser && <StarButton count={world.starCount ?? 0} starred={!!world.isStarred} onClick={star.toggle} disabled={star.busy} />}
+            {/* For members who added pictures and don't run the world; the page itself decides what each one sees */}
+            {!isEditing && world.canEdit !== true && yourRoles.length > 0 && uploadsLink}
           </>
         }
         manageLine={!isEditing && world.manages === true ? 'You run this world' : undefined}
@@ -383,6 +396,7 @@ function WorldDetail({ view }: { view: WorldView }) {
                 <Pencil aria-hidden="true" />
                 Edit
               </Button>
+              {uploadsLink}
               {(safety.data || safety.failed) && (
                 <Button variant="outline" asChild>
                   <Link href={`/admin/worlds/${id}/safety`}>
@@ -473,7 +487,7 @@ function WorldDetail({ view }: { view: WorldView }) {
                 <SettingSwitch
                   id="featured"
                   label="Featured"
-                  hint="Pinned to the top of Space and Discover. Only super admins can change this."
+                  hint="Pinned to the top of Space and the Worlds list. Only super admins can change this."
                   checked={formData.featured}
                   onChange={(checked) => setFormData({ ...formData, featured: checked })}
                 />
@@ -506,6 +520,8 @@ function WorldDetail({ view }: { view: WorldView }) {
         </Card>
       ) : (
         <>
+
+          {activeTab === 'uploads' && <WorldUploads key={id} worldId={id} />}
 
           {activeTab === 'safety' && (
             <WorldSafety worldId={id} worldName={world.name} data={safety.data} failed={safety.failed} reload={safety.reload} />

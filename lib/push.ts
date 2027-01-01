@@ -19,6 +19,8 @@ export interface PushMessage {
   tag: string;
   chatRoomId?: string;
   url?: string;
+  /** The same notice and expiry survive a retry, including one after the service accepted a push. */
+  friend?: { id: string; expiresAt: number; kind: 'friendLive' | 'friendInRoom'; roomName: string; unnamed?: true };
 }
 
 export interface PushOptions {
@@ -27,6 +29,11 @@ export interface PushOptions {
   urgency?: 'normal' | 'high';
   /** Only these of the person's devices (a direct message arrives once per device); all of them when left out. */
   deviceIds?: string[];
+  delivery?: {
+    current: () => Promise<boolean>;
+    accepted: (deviceId: string) => Promise<void>;
+    retry: () => void;
+  };
 }
 
 const DAY = 24 * 60 * 60;
@@ -68,7 +75,10 @@ export function pushTopic(tag: string): string {
 export async function sendPush(userId: string, kind: PushKind, message: PushMessage, options: PushOptions = {}): Promise<number> {
   try {
     const vapid = vapidDetails();
-    if (!vapid) return 0;
+    if (!vapid) {
+      options.delivery?.retry();
+      return 0;
+    }
     const now = new Date();
     if (!wantsPush(await getPushSettings(userId), kind, now)) return 0;
 
@@ -76,12 +86,14 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
       where: { userId, enabled: true, ...(options.deviceIds ? { id: { in: options.deviceIds } } : {}) },
       select: { id: true, endpoint: true, p256dh: true, auth: true },
     });
-    if (devices.length === 0) return 0;
+    if (!devices.length || (options.delivery && !(await options.delivery.current()))) return 0;
+    const ttl = message.friend ? Math.floor((message.friend.expiresAt - Date.now()) / 1000) : (options.ttl ?? DAY);
+    if (message.friend && ttl <= 0) return 0;
 
     const payload = JSON.stringify(message);
     const sendOptions = {
       vapidDetails: vapid,
-      TTL: options.ttl ?? DAY,
+      TTL: ttl,
       urgency: options.urgency ?? 'normal',
       topic: pushTopic(message.tag),
       // A push service that never answers ends as one device's failure instead of holding the whole send open.
@@ -91,11 +103,23 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
       devices.map(async (device) => {
         try {
           await webpush.sendNotification({ endpoint: device.endpoint, keys: { p256dh: device.p256dh, auth: device.auth } }, payload, sendOptions);
+          try {
+            await options.delivery?.accepted(device.id);
+          } catch {
+            // The receipt may be missing. Replay the same notice id on this device.
+            options.delivery?.retry();
+          }
           return device.id;
         } catch (error) {
           if (error instanceof WebPushError && (error.statusCode === 404 || error.statusCode === 410)) {
-            await prisma.pushDevice.deleteMany({ where: { id: device.id } });
+            // Tidying only: a failure here must not lose what the other devices took.
+            try {
+              await prisma.pushDevice.deleteMany({ where: { id: device.id } });
+            } catch (cleanup) {
+              console.error('[Push] Could not remove a gone device:', cleanup instanceof Error ? cleanup.message : 'unknown');
+            }
           } else {
+            options.delivery?.retry();
             console.error('[Push] Send failed:', error instanceof WebPushError ? error.statusCode : error instanceof Error ? error.message : 'unknown');
           }
           return null;
@@ -104,10 +128,17 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
     );
     const delivered = results.filter((id): id is string => id !== null);
     if (delivered.length > 0) {
-      await prisma.pushDevice.updateMany({ where: { id: { in: delivered } }, data: { lastNotifiedAt: now } });
+      // Bookkeeping only: the devices have it already, so a failure here must not read as "nothing was sent". A browser
+      // that moved to another account meanwhile is left alone.
+      try {
+        await prisma.pushDevice.updateMany({ where: { id: { in: delivered }, userId }, data: { lastNotifiedAt: now } });
+      } catch (error) {
+        console.error('[Push] Could not note the delivery:', error instanceof Error ? error.message : 'unknown');
+      }
     }
     return delivered.length;
   } catch (error) {
+    options.delivery?.retry();
     console.error('[Push] Notify failed:', error instanceof Error ? error.message : 'unknown');
     return 0;
   }
