@@ -911,7 +911,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       const marked = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'copied' }, data: { state: 'removing', failWhy: why, copyingAt: null, claimId: null } });
       // Not this request's to take off (the job's end or another request has it), or nothing may be sent now: the row says what is left to do
       if (marked.count === 0 || !(await mayReach())) return { ok: false, reason: 'not_running' };
-      // Off the computer (or settled by another request): the runner looks again, and finds the job with its other files
+      // Off the computer (or settled by another request): the runner looks again, and finds the job with its other files. `not_running` is its sign to look at the job and ask once more (it ends nothing)
       return (await settleRemoving(row)) === 'failed' ? folderGone(row, why) : { ok: false, reason: 'not_running' };
     }
     await markFailed(row.id, ['copied'], why);

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration, type Started } from '@/lib/computer';
-import { ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
+import { askedOnOurClock, ISSUE_SKEW_MS, issuedOfKey, START_SENT_AT_HEADER, startAnswerBody } from '@/lib/computer-start-answer';
 import { startStateOf } from '@/lib/computer-values';
 import { ownerSpendAllowed } from '@/lib/spend-rules';
 import { carryOnFrom, endedJobs, ENDED_MAX, retryCandidate } from '@/lib/computer-continue';
@@ -225,6 +225,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // GPT eighth note, A2: the start is known by the first key Orbit saw with its identity (a redelivery of one event under another time prefix is the same start, judged from the first consent time)
     const startKey = attempt?.success ? await canonicalStartKey(id, person.personId, attempt.data) : null;
     const startIssued = acking && startKey ? (issuedOfKey(startKey) ?? issued) : null;
+    // When they asked, on this server's clock: what says a finished job was over before it (#1114)
+    const asked = askedOnOurClock(startIssued, request.headers.get(START_SENT_AT_HEADER), began);
     const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
     // Whether the answering job lacks the file this request named (a "try again" already carried on). A look that fails is tried once more, and then nothing is answered: neither
     // "it has it" nor "it was not taken" is known, and the game asks again by the key
@@ -271,7 +273,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       if (answered) return startAnswer(answered);
     }
     if (acking && startKey) {
-      const earlier = await earlierUnconfirmedStart(id, person.personId, startKey);
+      const earlier = await earlierUnconfirmedStart(id, person.personId, startKey, asked);
       if (earlier) return NextResponse.json({ ok: false, reason: 'earlier', job: earlier });
     }
     // "Try again" is resolved FIRST: a named job that cannot be carried on is `cannot_continue` (with the way to start a fresh job), whatever the person's spending rule leaves; one already carried on keeps its earlier answer
@@ -307,6 +309,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       runId: parsed.data.runId,
       startKey: startKey ?? undefined,
       acks: acking,
+      asked,
       plan: parsed.data.plan,
       origin: parsed.data.origin ?? null,
       continuesJobId: continues?.success ? continues.data : null,

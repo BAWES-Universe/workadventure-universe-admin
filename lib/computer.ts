@@ -787,7 +787,7 @@ export async function ackStart(botId: string, personId: string, startKey: string
  * The oldest start of this person on this Brick that the game has not confirmed, when a start under ANOTHER key would meet it (`earlier`), or null. Read only: the route asks it BEFORE the spend rule, so a retry under a new key
  * is answered with the job the game asked for earlier even when that job used what a chat-stated rule leaves (never a false `rule`). The decision that makes or refuses a job stays the one under the person's lock in `beginJob`.
  */
-export async function earlierUnconfirmedStart(botId: string, personId: string, startKey: string): Promise<EarlierStart | null> {
+export async function earlierUnconfirmedStart(botId: string, personId: string, startKey: string, asked: Date | null = null): Promise<EarlierStart | null> {
   const same = await prisma.computerJob.findUnique({ where: { botId_personId_startKey: { botId, personId, startKey } }, select: { id: true } });
   if (same) return null;
   // An older start of this person on this Brick that is still going on (its attempt is open and beating, no job yet) is the earlier start too: the game adopts its key and looks it up
@@ -804,7 +804,7 @@ export async function earlierUnconfirmedStart(botId: string, personId: string, s
       return keptAnswerOf(botId, personId, startKey);
     }
   }
-  const earlier = await prisma.computerJob.findFirst({ where: unconfirmedStarts(botId, personId, issuedOfKey(startKey)), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+  const earlier = await prisma.computerJob.findFirst({ where: unconfirmedStarts(botId, personId, asked), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
   if (!earlier) return null;
   // Finding 1: kept before it is answered (it acknowledges nothing: the earlier job stays unconfirmed until ITS key is acknowledged)
   if (await answerAttemptIn(prisma, { botId, personId, startKey }, { jobId: earlier.id })) return { id: earlier.id, status: earlier.status, state: startStateOf(earlier.status), attempt: earlier.startKey };
@@ -814,13 +814,13 @@ export async function earlierUnconfirmedStart(botId: string, personId: string, s
 /**
  * The unconfirmed jobs of a person on a Brick that hold back their next start. Two kinds are not among them:
  * a job that is over and never ran (no time on the machine, nothing ever sent to the agent: a start that broke), which spent nothing; and a job that was already over when the person sent what
- * they are asking now (#1114). The new start's key carries the time of their message (`asked`), so a job that ended before it can never be that same message delivered again, and telling them
+ * they are asking now (#1114). `asked` is when they sent it, on this server's clock (`askedOnOurClock`), so a job that ended before it can never be that same message delivered again, and telling them
  * of the dead job instead would start nothing. A job still on, or one that ended after they wrote, holds back as before: there the new key may be the same ask sent twice.
  */
 function unconfirmedStarts(botId: string, personId: string, asked: Date | null): Prisma.ComputerJobWhereInput {
   // Said as what DOES hold back: still on or finished, or anything that shows it ran
   const spent: Prisma.ComputerJobWhereInput = { OR: [{ status: { notIn: ['failed', 'stopped'] } }, { secondsRun: { gt: 0 } }, { secondsBilled: { gt: 0 } }, { stepDone: { gt: 0 } }, { firstTurnSentAt: { not: null } }, { turnSeenAt: { not: null } }] };
-  // A key with no time in it says nothing about when they asked: every such job holds back
+  // Nothing says when they asked: every such job holds back
   const current: Prisma.ComputerJobWhereInput[] = asked ? [{ OR: [{ status: { notIn: ['done', 'failed', 'stopped'] } }, { endedAt: null }, { endedAt: { gte: asked } }] }] : [];
   return { botId, personId, startAckedAt: null, AND: [spent, ...current] };
 }
@@ -1251,7 +1251,7 @@ export interface JobOrigin {
   ref: string;
 }
 
-type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number; number?: number }>; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number; number?: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
+type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** When the person asked, on this server's clock (`askedOnOurClock`). Nothing said: a finished job the game never confirmed holds the start back (#1114). */ asked?: Date | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number; number?: number }>; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number; number?: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
 type Begun = { done: Started } | { created: { id: string } };
 
 export async function startJob(input: StartInput, now: Date = new Date()): Promise<Started> {
@@ -1543,7 +1543,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
               return { earlier: { id: null, status: null, state: 'starting' as const, attempt: older.startKey } };
             }
           }
-          const earlier = await tx.computerJob.findFirst({ where: unconfirmedStarts(input.botId, input.personId, input.startKey ? issuedOfKey(input.startKey) : null), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+          const earlier = await tx.computerJob.findFirst({ where: unconfirmedStarts(input.botId, input.personId, input.asked ?? null), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
           if (earlier) {
             // Finding 1: kept before it is answered; it acknowledges nothing (the earlier job stays unconfirmed until its own key is acknowledged)
             if (!(await answerAttemptIn(tx, ownKey, { jobId: earlier.id })) && (await storedAnswerIn(tx, ownKey))) return { reanswer: true as const };

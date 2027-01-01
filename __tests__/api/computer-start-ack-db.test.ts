@@ -19,7 +19,7 @@ import { seedGiveBackLimits, clearGiveBackLimits } from '../helpers/give-back-li
 import { createBrick } from '@/lib/brick-create';
 import { saveMeterSettings } from '@/lib/meter';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
-import { ackStart, earlierUnconfirmedStart, giveComputer, startJob, startedJobFor } from '@/lib/computer';
+import { ackStart, earlierUnconfirmedStart, giveComputer, issuedOfKey, startJob, startedJobFor } from '@/lib/computer';
 import { lockPerson } from '@/lib/computer-giveback';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -63,7 +63,7 @@ async function owner(name = 'sara') {
 }
 /** One start the way the game makes it when it acks: under its key, in the direct chat it began in, read-only so two may run side by side. */
 const start = (sara: { id: string; brickId: string }, title: string, startKey: string, acks = true, at: Date = NOW) =>
-  startJob({ botId: sara.brickId, personId: sara.id, title, writes: false, startKey, acks, origin: { kind: 'dm', ref: `!chat-${tag}:example.test` } }, at);
+  startJob({ botId: sara.brickId, personId: sara.id, title, writes: false, startKey, acks, asked: issuedOfKey(startKey), origin: { kind: 'dm', ref: `!chat-${tag}:example.test` } }, at);
 
 run('a start whose answer the game never confirmed, in a real database', () => {
   beforeAll(() => {
