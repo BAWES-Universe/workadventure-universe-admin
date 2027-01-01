@@ -7,7 +7,7 @@ import { prisma } from '@/lib/db';
 import { countedPerson, countingSince, madeCount, openedCount, PUBLIC_OPEN_SQL, sharedRankings, starCount } from '@/lib/discover-counts';
 import { cardsOf } from '@/lib/discover-browse';
 import { listShelves } from '@/lib/discover-shelves';
-import { aheadOf, frontRows, placeOf, shownNumber, usualWeek } from '@/lib/discover-rank';
+import { frontRows, shownNumber, standings, usualWeek } from '@/lib/discover-rank';
 
 const WEEK = 7 * 24 * 60 * 60_000;
 /** This week and the four before it. */
@@ -53,6 +53,7 @@ export async function makerStats(userId: string, now = new Date()) {
     : [];
 
   const fresh = new Set(frontRows(all, now).fresh.map((item) => item.subjectId));
+  const { placeOf, aheadOf } = standings(all, now);
   const shelves = new Map((await listShelves()).map((shelf) => [shelf.id, shelf.label]));
   const cards = new Map((await cardsOf(mine.map((item) => item.listingId), userId)).map((card) => [card.listingId, card]));
 
@@ -67,8 +68,8 @@ export async function makerStats(userId: string, now = new Date()) {
     const average = usualWeek(counts, item.firstListed, since, now);
     const usual = average === undefined ? undefined : shownNumber(average);
     const thisWeek = counts[WEEKS - 1];
-    const place = template ? undefined : placeOf(all, item.subjectId);
-    const ahead = template ? undefined : aheadOf(all, item.subjectId, now);
+    const place = template ? undefined : placeOf(item.subjectId);
+    const ahead = template ? undefined : aheadOf(item.subjectId);
     const stars = shownNumber(total.stars);
     const opened = shownNumber(total.opened);
     const copies = shownNumber(total.copies);

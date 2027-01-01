@@ -62,6 +62,7 @@ type Clock = { open: boolean; today: Date; timeZone?: string };
 
 const keyOf = (kind: string, subjectId: string, news: string) => `${kind}:${subjectId}:${news}`;
 const newsOf = (stored: string): NewsKind => (stored.startsWith('people_') ? 'people' : stored.startsWith('made_') ? 'made' : (stored as NewsKind));
+const milestoneOf = (stored: string) => Number(stored.slice(stored.indexOf('_') + 1));
 
 async function countsOf(items: Subject[], since: Date): Promise<Counts[]> {
   const pages = items.filter((item) => item.kind === 'artifact').map((item) => item.subjectId);
@@ -160,7 +161,7 @@ function notice(id: string, brick: Brick, item: Subject, stored: string, counts:
   const news = newsOf(stored);
   const milestone = news === 'people' || news === 'made';
   const beforeCounting = news === 'people' && item.firstListed < since;
-  const reached = milestone ? Number(stored.slice(stored.indexOf('_') + 1)) : 0;
+  const reached = milestone ? milestoneOf(stored) : 0;
   // Today's copies, said only while they fit inside the milestone: "25 people. 40 of them" is not a sentence
   const copies = news === 'people' && counts && counts.copies >= NUMBER_FROM && counts.copies <= reached ? counts.copies : undefined;
   return {
@@ -192,7 +193,13 @@ async function handedAgain(all: Ranked[], trending: Set<string>, since: Date, no
     const item = all.find((other) => other.kind === row.kind && other.subjectId === row.subjectId && other.maker === row.userId);
     const brick = bricks.get(row.userId);
     const found = counts.get(`${row.kind}:${row.subjectId}`);
-    const stale = (row.news === 'trending' && !trending.has(row.subjectId)) || (row.news === 'first_star' && (found?.stars ?? 0) >= NUMBER_FROM);
+    const news = newsOf(row.news);
+    const stale =
+      (news === 'trending' && !trending.has(row.subjectId)) ||
+      // Every star taken back (never about a zero), or five or more by now
+      (news === 'first_star' && (!found?.stars || found.stars >= NUMBER_FROM)) ||
+      // The count has fallen under the milestone since it was handed out
+      ((news === 'people' || news === 'made') && (found?.count ?? 0) < milestoneOf(row.news));
     // A week of not getting through is given up: by then it is old news
     if (!item || !brick || stale || row.claimedAt.getTime() <= now.getTime() - WEEK) {
       await prisma.discoverNews.update({ where: { id: row.id }, data: { toldAt: now } });

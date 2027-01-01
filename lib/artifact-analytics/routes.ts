@@ -10,12 +10,13 @@ import type { ArtifactEvent } from './events';
 import { checks, type Observation } from './observation';
 import { issueGameRender } from './render';
 import { afterAction, recordArtifact, serverOptedOut } from './record';
+import { onDiscoverNow } from './facts';
 
 type Action = 'make' | 'change' | 'read' | 'open' | 'share' | 'publish' | 'unpublish' | 'copy' | 'restore';
 type Answer = { renderToken?: string; artifact: ArtifactView; version?: { number: number }; you?: { owner: boolean } };
 type Input = { viewer?: { person: Person; chat?: unknown }; version?: number | null; number?: number };
 
-function schedule(events: ArtifactEvent[], userId: string | null, at: number, doNotTrack: boolean, made?: { artifactId: string; number: number }, fromChat = false): void {
+function schedule(events: ArtifactEvent[], userId: string | null, at: number, doNotTrack: boolean, made?: { artifactId: string; number: number }, fromChat = false, listedNow?: Promise<boolean | undefined>): void {
   if (!events.length) return;
   afterAction(async () => {
     // Creation does not have a prior access check. Read only the Orbit id recorded on this exact version.
@@ -23,8 +24,9 @@ function schedule(events: ArtifactEvent[], userId: string | null, at: number, do
       const row = await prisma.artifactVersion.findUnique({ where: { artifactId_number: made }, select: { askedById: true } });
       userId = row?.askedById ?? null;
     }
+    const listed = await listedNow;
     for (const event of events) {
-      if (fromChat) await recordArtifact(event, userId, at, doNotTrack, true);
+      if (fromChat || listed !== undefined) await recordArtifact(event, userId, at, doNotTrack, fromChat, listed);
       else await recordArtifact(event, userId, at, doNotTrack);
     }
   });
@@ -47,7 +49,10 @@ function measured(action: Action, input: Input, result: Answer, { id, before, co
     const viewer = brick ? 'brick' : result.you?.owner ? 'owner' : userId ? 'person' : 'guest';
     const openingId = randomUUID();
     // The game names the chat when the window was opened from one: that opening never adds to a public number.
-    schedule([{ name: 'artifact_opened', ...app, openingId, viewer, surface: 'game' }], brick ? null : userId, at, doNotTrack, undefined, !!input.viewer?.chat);
+    const fromChat = !!input.viewer?.chat;
+    // Only a member's opening outside a chat can ever be counted
+    const listed = viewer === 'person' && !fromChat ? onDiscoverNow(app.artifactId) : undefined;
+    schedule([{ name: 'artifact_opened', ...app, openingId, viewer, surface: 'game' }], brick ? null : userId, at, doNotTrack, undefined, fromChat, listed);
     if (action === 'open' && input.viewer && !brick && result.you && before) {
       const renderToken = issueGameRender({ ...app, openingId, openedAt: at, person: input.viewer.person, owner: result.you.owner, userId });
       if (renderToken) return { ...result, renderToken };

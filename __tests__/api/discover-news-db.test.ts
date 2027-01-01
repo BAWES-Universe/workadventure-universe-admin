@@ -249,4 +249,23 @@ run('A Brick’s good news about its person’s work', () => {
     expect((await due(request(bot))).status).toBe(200);
     expect((await told(request(bot), params('none'))).status).toBe(404);
   });
+
+  it('does not ask again about a milestone or a first star that is no longer true', async () => {
+    const id = await page();
+    const fans = await crowd(5);
+    await openedBy(id, fans);
+    expect(await mine(noon(0))).toMatchObject([{ news: 'people', count: 5 }]);
+    await prisma.artifactFact.deleteMany({ where: { artifactId: id } });
+    expect(await mine(new Date(noon(0).getTime() + 2 * HOUR))).toEqual([]);
+    expect(await prisma.discoverNews.findFirstOrThrow({ where: { subjectId: id, news: 'people_5' } })).toMatchObject({ toldAt: expect.any(Date) });
+
+    const other = await page('Sun Maze');
+    const [fan] = await crowd(1);
+    await star(other, fan.id);
+    // The week after the first piece of news
+    expect(await mine(noon(8))).toMatchObject([{ news: 'first_star', title: 'Sun Maze' }]);
+    await setDiscoverStar({ kind: 'artifact', subjectId: other }, fan.id, false, true);
+    expect(await mine(new Date(noon(8).getTime() + 2 * HOUR))).toEqual([]);
+    expect(await prisma.discoverNews.findFirstOrThrow({ where: { subjectId: other, news: 'first_star' } })).toMatchObject({ toldAt: expect.any(Date) });
+  });
 });

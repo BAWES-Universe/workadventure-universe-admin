@@ -9,7 +9,7 @@ import { discoverDetail, discoverPage, discoverRanked, discoverRows } from '@/li
 import { discoverStarred, setDiscoverStar } from '@/lib/discover-stars';
 import { share, sharedRankings } from '@/lib/discover-counts';
 import { makerStats } from '@/lib/discover-stats';
-import { acceptRender, recordFact } from '@/lib/artifact-analytics/facts';
+import { acceptRender, onDiscoverNow, recordFact } from '@/lib/artifact-analytics/facts';
 import { POST as star } from '@/app/api/discover/star/route';
 import { POST as stats } from '@/app/api/discover/stats/route';
 import { POST as rows } from '@/app/api/discover/rows/route';
@@ -174,6 +174,24 @@ run('Public stars and people who opened it', () => {
     expect(kept).toMatchObject({ subjectId: id, starred: true, starCounted: true, isNew: false });
     expect(kept).not.toHaveProperty('stars');
     expect(kept).not.toHaveProperty('opened');
+  });
+
+  it('goes by whether the page was on Discover when it was opened, not when the opening is written down', async () => {
+    const { id } = await page();
+    const [first, second] = await crowd(2);
+    const write = (userId: string, openingId: string, listed?: boolean) =>
+      recordFact({ name: 'artifact_opened', artifactId: id, version: 1, openingId, surface: 'game', viewer: 'person' }, userId, Date.now(), undefined, false, listed);
+    const kept = async (openingId: string) => (await prisma.artifactFact.findUniqueOrThrow({ where: { id: openingId } })).publicOpen;
+
+    const whileListed = await onDiscoverNow(id);
+    await setOnDiscover({ kind: 'artifact', id }, { on: false }, maker.id);
+    const whileOff = await onDiscoverNow(id);
+    expect([whileListed, whileOff]).toEqual([true, false]);
+
+    const [before, after] = [randomUUID(), randomUUID()];
+    await write(first.id, before, whileListed);
+    await write(second.id, after, whileOff);
+    expect([await kept(before), await kept(after)]).toEqual([true, false]);
   });
 
   it('keeps an old private star private until its person taps Star, and gives it back on Undo', async () => {

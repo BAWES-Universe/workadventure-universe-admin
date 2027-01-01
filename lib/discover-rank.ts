@@ -150,35 +150,76 @@ export function sorted(all: Ranked[], sort: Sort, now: Date, shelf?: string, tag
 }
 
 const enough = (pool: Ranked[]) => pool.length >= POOL_ITEMS && new Set(pool.map((item) => item.maker)).size >= POOL_MAKERS;
-const inCategory = (all: Ranked[], item: Ranked) =>
-  all.filter((other) => other.kind === 'artifact' && other.shelfId === item.shelfId && other.people30 >= PEOPLE_FROM);
-
-/** "#3 in Games this week": the top ten of a category that has enough in it, by this week's signals. */
-export function placeOf(all: Ranked[], subjectId: string): { rank: number; shelfId: string } | undefined {
-  const item = all.find((other) => other.kind === 'artifact' && other.subjectId === subjectId);
-  if (!item?.shelfId) return undefined;
-  const pool = inCategory(all, item);
-  if (!enough(pool)) return undefined;
-  const rank =
-    pool
-      .filter((other) => other.people7 >= PEOPLE_FROM)
-      .sort((a, b) => b.score7 - a.score7 || b.people7 - a.people7 || a.firstListed.getTime() - b.firstListed.getTime())
-      .indexOf(item) + 1;
-  return rank >= 1 && rank <= PLACE_TOP ? { rank, shelfId: item.shelfId } : undefined;
-}
-
 const AGES = [30, 90];
 const ageOf = (item: Ranked, now: Date) => AGES.filter((days) => now.getTime() - item.firstListed.getTime() > days * 24 * 60 * 60_000).length;
 
-/**
- * "Ahead of 8 in 10 games", next to work in the same category and about as old, this month. Only from the middle up: below it the
- * maker sees their own progress and nothing about others.
- */
-export function aheadOf(all: Ranked[], subjectId: string, now: Date): { tenths: number; shelfId: string } | undefined {
-  const item = all.find((other) => other.kind === 'artifact' && other.subjectId === subjectId);
-  if (!item?.shelfId || item.people30 < PEOPLE_FROM) return undefined;
-  const peers = inCategory(all, item).filter((other) => ageOf(other, now) === ageOf(item, now));
-  if (!enough(peers)) return undefined;
-  const share = peers.filter((other) => other.people30 < item.people30).length / (peers.length - 1);
-  return share >= 0.5 ? { tenths: Math.min(9, Math.floor(share * 10)), shelfId: item.shelfId } : undefined;
+/** Each key's answer is worked out once. */
+function kept<T>(work: (key: string) => T): (key: string) => T {
+  const done = new Map<string, T>();
+  return (key) => {
+    if (!done.has(key)) done.set(key, work(key));
+    return done.get(key)!;
+  };
 }
+
+/** Places and percentiles over one set of rankings: each category is gathered and sorted once, however many works are asked about. */
+export function standings(all: Ranked[], now: Date) {
+  const creations = new Map(all.filter((item) => item.kind === 'artifact').map((item) => [item.subjectId, item]));
+  const pools = new Map<string, Ranked[]>();
+  for (const item of creations.values()) {
+    if (!item.shelfId || item.people30 < PEOPLE_FROM) continue;
+    const pool = pools.get(item.shelfId);
+    if (pool) pool.push(item);
+    else pools.set(item.shelfId, [item]);
+  }
+
+  // The top ten of a category with enough in it: each one's rank by this week's signals
+  const ranksOf = kept((shelfId) => {
+    const pool = pools.get(shelfId) ?? [];
+    if (!enough(pool)) return new Map<Ranked, number>();
+    const top = pool
+      .filter((item) => item.people7 >= PEOPLE_FROM)
+      .sort((a, b) => b.score7 - a.score7 || b.people7 - a.people7 || a.firstListed.getTime() - b.firstListed.getTime())
+      .slice(0, PLACE_TOP);
+    return new Map(top.map((item, i) => [item, i + 1]));
+  });
+  // One category's work of about the same age: how many there are, and how many have fewer people than each count
+  const peersOf = kept((key) => {
+    const [age, shelfId] = [Number(key.slice(0, 1)), key.slice(2)];
+    const peers = (pools.get(shelfId) ?? []).filter((item) => ageOf(item, now) === age);
+    if (!enough(peers)) return undefined;
+    const fewer = new Map<number, number>();
+    peers
+      .map((item) => item.people30)
+      .sort((a, b) => a - b)
+      .forEach((people, i) => {
+        if (!fewer.has(people)) fewer.set(people, i);
+      });
+    return { size: peers.length, fewer };
+  });
+
+  return {
+    /** "#3 in Games this week" */
+    placeOf(subjectId: string): { rank: number; shelfId: string } | undefined {
+      const item = creations.get(subjectId);
+      if (!item?.shelfId) return undefined;
+      const rank = ranksOf(item.shelfId).get(item);
+      return rank ? { rank, shelfId: item.shelfId } : undefined;
+    },
+    /**
+     * "Ahead of 8 in 10 games", next to work in the same category and about as old, this month. Only from the middle up: below
+     * it the maker sees their own progress and nothing about others.
+     */
+    aheadOf(subjectId: string): { tenths: number; shelfId: string } | undefined {
+      const item = creations.get(subjectId);
+      if (!item?.shelfId || item.people30 < PEOPLE_FROM) return undefined;
+      const peers = peersOf(`${ageOf(item, now)}:${item.shelfId}`);
+      if (!peers) return undefined;
+      const share = (peers.fewer.get(item.people30) ?? 0) / (peers.size - 1);
+      return share >= 0.5 ? { tenths: Math.min(9, Math.floor(share * 10)), shelfId: item.shelfId } : undefined;
+    },
+  };
+}
+
+export const placeOf = (all: Ranked[], subjectId: string) => standings(all, new Date()).placeOf(subjectId);
+export const aheadOf = (all: Ranked[], subjectId: string, now: Date) => standings(all, now).aheadOf(subjectId);
