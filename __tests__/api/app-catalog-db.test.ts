@@ -14,6 +14,7 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 jest.mock('@/lib/mcp/outbound-guard', () => ({
   ...jest.requireActual('@/lib/mcp/outbound-guard'),
   checkOutboundUrl: jest.fn(async () => ({ allowed: true })),
+  pinnedFetch: (url: string, init: RequestInit) => global.fetch(url, init),
 }));
 
 import { prisma } from '@/lib/db';

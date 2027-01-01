@@ -1,5 +1,5 @@
 import { decryptApiKey } from '@/lib/encryption';
-import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
+import { checkOutboundUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { addClientAuth, parseOAuthConfig } from '@/lib/mcp/oauth-token';
 
 /**
@@ -36,7 +36,7 @@ export async function revokeAtApp(connection: { authType: string; authConfig: st
         redirect: 'error' as const,
         signal: deadline,
       };
-      return fetch(address, request);
+      return pinnedFetch(address, request);
     };
     // Disconnect has its own method. Without one, try form authentication first.
     const client = { clientId: config.clientId, clientSecret: method === 'none' ? null : config.clientSecret, tokenAuthMethod: method };

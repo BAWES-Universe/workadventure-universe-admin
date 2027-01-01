@@ -2,7 +2,7 @@ import { revokeAtApp } from '@/lib/mcp/revoke';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
 
 jest.mock('@/lib/encryption', () => ({ decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
-jest.mock('@/lib/mcp/outbound-guard', () => ({ checkOutboundUrl: jest.fn(async () => ({ allowed: true })) }));
+jest.mock('@/lib/mcp/outbound-guard', () => ({ checkOutboundUrl: jest.fn(async () => ({ allowed: true })), pinnedFetch: (url: string, init: RequestInit) => global.fetch(url, init) }));
 
 const config = (extra: Record<string, unknown> = {}) =>
   `enc:${JSON.stringify({ clientId: 'c', clientSecret: 's', tokenUrl: 'https://auth.example.com/token', accessToken: 'access', refreshToken: 'refresh', revocationUrl: 'https://auth.example.com/revoke', ...extra })}`;
