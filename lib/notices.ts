@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { superAdminEmails } from '@/lib/super-admin';
 
 /**
  * Things Orbit tells one person once (#374): a key of theirs is down, bots moved off a key in their universe. They show
@@ -40,17 +41,29 @@ export async function addNotice(input: NoticeInput): Promise<boolean> {
   }
 }
 
+// Apply the same audience to both queries, before pagination.
+function visibleNotices(userId: string): Prisma.UserNoticeWhereInput {
+  const emails = superAdminEmails();
+  const ordinary = { kind: { not: 'universe_ai_month' } };
+  return {
+    userId, dismissedAt: null,
+    ...(emails.length
+      ? { OR: [ordinary, { user: { isGuest: false, email: { in: emails, mode: 'insensitive' } } }] }
+      : ordinary),
+  };
+}
+
 /** The ones still waiting for this person, newest first. */
 export function openNotices(userId: string, take = 20) {
   return prisma.userNotice.findMany({
-    where: { userId, dismissedAt: null },
+    where: visibleNotices(userId),
     orderBy: { createdAt: 'desc' },
     take,
   });
 }
 
 export function countOpenNotices(userId: string) {
-  return prisma.userNotice.count({ where: { userId, dismissedAt: null } });
+  return prisma.userNotice.count({ where: visibleNotices(userId) });
 }
 
 /** Dismisses one of this person's notices; false if it is not theirs or is already gone. */
