@@ -23,6 +23,7 @@ Going back to the Orbit before this one, after this one has served:
 
 - `20261231110000_discover_maker_pages_always_on` turns off a saved maker name that is the account's own. The older Orbit reads that as "page off", so those maker pages do not show until this Orbit serves again. Nothing is deleted.
 - It does not fill the new Library and pin columns; they stay empty for what it writes.
+- It does not know that a maker took their own item out of a Library, so a team manager can bring it back there. Once this Orbit serves again, go through these with their makers: `SELECT "id", "source_artifact_id" FROM "library_items" WHERE "withdrawn_at" IS NULL AND "maker_removed_at" IS NOT NULL;`
 
 ## Cutover for 0.5.14: in this order
 
