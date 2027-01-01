@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
@@ -133,6 +135,12 @@ export default function InvitationPage() {
     setError(null);
     try {
       const response = await authenticatedFetch(`/api/memberships/invitations/${invitation.id}/accept`, { method: 'POST' });
+      if (response.status === 410) {
+        // Expired or no longer valid: the server's words say which, and what to do
+        const refused = await response.json().catch(() => ({}));
+        setError(typeof refused?.error === 'string' ? refused.error : `Couldn’t accept the invitation to ${world.name}.`);
+        return;
+      }
       if (!response.ok) throw new Error('accept failed');
       const answer = await response.json().catch(() => ({}));
       setNotGiven(Array.isArray(answer?.rolesNotGiven) ? answer.rolesNotGiven : []);
@@ -341,13 +349,16 @@ function Accepted({ invitation, notGiven }: { invitation: InvitationDetail; notG
 
 /** Answered before (or withdrawn): says so plainly; never Accept or Decline. */
 function Answered({ invitation }: { invitation: InvitationDetail }) {
+  const ar = useArabic();
   const { world } = invitation;
   const text =
     invitation.status === 'accepted'
       ? 'You already accepted this invitation.'
       : invitation.status === 'rejected'
         ? 'You already declined this invitation.'
-        : 'This invitation was withdrawn.';
+        : invitation.status === 'expired'
+          ? (ar ? 'انتهت صلاحية هذه الدعوة. اطلب دعوة جديدة.' : 'This invitation has expired. Ask for a new one.')
+          : (ar ? 'سُحبت هذه الدعوة.' : 'This invitation was withdrawn.');
   return (
     <section className="space-y-3 rounded-[18px] border bg-card p-5" data-testid="invitation-answered">
       <p className="text-[15px] font-semibold">{text}</p>

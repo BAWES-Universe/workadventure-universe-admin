@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils';
 import { timeAgo } from '@/lib/time-ago';
 import { universeColour } from '@/lib/universe-colour';
 import { Switch } from '@/components/ui/switch';
+import { buttonVariants } from '@/components/ui/button';
 import styles from './ds.module.css';
 import { Planet } from './planet-icon';
 
@@ -239,7 +240,8 @@ export function EntityRow({
   testId,
   chevron,
 }: {
-  href: string;
+  /** Left out for a row that opens nothing (an invitation to an email address): a plain name, no arrow. */
+  href?: string;
   kind: Kind;
   /** The row opens a page inside Orbit (not another place): it ends in a chevron, not the arrow that leaves. */
   chevron?: boolean;
@@ -259,6 +261,13 @@ export function EntityRow({
   trailing?: ReactNode;
   testId?: string;
 }) {
+  const name = href ? (
+    <Link href={href} className={styles.stretched}>
+      <strong>{title}</strong>
+    </Link>
+  ) : (
+    <strong className="break-all">{title}</strong>
+  );
   return (
     <div
       className={cn(styles.row, 'orbit-kind-wash')}
@@ -272,22 +281,16 @@ export function EntityRow({
         {!leading && CLEAN.has(kind) ? (
           <div className={styles.titleLine}>
             <NameGlyph kind={kind} />
-            <Link href={href} className={styles.stretched}>
-              <strong>{title}</strong>
-            </Link>
+            {name}
             {titleAside}
           </div>
         ) : titleAside ? (
           <div className={styles.titleLine}>
-            <Link href={href} className={styles.stretched}>
-              <strong>{title}</strong>
-            </Link>
+            {name}
             {titleAside}
           </div>
         ) : (
-          <Link href={href} className={styles.stretched}>
-            <strong>{title}</strong>
-          </Link>
+          name
         )}
         {context}
         {meta}
@@ -295,7 +298,7 @@ export function EntityRow({
       {aside && <div className={styles.aside}>{aside}</div>}
       {trailing ? (
         <div className={styles.trailing}>{trailing}</div>
-      ) : chevron ? (
+      ) : !href ? null : chevron ? (
         <ChevronRight className={styles.arrow} size={18} aria-hidden="true" />
       ) : (
         <ArrowUpRight className={styles.arrow} size={16} aria-hidden="true" />
@@ -454,6 +457,7 @@ export function EmptyCard({
   text,
   href,
   action,
+  button,
   testId,
 }: {
   kind: Kind;
@@ -461,6 +465,8 @@ export function EmptyCard({
   text: string;
   href?: string;
   action?: string;
+  /** A way out of this site, in a new tab. Only on a card that is not itself a link (no `href`). */
+  button?: { href: string; label: string };
   testId?: string;
 }) {
   const body = (
@@ -470,6 +476,11 @@ export function EmptyCard({
         <strong>{title}</strong>
         <span>{text}</span>
         {href && action && <span className={styles.emptyAction}>{action}</span>}
+        {!href && button && (
+          <a className={cn(buttonVariants(), styles.emptyButton)} href={button.href} target="_blank" rel="noopener noreferrer">
+            {button.label}
+          </a>
+        )}
       </span>
       {href && <ArrowUpRight className={styles.arrow} size={18} aria-hidden="true" />}
     </>
@@ -500,9 +511,9 @@ export function Figures({ children }: { children: ReactNode }) {
 }
 
 /** A list still on its way: quiet placeholder rows, not a spinner. */
-export function LoadingRows({ label, rows = 2 }: { label: string; rows?: number }) {
+export function LoadingRows({ label, rows = 2, arabic }: { label: string; rows?: number; arabic?: boolean }) {
   return (
-    <div className={styles.loadingRows} role="status" aria-label={`Loading ${label}`}>
+    <div className={styles.loadingRows} role="status" aria-label={arabic ? `جارٍ تحميل ${label}` : `Loading ${label}`}>
       {Array.from({ length: rows }, (_, index) => (
         <span key={index} className="orbit-skeleton" />
       ))}
@@ -511,12 +522,12 @@ export function LoadingRows({ label, rows = 2 }: { label: string; rows?: number 
 }
 
 /** A list that couldn't load says so, with one way to try again. */
-export function LoadError({ label, retry }: { label: string; retry: () => void }) {
+export function LoadError({ label, retry, arabic }: { label: string; retry: () => void; arabic?: boolean }) {
   return (
     <div className={styles.loadError} role="alert">
-      <span>We couldn’t load {label}.</span>
+      <span>{arabic ? `تعذّر تحميل ${label}.` : `We couldn’t load ${label}.`}</span>
       <button type="button" onClick={retry}>
-        Try again
+        {arabic ? 'حاول مرة أخرى' : 'Try again'}
       </button>
     </div>
   );

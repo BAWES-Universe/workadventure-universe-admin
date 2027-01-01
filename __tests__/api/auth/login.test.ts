@@ -28,7 +28,7 @@ describe('/api/auth/login', () => {
     expect(await response.json()).toEqual({ version: 2, sessionId: `orb_sess_v2_${'a'.repeat(64)}`, expiresAt: 123456 });
     expect(response.cookies.get('user_session')).toBeUndefined();
     expect(response.cookies.get('admin_session_id')).toBeUndefined();
-    expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: { email: user.email, isGuest: false } }));
+    expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: { email: user.email, isGuest: false, signInEmail: user.email, signInEmailVerified: false } }));
   });
 
   it('creates by validated subject only', async () => {
@@ -40,7 +40,7 @@ describe('/api/auth/login', () => {
       method: 'POST', body: JSON.stringify({ accessToken: 'valid-token' }),
     }));
     expect(response.status).toBe(200);
-    expect(prisma.user.create).toHaveBeenCalledWith({ data: { uuid: user.uuid, email: user.email, name: user.name, isGuest: false } });
+    expect(prisma.user.create).toHaveBeenCalledWith({ data: { uuid: user.uuid, email: user.email, name: user.name, isGuest: false, signInEmail: user.email, signInEmailVerified: false } });
   });
 
   it('fails closed when validated identity has no subject', async () => {
