@@ -1624,6 +1624,12 @@ model BrickItem {
   heldNoticeAt  DateTime? @map("held_notice_at")
   // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
   heldNoUsage   Boolean   @default(false) @map("held_no_usage")
+  heldTimes        Int       @default(0) @map("held_times")
+  heldToldUntil    DateTime? @map("held_told_until")
+  heldEventId      String?   @map("held_event_id") @db.VarChar(255)
+  heldDelivery     String?   @map("held_delivery") @db.VarChar(64)
+  heldGoOnRef      String?   @map("held_go_on_ref")
+  heldGoOnKey      String?   @map("held_go_on_key") @db.VarChar(64)
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
   failureNoticeAt DateTime? @map("failure_notice_at")
   createdAt     DateTime  @default(now()) @map("created_at")

@@ -1,11 +1,12 @@
 import { prisma } from '@/lib/db';
-import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
+import { getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { openRequestFor } from '@/lib/meter-requests';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
+import { goalUsage, type GoalUsage } from '@/lib/goal-usage';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { readExtraFor } from '@/lib/limit-extras';
 import { sharedBrickUse, type SharedBrickUse } from '@/lib/brick-shared-use';
@@ -37,7 +38,7 @@ export interface UsageBar {
   extra?: { multiplier: number | null; noLimit: boolean; until: string };
   /** The numbers could not be read. */
   unavailable?: true;
-  /** On the replies bar only, and only while they are used up: "Ask for more" can be offered, and whether an ask waits for an answer. */
+  /** While all replies or the share for goals is used up, the same request for more replies can be offered. */
   canAskForMore?: true;
   asked?: boolean;
 }
@@ -76,6 +77,8 @@ export interface MemberUsage {
   apps?: MoneyLine | Unavailable | null;
   /** Extra credit someone has now, one amount for everything it covers. */
   credit?: CreditEntry[] | Unavailable;
+  /** Goals and tasks: their share, what waits and why, and this window's runs (universe-ux #71). Says so when it can't be read. */
+  goals?: GoalUsage | Unavailable;
   /** Their own replies on each Brick a team shares, in the last 30 days. Left out when they are in none, or when it could not be read. */
   shared?: SharedBrickUse[];
 }
@@ -140,10 +143,15 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read the chat bar:', error instanceof Error ? error.message : 'unknown');
     return { left: 0, words: 'out', fullAgainAt: null, unavailable: true };
   });
-  // Used up: they can ask for more, and are told whether an ask of theirs already waits
-  if (chat.words === 'out' && !chat.unavailable) {
+  const goals = await goalUsage(personId, now).catch((error): Unavailable => {
+    console.error('[Usage] Could not read goals and tasks:', error instanceof Error ? error.message : 'unknown');
+    return { unavailable: true };
+  });
+  // Extra replies raise the goals share as well. The waiting card reads the same ask without changing what chat has left.
+  const shareFull = 'state' in goals && goals.state === 'share_full';
+  if (!chat.unavailable && (chat.words === 'out' || shareFull)) {
     // An ask that could not be looked up is left out, never reported as not made. Asking twice keeps one
-    const open = await openRequestFor(personId, 'replies').catch((error) => {
+    const open = await openRequestFor(personId, chat.words === 'out' ? 'replies' : 'tasks').catch((error) => {
       console.error('[Usage] Could not read the open ask:', error instanceof Error ? error.message : 'unknown');
       return undefined;
     });
@@ -204,5 +212,5 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read the shared Bricks:', error instanceof Error ? error.message : 'unknown');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity, ...(shared.length > 0 ? { shared } : {}) };
+  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity, goals, ...(shared.length > 0 ? { shared } : {}) };
 }

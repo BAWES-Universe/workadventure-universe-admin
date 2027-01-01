@@ -1,6 +1,8 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { answerRequests } from '@/lib/meter-requests';
+import { answerRequests, lockRequests, openRequestFor } from '@/lib/meter-requests';
+import { getServerLimitsOrThrow } from '@/lib/bot-limits';
+import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 
 /**
  * Extra a super admin gives one person on a limit that is counted, until a day: more AI replies in each reply window, more money of
@@ -74,7 +76,17 @@ export async function giveExtra(input: { grantKey: string; personId: string; wha
     if (same) throw new ExtraAlreadyRunning();
     await tx.limitExtra.create({ data: { ...input, amount: BigInt(input.amount), startsAt: now } });
     // More replies is what an ask for replies asked for: answered in the same save
-    if (input.what === 'replies') await answerRequests(input.personId, input.grantKey, now, now, 'replies', tx);
+    if (input.what === 'replies') {
+      await answerRequests(input.personId, input.grantKey, now, now, 'replies', tx);
+      // A small extra can leave the rounded share unchanged. Only answer a request for that share when a task can use it.
+      await lockRequests(tx, input.personId, 'tasks');
+      if (await openRequestFor(input.personId, 'tasks', tx)) {
+        const { goalsRoom } = await import('@/lib/brick-items');
+        const { fairUsage, bricks } = await getServerLimitsOrThrow(tx);
+        const room = await goalsRoom(input.personId, now, tx, { signedIn: fairUsage.signedIn, windowHours: FAIR_USAGE_WINDOW_HOURS, goalsShare: bricks.goalsShare });
+        if (room.ok) await answerRequests(input.personId, input.grantKey, now, now, 'tasks', tx);
+      }
+    }
     return true;
   });
 }

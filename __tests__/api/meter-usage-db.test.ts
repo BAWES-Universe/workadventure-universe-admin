@@ -23,6 +23,7 @@ import { recordMeterEvent, saveMeterSettings, scheduleMemberAllowance } from '@/
 import { GrantRefused, changeGrant, endGrantNow, markGrantBilled, recordGrant, runningExtra } from '@/lib/meter-grants';
 import { answerRequests, askForMore, openRequests } from '@/lib/meter-requests';
 import { memberUsage } from '@/lib/meter-usage';
+import { giveExtra } from '@/lib/limit-extras';
 import { personUsage } from '@/lib/meter-person';
 import { GIVEN_RECENT, costsReport, readDay } from '@/lib/meter-costs';
 import { checkReplyAllowance } from '@/lib/reply-limits';
@@ -139,6 +140,8 @@ run('usage for people, and cost for us, in a real database', () => {
         activity: [],
         apps: null,
         credit: [],
+        // Goals and tasks: nothing used and nothing waiting
+        goals: expect.objectContaining({ state: 'ok', split: { chat: 0, tasks: 0, inFlight: 0 }, waiting: [], runs: [] }),
       });
     });
 
@@ -295,7 +298,7 @@ run('usage for people, and cost for us, in a real database', () => {
       const response = await usageGet(adminCall('/api/me/usage'));
       expect(response.status).toBe(200);
       const json = await response.json();
-      expect(Object.keys(json).sort()).toEqual(['activity', 'apps', 'chat', 'computer', 'credit', 'extra', 'storage', 'version']);
+      expect(Object.keys(json).sort()).toEqual(['activity', 'apps', 'chat', 'computer', 'credit', 'extra', 'goals', 'storage', 'version']);
       // Real reply counts and the person's own credit are theirs to see; never what a provider charged us, and never a price
       expect(JSON.stringify(json)).not.toMatch(/cost|price|provider|\$/i);
     });
@@ -365,6 +368,61 @@ run('usage for people, and cost for us, in a real database', () => {
       expect((await openRequests()).map((request) => [request.personId, request.what])).toEqual([[sara.id, 'replies']]);
       // Nothing is granted or owed by asking
       expect(await prisma.meterGrant.count({})).toBe(0);
+    });
+
+    it('takes one request for more replies when only the goals share is used up, and counts explicit extras for both', async () => {
+      await setUp();
+      const sara = await person('sara');
+      await prisma.replyWindow.create({ data: { key: `ua:person:${sara.id}`, startedAt: new Date(Date.now() - 60_000) } });
+      session.mockResolvedValue({ id: sara.id, email: 'sara@example.test' });
+      const tap = () => askPost(body('POST', '/api/me/usage/ask-for-more', { category: 'replies' }));
+      const initial = (await memberUsage(sara.id)).goals;
+      if (!initial || !('state' in initial)) throw new Error('Missing goals usage');
+      const { share, total } = initial;
+      expect(share).toBeLessThan(total);
+      await addUsage(sara, share - 1, { channel: 'task', timestamp: new Date() });
+      expect((await tap()).status).toBe(409);
+      await addUsage(sara, 1, { channel: 'task', timestamp: new Date() });
+      const broken = jest.spyOn(prisma.brickItemRun, 'count').mockRejectedValueOnce(new Error('down'));
+      const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        expect((await tap()).status).toBe(503);
+        expect(await openRequests()).toEqual([]);
+      } finally {
+        broken.mockRestore();
+        log.mockRestore();
+      }
+      expect(await memberUsage(sara.id)).toMatchObject({
+        goals: { state: 'share_full', split: { tasks: share, chat: 0 } },
+        chat: { canAskForMore: true, asked: false, replies: { available: total - share, total } },
+      });
+      expect((await tap()).status).toBe(201);
+      expect((await tap()).status).toBe(200);
+      expect((await memberUsage(sara.id)).chat.asked).toBe(true);
+      expect((await openRequests()).map((one) => [one.personId, one.what])).toEqual([[sara.id, 'tasks']]);
+      expect(await prisma.meterGrant.count({})).toBe(0);
+      expect((await checkReplyAllowance(sara.brickId, { userId: sara.uuid, isGuest: false, source: 'universe-ai' }, new Date())).allowed).toBe(true);
+      expect((await memberUsage(sara.id)).chat.asked).toBe(true);
+      expect((await tap()).status).toBe(200);
+
+      const endsAt = new Date(Date.now() + 3_600_000);
+      try {
+        // One more reply leaves the usual share at nine steps. A larger grant gives goals room again.
+        await giveExtra({ grantKey: randomUUID(), personId: sara.id, what: 'replies', amount: 1, endsAt, givenById: sara.id });
+        expect((await memberUsage(sara.id)).chat.asked).toBe(true);
+        await giveExtra({ grantKey: randomUUID(), personId: sara.id, what: 'replies', amount: total - 1, endsAt, givenById: sara.id });
+        expect(await openRequests()).toEqual([]);
+        expect(await memberUsage(sara.id)).toMatchObject({
+          goals: { state: 'ok', total: total * 2, replies: { perWindow: total * 2, extra: true } },
+          chat: { replies: { available: total * 2 - share } },
+        });
+        expect((await tap()).status).toBe(409);
+        // A multiplier only multiplies the usual amount, never the additional replies.
+        await recordGrant({ grantKey: randomUUID(), personId: sara.id, settlement: 'gift', multiplier: 2, startsAt: new Date(), endsAt, givenById: sara.id });
+        expect(await memberUsage(sara.id)).toMatchObject({ goals: { total: total * 3 }, chat: { replies: { total: total * 3 } } });
+      } finally {
+        await prisma.limitExtra.deleteMany({ where: { personId: sara.id } });
+      }
     });
 
     it('keeps the moment of the ask as it was, whatever time zone the database session runs in', async () => {
