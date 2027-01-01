@@ -258,6 +258,17 @@ run('goals and tasks, in a real database', () => {
     expect((await runsOf(watch.id))[0]).toMatchObject({ state: 'claimed' });
   });
 
+  it('a run that opens again because its message went out does not forget that the wait was told', async () => {
+    const dina = await person('dina-reopen');
+    const watch = await set(dina, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });
+    const [run] = (await claimDueRuns(at(3 * HOUR))).filter((one) => one.itemId === watch.id);
+    await claimDueRuns(at(18 * HOUR));
+    // Put down and put off, with its person already told that it waits
+    await prisma.brickItem.update({ where: { id: watch.id }, data: { regularDueAt: at(23 * HOUR), heldSince: at(17 * HOUR), heldToldAt: at(17 * HOUR) } });
+    expect(await markDelivered(run.runId, `$reopen-${tag}`, at(18 * HOUR + MIN))).toMatchObject({ ok: true, first: true });
+    expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, regularDueAt: null, heldToldAt: at(18 * HOUR + MIN) });
+  });
+
   it('a time put off for usage is not the person’s own snooze: it still waits for the check’s hours', async () => {
     const sami = await person('sami-hours');
     const watch = await set(sami, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });

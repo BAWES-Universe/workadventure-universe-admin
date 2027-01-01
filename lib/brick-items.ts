@@ -1916,12 +1916,12 @@ function canKeep(item: Pick<ItemRow, 'kind' | 'state' | 'recordsClearedAt'>, run
  * A try that ran out of time was refused for usage and then said it had sent its message: the run is open again, on a new lease, to be
  * reported. Its item no longer waits to be checked for it.
  */
-async function reopenSent(tx: Prisma.TransactionClient, runId: string, item: Pick<ItemRow, 'id' | 'state' | 'revision' | 'regularDueAt'>, leaseUntil: Date): Promise<void> {
+async function reopenSent(tx: Prisma.TransactionClient, runId: string, item: Pick<ItemRow, 'id' | 'state' | 'revision' | 'regularDueAt' | 'heldSince' | 'heldToldAt' | 'heldNoUsage'>, leaseUntil: Date, now: Date): Promise<void> {
   const run = await tx.brickItemRun.findUniqueOrThrow({ where: { id: runId }, select: { state: true, error: true, revision: true, manual: true } });
   if (run.state !== 'dropped' || (run.error !== NO_USAGE && run.error !== NO_ROOM && run.error !== NO_HOURS)) return;
   await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'claimed', error: null, finishedAt: null, leaseUntil } });
   if (!run.manual && item.state === 'on' && item.revision === run.revision && item.regularDueAt) {
-    await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: item.regularDueAt, regularDueAt: null, ...NOT_HELD } });
+    await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: item.regularDueAt, regularDueAt: null, ...waitOver(item, now) } });
   }
 }
 
@@ -1959,7 +1959,7 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
       where: { id: runId, deliveredEventId: null },
       data: { deliveredEventId: eventId, deliveredAt: now, ...(copy ? { deliveredReport: saved, deliveredMore: moreAs } : {}), ...(headline ? { headline } : {}) },
     });
-    if (count > 0) await reopenSent(tx, runId, item, new Date(now.getTime() + limits.longestRun * MINUTE));
+    if (count > 0) await reopenSent(tx, runId, item, new Date(now.getTime() + limits.longestRun * MINUTE), now);
     return count > 0;
   });
   if (first && report?.raised?.length) {
