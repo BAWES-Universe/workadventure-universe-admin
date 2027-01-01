@@ -21,6 +21,7 @@ import { PUT as putDefault } from '@/app/api/admin/grants/defaults/[category]/ro
 import { POST as postException } from '@/app/api/admin/grants/exceptions/route';
 import { DELETE as deleteException } from '@/app/api/admin/grants/exceptions/[id]/route';
 import { ensureIssued } from '@/lib/credit-issue';
+import { holdCredit, settleHold, releaseHold } from '@/lib/credit-spend';
 import { endPrograms } from '@/lib/credit-rules';
 import { askForMore, openRequestFor } from '@/lib/meter-requests';
 import { POST as postGift } from '@/app/api/admin/grants/gifts/route';
@@ -356,6 +357,77 @@ run('the grants routes, on the real books', () => {
     await askForMore(omar, new Date(), 'apps');
     expect((await give('apps', key)).status).toBeLessThan(300);
     expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
+  it('answers each picked Apps request only when its person can use the shared gift, even after a retry', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    for (const id of [omar, noor]) await askForMore(id, new Date(), 'apps');
+    const body = { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar, noor] }, scope: 'both', amountMicros: 5 * MILLION, shared: true, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };
+    const give = () => call(postGift, '/x', { method: 'POST', body });
+    expect((await give()).status).toBe(201);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+    expect(await openRequestFor(noor, 'apps')).not.toBeNull();
+    expect((await give()).status).toBeLessThan(300);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+    await ensureIssued(omar);
+    expect(await openRequestFor(omar, 'apps')).toBeNull();
+    expect(await openRequestFor(noor, 'apps')).not.toBeNull();
+    await ensureIssued(noor);
+    expect(await openRequestFor(noor, 'apps')).toBeNull();
+  });
+
+  it('keeps an Apps request open when a later shared gift has no usable credit yet', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    const give = async (shared: boolean) => (await (await call<{ id: string }>(postGift, '/x', { method: 'POST', body: { grantKey: randomUUID(), audience: { kind: 'people', userIds: [omar, noor] }, scope: 'apps', amountMicros: 5 * MILLION, shared, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } })).json()).id;
+    await askForMore(omar, new Date(), 'apps');
+    const own = await give(false);
+    await give(true);
+    expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id: own }))).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).not.toBeNull();
+  });
+
+  it('reopens an early answer from an older Orbit when another person drew on a now expired pool', async () => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    const { request } = await askForMore(omar, new Date(), 'apps');
+    const grantKey = randomUUID();
+    const response = await call<{ id: string }>(postGift, '/x', { method: 'POST', body: { grantKey, audience: { kind: 'people', userIds: [omar, noor] }, scope: 'apps', amountMicros: 5 * MILLION, shared: true, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' } });
+    const { id } = await response.json();
+    await prisma.meterRequest.update({ where: { id: request.id }, data: { answeredAt: new Date(), grantKey: `gift:${grantKey}` } });
+    await ensureIssued(noor);
+    expect((await prisma.creditLot.updateMany({ where: { programId: id }, data: { expiresAt: new Date() } })).count).toBe(1);
+    expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }))).status).toBe(200);
+    expect(await openRequestFor(omar, 'apps')).toMatchObject({ id: request.id });
+  });
+
+  it.each([false, true])('keeps an older answer for the person who used the exhausted pool, later gift: %s', async (later) => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    const amountMicros = 5 * MILLION;
+    const gift = async (grantKey: string, shared: boolean) => {
+      const body = { grantKey, audience: { kind: 'people', userIds: [omar, noor] }, scope: 'apps', amountMicros, shared, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };
+      const response = await call<{ id: string }>(postGift, '/x', { method: 'POST', body });
+      expect(response.status).toBe(201);
+      return (await response.json()).id;
+    };
+    const { request } = await askForMore(omar, new Date(), 'apps');
+    const other = await askForMore(noor, new Date(), 'apps');
+    const grantKey = randomUUID();
+    const id = await gift(grantKey, true);
+    // Earlier versions answered both requests when the gift was made.
+    await prisma.meterRequest.updateMany({ where: { id: { in: [request.id, other.request.id] } }, data: { answeredAt: new Date(), grantKey: `gift:${grantKey}` } });
+    await ensureIssued(noor);
+    const reserve = async (personId: string) => {
+      const holdKey = randomUUID();
+      expect(await holdCredit({ holdKey, personId, category: 'instant_apps', chargeClass: 'instant_run', amountMicros })).toMatchObject({ ok: true });
+      return holdKey;
+    };
+    await releaseHold({ holdKey: await reserve(noor) });
+    expect(await settleHold({ holdKey: await reserve(omar), customerMicros: amountMicros })).toMatchObject({ state: 'settled' });
+    const next = randomUUID();
+    if (later) await gift(next, false);
+    expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }))).status).toBe(200);
+    expect(await prisma.meterRequest.findUniqueOrThrow({ where: { id: request.id } })).toMatchObject({ grantKey: `gift:${grantKey}`, answeredAt: expect.any(Date) });
+    const noorAsk = await prisma.meterRequest.findUniqueOrThrow({ where: { id: other.request.id } });
+    expect(noorAsk).toMatchObject(later ? { grantKey: `gift:${next}`, answeredAt: expect.any(Date) } : { grantKey: null, answeredAt: null });
   });
 
   it('opens a request again when the gift that answered it is ended before any credit was written, and not once it was', async () => {

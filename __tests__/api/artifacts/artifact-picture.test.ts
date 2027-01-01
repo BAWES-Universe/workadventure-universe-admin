@@ -20,7 +20,7 @@ import {
 } from '@/lib/artifact-picture';
 import sharp from 'sharp';
 import { publicLine } from '@/lib/artifact-http';
-import { pictureFields, renderStill } from '@/lib/version-previews';
+import { pictureFields, renderStill, stagePictures } from '@/lib/version-previews';
 import { resetPruneClock } from '@/lib/artifact-service';
 import { addBot, addUser, db, fakeFiles } from '../../helpers/artifacts-db';
 
@@ -125,6 +125,30 @@ describe('the picture of a page', () => {
     expect((await call(remove, { viewer: viewer('owner') }, { id }, 'DELETE')).status).toBe(200);
     expect(db.files.has(card)).toBe(false);
     expect(db.files.has(link)).toBe(false);
+  });
+
+  it('keeps the published card when another worker fails to store the same version', async () => {
+    const id = await makePage();
+    const row = db.versions[0] as Parameters<typeof stagePictures>[1];
+    let started!: (key: string) => void;
+    let fail!: (error: Error) => void;
+    const firstKey = new Promise<string>((resolve) => { started = resolve; });
+    const blocked = new Promise<never>((_, reject) => { fail = reject; });
+    const other = stagePictures({
+      ...fakeFiles,
+      put(key) {
+        started(key);
+        return blocked;
+      },
+    }, row, { card: new Uint8Array([1]) });
+    const waiting = await firstKey;
+    const published = await stagePictures(fakeFiles, row, { card: new Uint8Array([2]) });
+    row.pictures = published;
+    fail(new Error('write failed'));
+    await expect(other).rejects.toThrow('write failed');
+    expect(waiting).not.toBe(published.card);
+    expect(db.files.get(published.card)).toEqual(new Uint8Array([2]));
+    expect((await ask(id)).body.picture).toContain(published.card);
   });
 
   it('serves a Just you result only to the owner as bytes, never its bucket URL', async () => {

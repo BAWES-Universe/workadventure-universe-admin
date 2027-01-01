@@ -1,4 +1,6 @@
 /** Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated THROWAWAY database. Its rows are deleted afterwards. */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { me } from '@/lib/daily-publishing/http';
@@ -68,6 +70,15 @@ run('the work identity of versions made before it was kept', () => {
     files.etag.mockClear();
   });
   afterAll(() => prisma.$disconnect());
+
+  it('the release check counts the work identity indexes in all three migrations', async () => {
+    const doc = readFileSync(join(__dirname, '../../docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+    const rows = await prisma.$queryRaw<{ name: string; indisvalid: boolean }[]>`
+      SELECT indexrelid::regclass::text AS name, indisvalid FROM pg_index WHERE indexrelid::regclass::text LIKE '%work_id_idx'`;
+    expect(rows.map((row) => row.name).sort()).toEqual(['artifact_versions_work_id_idx', 'daily_publications_user_id_work_id_idx', 'daily_work_ties_user_id_work_id_idx']);
+    expect(rows.every((row) => row.indisvalid)).toBe(true);
+    expect(doc.match(/LIKE '%work_id_idx';` answers true [^.]+/)?.[0]).toContain('three times');
+  });
 
   it('follows restores and copies of one’s own page only where the file is the same', async () => {
     const owner = await person();

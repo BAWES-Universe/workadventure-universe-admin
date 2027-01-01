@@ -43,6 +43,13 @@ describe('the migrations 0.5.0 ships', () => {
     expect(manifest.shipping.migrations).toEqual(directory);
   });
 
+  it('explains the host-relative room address used by the cutover check', () => {
+    const doc = fs.readFileSync(path.join(root, 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
+    const check = doc.slice(doc.indexOf('const keyOf ='), doc.indexOf('return mapPathUsingDomainWithPrefix'));
+    expect(new URL('/host/room.wam', 'https://storage.example.test/public/').pathname).toBe('/host/room.wam');
+    expect(check).toMatch(/starting with \/.*host/i);
+  });
+
   it('the list in the docs page is the same list, one line per migration, in order', () => {
     const doc = fs.readFileSync(path.join(root, 'docs/RELEASE-0.5.0-MIGRATIONS.md'), 'utf8');
     const region = doc.slice(doc.indexOf('<!-- migrations:start -->'), doc.indexOf('<!-- migrations:end -->'));
