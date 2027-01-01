@@ -27,8 +27,8 @@ export const Words = ({ parts }: { parts: Seg[] }) => (
 );
 
 /** The preview before saving: who gets what, the most credit issued, what it can cost us. Three numbers, never one. */
-export function Preview({ request, preview, loading }: { request: PreviewRequest; preview: PreviewView | null; loading: boolean }) {
-  const rows = preview?.problem ? [['Who gets what', [preview.problem]] as [string, Seg[]]] : previewRows(request, preview?.numbers ?? null);
+export function Preview({ request, preview, loading, billed }: { request: PreviewRequest; preview: PreviewView | null; loading: boolean; billed?: boolean }) {
+  const rows = preview?.problem ? [['Who gets what', [preview.problem]] as [string, Seg[]]] : previewRows(request, preview?.numbers ?? null, billed);
   return (
     <div className="grid gap-0 overflow-hidden rounded-xl bg-foreground/[.04]" data-testid="grants-preview" aria-busy={loading}>
       {rows.map(([label, text], index) => (
