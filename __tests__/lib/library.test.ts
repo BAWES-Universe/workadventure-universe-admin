@@ -69,6 +69,7 @@ describe('the team Library rules', () => {
   test('the routes take only what they name', () => {
     const person = { signedIn: true, identifier: 'a@example.test' };
     expect(libraryAddSchema.safeParse({ universeId: 'u', person, artifactId: 'a', version: 2 }).success).toBe(true);
+    expect(libraryAddSchema.safeParse({ universeId: 'u', person, artifactId: 'a', follow: true }).success).toBe(true);
     expect(libraryAddSchema.safeParse({ universeId: 'u', person, artifactId: 'a', version: 0 }).success).toBe(false);
     expect(libraryAddSchema.safeParse({ universeId: 'u', person, artifactId: 'a', openScope: 'public' }).success).toBe(false);
     expect(libraryListSchema.safeParse({ universeId: 'u', person, query: 'x', offset: 50 }).success).toBe(true);

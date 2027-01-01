@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { localPeakHour } from '@/lib/analytics-peak';
 import { AlsoIn, Crumb, PlaceHero, SectionHead, StarButton, playPathOf, type RoomCardData } from '../../components/place-hero';
 import { useEntitySummaries } from '../../hooks/use-entity-summaries';
@@ -97,6 +99,7 @@ const tabClass = (active: boolean) =>
 
 
 export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visitors' }) {
+  const ar = useArabic();
   const router = useRouter();
   const replacePage = useReplacePage();
   const params = useParams();
@@ -1026,12 +1029,12 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                 )}
 
                 <div className="space-y-3">
-                  <h2 className="orbit-display text-lg font-bold">Who can enter</h2>
-                  <Settings label="Who can enter">
+                  <h2 className="orbit-display text-lg font-bold">{ar ? 'من يمكنه الدخول' : 'Who can enter'}</h2>
+                  <Settings label={ar ? 'من يمكنه الدخول' : 'Who can enter'}>
                     <SettingSwitch
                       id="isPublic"
-                      label="Public"
-                      hint="Anyone can enter, if its world and universe are public too. Off: only the roles you pick."
+                      label={ar ? 'عامة' : 'Public'}
+                      hint={ar ? 'يمكن للجميع الدخول إذا كان العالم والكون عامّين أيضًا. عند الإيقاف، يقتصر الدخول على الأدوار التي تختارها.' : 'Anyone can enter, if its world and universe are public too. Off: only the roles you pick.'}
                       checked={formData.isPublic}
                       onChange={(checked) => setFormData({ ...formData, isPublic: checked })}
                     />
@@ -1046,7 +1049,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
                         onChoose={setChosenRoles}
                       />
                     ) : (
-                      <p className="text-sm text-muted-foreground">{entryFailed ? 'Couldn’t load the roles. Reload to choose.' : 'Loading the roles…'}</p>
+                      <p className="text-sm text-muted-foreground">{ar ? (entryFailed ? 'تعذّر تحميل الأدوار. أعد تحميل الصفحة للاختيار.' : 'جارٍ تحميل الأدوار…') : entryFailed ? 'Couldn’t load the roles. Reload to choose.' : 'Loading the roles…'}</p>
                     ))}
                 </div>
 

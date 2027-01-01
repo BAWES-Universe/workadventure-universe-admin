@@ -340,7 +340,7 @@ export async function PATCH(
       await turnAwayThoseInside({ world: { universeId: id } });
     }
     if (!existing.isPublic && data.isPublic === true) await tellGameRoomsInside({ world: { universeId: id } });
-    
+
     return NextResponse.json(universe);
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {

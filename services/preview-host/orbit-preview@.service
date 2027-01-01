@@ -1,0 +1,16 @@
+[Unit]
+Description=Orbit preview worker %i
+Requires=docker.service
+After=docker.service
+PartOf=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=-/etc/orbit-preview-host.env
+ExecStart=/usr/local/sbin/preview-up %i
+ExecStop=-/usr/bin/docker stop %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target docker.service

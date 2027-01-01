@@ -76,7 +76,7 @@ describe('artifact media (#1510)', () => {
     db.reset();
     resetPruneClock();
     addUser('owner');
-    addBot('bot1', 'Scout');
+    addBot('bot1', 'Brick');
     (checkBotAccess as jest.Mock).mockReset().mockResolvedValue({ allowed: true, code: 'allowed', reason: null });
     (loadBotPrivacy as jest.Mock).mockReset().mockResolvedValue({ universeHides: false, choice: 'follow', hidden: false });
   });

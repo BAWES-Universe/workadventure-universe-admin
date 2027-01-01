@@ -117,6 +117,15 @@ run('who is told about rooms kept to roles (real database)', () => {
       return response.status;
     };
     const list = async () => (await prisma.room.findUniqueOrThrow({ where: { id: vault } })).enterRoleIds.sort();
+    // A role offered while the page was open is no longer offered when the editor saves.
+    const temporary = await prisma.role.create({ data: { universeId, key: 'temporary', name: 'Temporary', position: 13, showBadge: true } });
+    const loaded = { enterRoleIds: [role.usher] };
+    await prisma.role.update({ where: { id: temporary.id }, data: { showBadge: false } });
+    expect(await save([temporary.id], loaded)).toBe(400);
+    expect(await list()).toEqual([role.quiet, role.usher].sort());
+    await prisma.role.delete({ where: { id: temporary.id } });
+    expect(await save([temporary.id], loaded)).toBe(400);
+    expect(await list()).toEqual([role.quiet, role.usher].sort());
     // The editor's page does not show the hidden-badge role, so it loaded only the other one
     expect(await save([role.usher, role.senior], { enterRoleIds: [role.usher] })).toBe(200);
     const now = [role.quiet, role.usher, role.senior].sort();

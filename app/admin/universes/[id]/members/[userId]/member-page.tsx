@@ -1,5 +1,7 @@
 'use client';
 
+import { useArabic } from '@/app/admin/hooks/use-arabic';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { Crown, Lock, Trash2 } from 'lucide-react';
@@ -66,6 +68,7 @@ function listOf(items: string[]): string {
 
 /** A person in a universe: their roles, ticked as you tap, and, alone at the end, taking them out. */
 export function MemberPage() {
+  const ar = useArabic();
   const { id, userId } = useParams<{ id: string; userId: string }>();
   const router = useRouter();
   const { addToast } = useToast();
@@ -219,7 +222,7 @@ export function MemberPage() {
       return copy;
     });
     // Rooms the person looking may not see are not named
-    const rooms = [...(found?.rooms ?? []), ...(found?.others ? [found.others === 1 ? 'a room you can’t see' : `${found.others} rooms you can’t see`] : [])];
+    const rooms = [...(found?.rooms ?? []), ...(found?.others ? [ar ? `غرف لا يمكنك رؤيتها وعددها ${found.others}` : found.others === 1 ? 'a room you can’t see' : `${found.others} rooms you can’t see`] : [])];
     if (rooms.length) setClosing({ role, where, rooms });
     else save(role, where);
   }
@@ -576,7 +579,7 @@ export function MemberPage() {
         {offerError && <p role="alert" className="text-sm text-destructive">{offerError}</p>}
         <div className="flex justify-end gap-2">
           <Button variant="outline" className="h-11 px-5" onClick={() => setOffering(false)}>
-            Cancel
+            {ar ? 'إلغاء' : 'Cancel'}
           </Button>
           <Button variant="destructive" className="h-11 px-5" disabled={typed !== universe.name || offerBusy} onClick={() => void offerOwnership()}>
             {offerBusy ? 'Sending…' : 'Offer ownership'}
@@ -587,14 +590,15 @@ export function MemberPage() {
       <FormSheet
         open={!!closing}
         onOpenChange={(open) => !open && setClosing(null)}
-        title={closing ? (closing.where ? `Narrow where ${closing.role.name} works for ${name}?` : `Remove ${closing.role.name} from ${name}?`) : ''}
+        title={closing && ar ? (closing.where ? `تضييق نطاق دور ${closing.role.name} لدى ${name}؟` : `إزالة دور ${closing.role.name} من ${name}؟`) : closing ? (closing.where ? `Narrow where ${closing.role.name} works for ${name}?` : `Remove ${closing.role.name} from ${name}?`) : ''}
       >
         <p className="text-sm text-muted-foreground">
-          {isYou ? 'You are' : `${name} is`} in {listOf(closing?.rooms ?? [])} now and will leave it.
+          {ar ? `${isYou ? 'أنت الآن في' : name + ' الآن في'} ${closing?.rooms.join('، ')} ${isYou ? 'وستغادرها' : 'وسيغادرها'}.` :
+            `${isYou ? 'You are' : name + ' is'} in ${listOf(closing?.rooms ?? [])} now and will leave it.`}
         </p>
         <div className="flex justify-end gap-2">
           <Button variant="outline" className="h-11 px-5" onClick={() => setClosing(null)}>
-            Cancel
+            {ar ? 'إلغاء' : 'Cancel'}
           </Button>
           <Button
             variant="destructive"
@@ -604,7 +608,7 @@ export function MemberPage() {
               setClosing(null);
             }}
           >
-            {closing?.where ? 'Save' : 'Remove role'}
+            {ar ? (closing?.where ? 'حفظ' : 'إزالة الدور') : closing?.where ? 'Save' : 'Remove role'}
           </Button>
         </div>
       </FormSheet>
@@ -615,11 +619,11 @@ export function MemberPage() {
             ? `${isYou ? 'You lose' : 'They lose'} ${listOf(losing)} and every room ${losing.length > 1 ? 'they open' : 'it opens'}.`
             : `${isYou ? 'You lose' : 'They lose'} the member-only rooms of ${universe.name}.`}{' '}
           {isYou ? 'Someone has to invite you again to come back.' : 'You can invite them again later.'}{' '}
-          {isYou ? 'You leave any of those rooms you’re in now.' : 'They leave any of those rooms they’re in now.'}
+          {ar ? (isYou ? 'ستغادر أيًا من هذه الغرف توجد فيها الآن.' : 'سيغادر أيًا من هذه الغرف يوجد فيها الآن.') : isYou ? 'You leave any of those rooms you’re in now.' : 'They leave any of those rooms they’re in now.'}
         </p>
         <div className="flex justify-end gap-2">
           <Button variant="outline" className="h-11 px-5" onClick={() => setConfirming(false)}>
-            Cancel
+            {ar ? 'إلغاء' : 'Cancel'}
           </Button>
           <Button variant="destructive" className="h-11 px-5" disabled={removing} onClick={() => void remove()}>
             {removing ? 'Removing…' : isYou ? 'Leave' : 'Remove'}
