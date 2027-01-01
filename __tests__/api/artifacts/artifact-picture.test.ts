@@ -152,6 +152,10 @@ describe('the picture of a page', () => {
     expect([friend.status, friend.body.newer]).toEqual([200, undefined]);
     row.publishedVersion = 1;
     expect((await ask(id)).body.newer).toBeUndefined();
+    // Newer than published but no longer the latest: only the latest is called new
+    row.publishedVersion = 0;
+    row.latestVersion = 2;
+    expect((await ask(id)).body.newer).toBeUndefined();
   });
 
   it('is not asked for by someone who may not open the page', async () => {

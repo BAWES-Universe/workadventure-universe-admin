@@ -1073,8 +1073,8 @@ export async function readVersionPicture(id: string, number: number, viewer: Vie
     ? `من ${byName ? byName+' مع ' : ''}${brickCalled(artifact.makerName)}`
     : 'By '+artifactCredit({makerName:artifact.makerName,byName});
   const title = number === artifact.publishedVersion ? artifact.publishedTitle ?? shown.title : row.title ?? shown.title;
-  // The owner's card says "New, not published" for a version made after the one their link shows
-  const newer = owner && artifact.publishedVersion !== null && number > artifact.publishedVersion;
+  // The owner's card says "New, not published" for the latest version, when it was made after the one their link shows
+  const newer = owner && artifact.publishedVersion !== null && number === artifact.latestVersion && number > artifact.publishedVersion;
   return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title, ...(newer ? { newer } : {})};
 }
 
