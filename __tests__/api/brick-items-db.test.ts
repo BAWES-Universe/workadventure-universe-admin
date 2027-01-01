@@ -1405,31 +1405,47 @@ run('goals and tasks, in a real database', () => {
       expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldToldAt: at(5 * HOUR + MIN), heldNoticeAt: null });
     });
 
-    it('a goal that waits again and again is told once, and again only after a day without waiting', async () => {
+    it('a goal that waits again and again is told once, and again only after a run of it has said something', async () => {
       const gsonce = await person('gsonce');
       const goal = await set(gsonce, { kind: 'goal', words: 'Study the open work', outcome: 'Known', cadence: { type: 'every', minutes: 60 } });
       const notices = (work: { held: { itemId: string; waitId: string }[] }) => work.held.filter((one) => one.itemId === goal.id);
-      // Each time: its share is used, it waits, the usage comes back and it runs
-      const waitThenRun = async (from: number) => {
+      // Its share is used at `from` and it waits; what is said of it is confirmed
+      const wait = async (from: number) => {
         await usage(gsonce, 9, 'task');
         await prisma.replyWindow.update({ where: { key: `ua:person:${gsonce.id}` }, data: { startedAt: at(from) } });
         await prisma.botsAiUsage.updateMany({ where: { talkedPersonId: gsonce.id }, data: { timestamp: at(from) } });
+        await prisma.brickItem.update({ where: { id: goal.id }, data: { nextDueAt: at(from + MIN) } });
         const waiting = await claimWork(at(from + 2 * MIN));
         expect(mineIn(waiting, goal.id)).toEqual([]);
         for (const note of notices(waiting)) expect(await markHeldTold(goal.id, note.waitId)).toEqual({ ok: true, told: true });
-        await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: gsonce.id } });
-        await prisma.brickItem.update({ where: { id: goal.id }, data: { nextDueAt: at(from + 3 * MIN) } });
-        const back = await claimWork(at(from + 4 * MIN));
-        const run = back.runs.find((one) => one.itemId === goal.id)!;
-        await prisma.brickItemRun.update({ where: { id: run.runId }, data: { state: 'done', finishedAt: at(from + 5 * MIN) } });
         return notices(waiting).length;
       };
-      expect(await waitThenRun(HOUR)).toBe(1);
-      expect(await waitThenRun(6 * HOUR)).toBe(0);
-      expect(await waitThenRun(12 * HOUR)).toBe(0);
-      // Still counted from the last wait, not from the first telling
-      expect(await waitThenRun(34 * HOUR)).toBe(0);
-      expect(await waitThenRun(60 * HOUR)).toBe(1);
+      // The usage is back and it runs
+      const resume = async (from: number) => {
+        await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: gsonce.id } });
+        await prisma.brickItem.update({ where: { id: goal.id }, data: { nextDueAt: at(from + 3 * MIN) } });
+        return (await claimWork(at(from + 4 * MIN))).runs.find((one) => one.itemId === goal.id)!;
+      };
+      const waitThenRun = async (from: number, report: { state: 'done' | 'failed'; outcome?: 'quiet' | 'spoke' }) => {
+        const said = await wait(from);
+        const run = await resume(from);
+        await finishRun(run.runId, { attempt: run.attempt, ...report }, at(from + 5 * MIN));
+        return said;
+      };
+      expect(await waitThenRun(HOUR, { state: 'done', outcome: 'quiet' })).toBe(1);
+      // A run that said nothing or did not work is no news, however long ago they were told
+      expect(await waitThenRun(6 * HOUR, { state: 'failed' })).toBe(0);
+      expect(await waitThenRun(40 * HOUR, { state: 'done', outcome: 'spoke' })).toBe(0);
+      // It said something: the next wait is told, the same day
+      expect(await waitThenRun(46 * HOUR, { state: 'done', outcome: 'quiet' })).toBe(1);
+
+      // While a run is still open no newer wait starts, so its report never lands on one
+      expect(await wait(52 * HOUR)).toBe(0);
+      const open = await resume(52 * HOUR);
+      expect(await wait(52 * HOUR + 5 * MIN)).toBe(0);
+      expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: goal.id } })).heldSince).toBeNull();
+      await finishRun(open.runId, { attempt: open.attempt, state: 'done', outcome: 'spoke' }, at(52 * HOUR + 8 * MIN));
+      expect(await wait(52 * HOUR + 10 * MIN)).toBe(1);
     });
 
     it('makes a person’s waiting items due at once when they are given room, and looks again before running them', async () => {
