@@ -14,7 +14,7 @@ export async function OPTIONS(request: NextRequest) {
 
 /**
  * POST /api/me/push/live { playUri } - the game, when this person starts a Broadcast in that room, so friends who
- * switched on "A friend goes live" are told. Answers at once; the sending goes on after.
+ * switched on "A friend goes live" are told. Wait for queueing only. Delivery runs in the background.
  */
 export async function POST(request: NextRequest) {
   if (!meOriginAllowed(request)) return respond(request, { error: 'Origin not allowed' }, 403);
@@ -29,6 +29,6 @@ export async function POST(request: NextRequest) {
   } catch {
     return respond(request, { error: 'Expected { playUri } of a room' }, 400);
   }
-  inBackground(friendWentLive(user.id, slugs));
+  await inBackground(friendWentLive(user.id, slugs));
   return respond(request, { status: 'ok' });
 }
