@@ -1370,6 +1370,12 @@ export async function setArtifactDiscover(id: string, viewer: Viewer, input: Dis
   return { discover: await setOnDiscover({ kind: 'artifact', id: artifact.id }, input, userId, now) };
 }
 
+/** The artifact as it stands, for its owner and nobody else: who can open it and what is published. */
+export async function readOwnArtifact(id: string, viewer: Viewer, ctx: Context = defaultContext()): Promise<{ artifact: ArtifactView; latestVersion: number }> {
+  const { artifact } = await discoverOwner(id, viewer, ctx.now);
+  return { artifact: viewOf(artifact), latestVersion: artifact.latestVersion };
+}
+
 /** Where an artifact stands on Discover, for its owner. */
 export async function readArtifactDiscover(id: string, viewer: Viewer, ctx: Context = defaultContext()): Promise<{ discover: DiscoverStatus }> {
   const { now } = ctx;
