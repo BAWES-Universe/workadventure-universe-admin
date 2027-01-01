@@ -741,7 +741,10 @@ the statements it sends keep working against the new columns, which are all null
 316. `20270105100500_instant_run_units`
 317. `20270105100600_budget_page`
 318. `20270105101300_reply_places`
+319. `20270105101301_bots_ai_usage_reply_index`
 <!-- migrations:end -->
+
+**Replies that hold their place (`20270105101300_reply_places`, `20270105101301_bots_ai_usage_reply_index`).** The first creates `reply_places` and adds nullable columns to `bots_ai_usage` and `brick_item_runs` (one with a default), so no row is rewritten. It waits at most five seconds for its locks and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20270105101300_reply_places`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, keeps working. The second builds one index `CONCURRENTLY`, alone in its file, so the index is built without blocking writes. **If it is interrupted** it can leave an invalid index that `IF NOT EXISTS` would then skip: run `DROP INDEX CONCURRENTLY IF EXISTS "bots_ai_usage_bot_id_reply_id_idx";`, then `prisma migrate resolve --rolled-back 20270105101301_bots_ai_usage_reply_index` and deploy again. To check: `SELECT indisvalid FROM pg_index WHERE indexrelid = 'bots_ai_usage_bot_id_reply_id_idx'::regclass;` answers true.
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
 

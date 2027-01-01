@@ -6,8 +6,6 @@ ALTER TABLE "bots_ai_usage" ADD COLUMN "reply_id" VARCHAR(200),
 ADD COLUMN "counted_at" TIMESTAMP(3),
 ADD COLUMN "again" BOOLEAN NOT NULL DEFAULT false;
 
-CREATE INDEX "bots_ai_usage_bot_id_reply_id_idx" ON "bots_ai_usage"("bot_id", "reply_id");
-
 CREATE TABLE "reply_places" (
     "bot_id" VARCHAR(255) NOT NULL,
     "reply_id" VARCHAR(200) NOT NULL,

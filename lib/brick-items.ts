@@ -861,14 +861,15 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
   const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1) + more;
   // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
   if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true, whole: true, spent: true };
+  const personKey = `person:${ownerId}`;
+  // Inside a transaction the room is about to be taken: the same lock a person's own reply takes its place under, taken before
+  // anything is read, as that reply may be beginning the next window
+  if (db !== prisma) await lockReplies(db, personKey);
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
   const ends = window ? new Date(window.startedAt.getTime() + windowHours * 60 * MINUTE) : null;
   // No window, or one that has ended, has nothing counted in it
   if (!window || !ends || ends <= now) return { ok: true };
   const since = window.startedAt;
-  // Inside a transaction the room is about to be taken: the same lock a person's own reply takes its place under
-  const personKey = `person:${ownerId}`;
-  if (db !== prisma) await lockReplies(db, personKey);
   const pending = { personKey, notOwnKey: true };
   const typed =
     (await notesOnTheWay(db, { pending, usage: { talkedPersonId: ownerId, keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(since) } }, now, since)) +
@@ -1417,8 +1418,20 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
 
   // What has fallen due. Only an item that is on, whose Brick is on and not deleted and still its owner's
   let places = roomLeft(limit, worked);
+  // No room for even one reply: all of theirs waits. No room for a new look: one that is taken back may still need only one reply
   const busyOwners = new Set<string>();
+  const noNewLook = new Set<string>();
   const tried: string[] = [];
+  // An item whose latest scheduled run is taken back as that same run (`takeBack` below). `more` narrows which one
+  const takenBack = (more: Prisma.Sql = Prisma.empty) => Prisma.sql`EXISTS (
+        SELECT 1 FROM (
+          SELECT * FROM "brick_item_runs" l WHERE l."item_id" = i."id" AND l."manual" = false AND l."item_reminder" = false
+          ORDER BY l."claimed_at" DESC LIMIT 1
+        ) back WHERE back."revision" = i."revision" AND back."state" = 'dropped'
+          AND back."error" IN (${NO_USAGE}, ${NO_ROOM}, ${NO_HOURS}) AND back."delivered_event_id" IS NULL
+          AND back."finished_at" IS NOT NULL AND (back."attempts" > 1 OR back."lease_until" <= back."finished_at")
+          AND (i."records_cleared_at" IS NULL OR back."claimed_at" > i."records_cleared_at") ${more}
+      )`;
   const due = () => prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
     SELECT i."id" FROM "brick_items" i
     JOIN "bots" b ON b."id" = i."bot_id"
@@ -1427,6 +1440,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       ${ofKinds}
       ${tried.length ? Prisma.sql`AND i."id" NOT IN (${Prisma.join(tried)})` : Prisma.empty}
       ${busyOwners.size ? Prisma.sql`AND NOT (i."kind" <> 'reminder' AND i."owner_id" IN (${Prisma.join([...busyOwners])}) AND COALESCE(${PAID_BY_UNIVERSE_SQL}, false))` : Prisma.empty}
+      ${noNewLook.size ? Prisma.sql`AND NOT (i."kind" <> 'reminder' AND i."owner_id" IN (${Prisma.join([...noNewLook])}) AND COALESCE(${PAID_BY_UNIVERSE_SQL}, false) AND NOT ${takenBack()})` : Prisma.empty}
       AND (i."kind" = 'reminder' OR NOT EXISTS (
         SELECT 1 FROM "brick_item_runs" busy WHERE busy."item_id" = i."id" AND busy."revision" = i."revision" AND busy."state" = 'claimed'
       ))
@@ -1438,22 +1452,14 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       ) < ${limits.runsPerDay}
       -- One whose run of today was refused for usage goes on as that run, which is in the count already. Only as the claim takes a run
       -- back (below): its latest scheduled one, or the item would take a place in the batch and be refused there
-      OR EXISTS (
-        SELECT 1 FROM (
-          SELECT * FROM "brick_item_runs" l WHERE l."item_id" = i."id" AND l."manual" = false AND l."item_reminder" = false
-          ORDER BY l."claimed_at" DESC LIMIT 1
-        ) back WHERE back."revision" = i."revision" AND back."state" = 'dropped' AND back."universe_ai"
-          AND back."error" IN (${NO_USAGE}, ${NO_ROOM}, ${NO_HOURS}) AND back."delivered_event_id" IS NULL AND back."claimed_at" > ${new Date(now.getTime() - DAY)}
-          AND back."finished_at" IS NOT NULL AND (back."attempts" > 1 OR back."lease_until" <= back."finished_at")
-          AND (i."records_cleared_at" IS NULL OR back."claimed_at" > i."records_cleared_at")
-      ))
+      OR ${takenBack(Prisma.sql`AND back."universe_ai" AND back."claimed_at" > ${new Date(now.getTime() - DAY)}`)})
     ORDER BY i."next_due_at" ASC, i."id" ASC
     LIMIT ${places}`);
   // A person whose next look is behind one that is going on would fill the batch with what cannot start: theirs are left out of a
   // further page, so the places go to others
-  let known = 0;
+  let refused = false;
   do {
-    known = busyOwners.size;
+    refused = false;
     for (const { id } of await due()) {
       tried.push(id);
       let claimed: Prisma.BrickItemRunGetPayload<{ include: typeof RUN_INCLUDE }> | null = null;
@@ -1518,13 +1524,15 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
             onUniverse = await paidByUniverse(tx, bot);
             // A run taken back was let in before: its own calls do not count against it, as for any other try of a run
-            const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id, takeBack ? await needAgain(tx, takeBack.id) : NORMAL_LOOK) : ({ ok: true } as const);
+            const need = onUniverse && takeBack ? await needAgain(tx, takeBack.id) : NORMAL_LOOK;
+            const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id, need) : ({ ok: true } as const);
             // Not held and nothing said: it stays due, and is looked at again at the next ask
             if (!room.ok && room.busy) {
               // The usage is not used up any more, so a wait for that which has not been said yet is over, and its message is not sent.
               // One already said is kept, so the same wait is never said twice
               if (item.heldSince !== null && item.heldToldAt === null) await tx.brickItem.update({ where: { id }, data: NOT_HELD });
-              busyOwners.add(item.ownerId);
+              (need < NORMAL_LOOK ? busyOwners : noNewLook).add(item.ownerId);
+              refused = true;
               return null;
             }
             if (!room.ok) {
@@ -1598,7 +1606,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
       }
       if (notice) held.push(notice);
     }
-  } while (places > 0 && busyOwners.size > known);
+  } while (places > 0 && refused);
 
   // Extra occurrences come after regular work. If both are due, one can never replace the other.
   try {

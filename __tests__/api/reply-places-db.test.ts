@@ -29,11 +29,12 @@ import { prisma } from '@/lib/db';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
 import { POST as placesRoute } from '@/app/api/bots/reply-places/route';
 import { ensureDefaultBrick } from '@/lib/brick-default';
-import { NORMAL_LOOK, changeItem, checkRun, claimWork, createItem, finishRun, markHeldTold } from '@/lib/brick-items';
+import { NORMAL_LOOK, changeItem, checkRun, claimWork, createItem, finishRun, goalsRoom, markHeldTold } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, replyRoomNow } from '@/lib/reply-limits';
-import { givePlacesBack, renewPlaces } from '@/lib/reply-places';
+import { givePlacesBack, lockReplies, renewPlaces } from '@/lib/reply-places';
 import { countedSince } from '@/lib/usage-window';
+import { waitUntilBlockedOnLock } from '../helpers/db-blocked';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -414,18 +415,13 @@ run('a reply holds its place while it is being made', () => {
       expect(await counted(who)).toBe(1);
     });
 
-    it('waits to be sent again, and never writes the bare row, when a reply could not be written with when it was asked', async () => {
-      const who = await person('rpnobare');
+    it('waits to be sent again when the place of its reply could not be read', async () => {
+      const who = await person('rpnoplace');
       expect(await allowed(who, '$bare')).toBe(true);
       expect(await answerOf(send(who, { replyId: '$bare', reportId: randomUUID() }))).toEqual(TRACKED);
-      // A second call of the same reply, with the place unreadable just when it is written
+      // A second call of the same reply, with the place unreadable just before it is written
       const second = { replyId: '$bare', reportId: randomUUID(), tokensUsed: 20 };
-      const read = prisma.replyPlace.findUnique.bind(prisma.replyPlace);
-      const down = [
-        jest.spyOn(prisma, '$transaction').mockRejectedValue(new Error('busy') as never),
-        jest.spyOn(prisma.replyPlace, 'findUnique').mockImplementationOnce(read as never).mockRejectedValue(new Error('away') as never),
-        quietly(),
-      ];
+      const down = [jest.spyOn(prisma.replyPlace, 'findUnique').mockRejectedValueOnce(new Error('away') as never), quietly()];
       const answer = await answerOf(send(who, second));
       down.forEach((one) => one.mockRestore());
       expect(answer).toEqual({ status: 503, said: undefined });
@@ -440,6 +436,23 @@ run('a reply holds its place while it is being made', () => {
       expect(await counted(who)).toBe(1);
     });
 
+    it('waits to be sent again, both calls of one reply, when neither could be written under the lock', async () => {
+      const who = await person('rpunlocked');
+      expect(await allowed(who, '$pair')).toBe(true);
+      const calls = [{ replyId: '$pair', reportId: randomUUID() }, { replyId: '$pair', reportId: randomUUID(), tokensUsed: 20 }];
+      const down = [jest.spyOn(prisma, '$transaction').mockRejectedValue(new Error('busy') as never), quietly()];
+      const answers = await Promise.all(calls.map((call) => answerOf(send(who, call))));
+      down.forEach((one) => one.mockRestore());
+      expect(answers).toEqual([{ status: 503, said: undefined }, { status: 503, said: undefined }]);
+      expect(await rowsOf(who)).toHaveLength(0);
+
+      expect(await Promise.all(calls.map((call) => answerOf(send(who, call))))).toEqual([TRACKED, TRACKED]);
+      expect(await rowsOf(who)).toHaveLength(2);
+      expect(await booksOf(who)).toBe(2);
+      expect(await counted(who)).toBe(1);
+      expect(await livePlacesOf(who)).toBe(0);
+    });
+
     it('answers as before for a bot server that sends no id', async () => {
       const who = await person('rpnoid');
       const down = [
@@ -452,6 +465,35 @@ run('a reply holds its place while it is being made', () => {
       down.forEach((one) => one.mockRestore());
       expect(answer).toEqual(TRACKED);
     });
+  });
+
+  it('checks the limits again for a reply asked again on Universe AI after it held a place on the person’s own key', async () => {
+    const who = await person('rpsource');
+    await prisma.bot.update({ where: { id: who.brickId }, data: { dailyReplyCap: 100 } });
+    const own = (replyId: string, when: Date) => checkReplyAllowance(who.brickId, { userId: who.uuid, isGuest: false, source: 'own-key', replyId }, when);
+    const placeOf = (replyId: string) => prisma.replyPlace.findUniqueOrThrow({ where: { botId_replyId: { botId: who.brickId, replyId } }, select: { source: true, askedAt: true, renewedAt: true } });
+    expect((await own('$full', at(2 * MIN))).allowed).toBe(true);
+    expect((await own('$room', at(2 * MIN))).allowed).toBe(true);
+    await used(who, 30);
+    const before = await placeOf('$full');
+    expect(await allowed(who, '$full', at(3 * MIN))).toBe(false);
+    expect(await placeOf('$full')).toEqual(before);
+    await prisma.botsAiUsage.deleteMany({ where: { id: (await prisma.botsAiUsage.findFirstOrThrow({ where: { talkedPersonId: who.id } })).id } });
+    expect(await allowed(who, '$room', at(3 * MIN))).toBe(true);
+    // It counts as a Universe AI reply from here on, asked when it was first asked
+    expect(await placeOf('$room')).toEqual({ source: 'universe-ai', askedAt: at(2 * MIN), renewedAt: at(3 * MIN) });
+    expect(await allowed(who, '$next', at(4 * MIN))).toBe(false);
+  });
+
+  it('keeps the place of a reply asked again on another source in the window it is checked in', async () => {
+    const who = await person('rpsourcewindow');
+    await prisma.bot.update({ where: { id: who.brickId }, data: { dailyReplyCap: 100 } });
+    expect((await checkReplyAllowance(who.brickId, { userId: who.uuid, isGuest: false, source: 'own-key', replyId: '$long' }, at(5 * HOUR - MIN))).allowed).toBe(true);
+    await renewPlaces([{ botId: who.brickId, replyId: '$long' }], at(5 * HOUR + 30 * SEC));
+    // Another message begins the next window before this one is asked again
+    expect(await allowed(who, '$begins', at(5 * HOUR + MIN))).toBe(true);
+    expect(await allowed(who, '$long', at(5 * HOUR + 2 * MIN))).toBe(true);
+    expect(await prisma.replyPlace.findUniqueOrThrow({ where: { botId_replyId: { botId: who.brickId, replyId: '$long' } }, select: { askedAt: true } })).toEqual({ askedAt: at(5 * HOUR + MIN) });
   });
 
   it('works as before for a bot server that names no reply', async () => {
@@ -709,6 +751,73 @@ run('a reply holds its place while it is being made', () => {
       await step(who, look.runId, at(5 * HOUR + 3 * MIN));
       expect(await counted(who, at(5 * HOUR + MIN))).toBe(0);
       expect(await counted(who)).toBe(4);
+    });
+
+    it('counts a late step of an earlier try by its own time, not in the window of the next try', async () => {
+      const who = await person('rplatestep');
+      const item = await watch(who, 'Flight');
+      const [first] = (await claim(at(5 * HOUR - MIN), item)).runs;
+      expect(await allowed(who, '$new', at(5 * HOUR + MIN))).toBe(true);
+      const [second] = (await claim(at(5 * HOUR + 20 * MIN), item)).runs;
+      expect(second).toMatchObject({ runId: first.runId, attempt: 2 });
+      // The report of the first try only arrives now
+      await report(who, { channel: 'task', runId: first.runId, eventId: '1.1', timestamp: at(5 * HOUR - 30 * SEC).toISOString() });
+      expect(await counted(who, at(5 * HOUR + MIN))).toBe(0);
+      await report(who, { channel: 'task', runId: first.runId, eventId: '2.1', timestamp: at(5 * HOUR + 21 * MIN).toISOString() });
+      expect(await counted(who, at(5 * HOUR + MIN))).toBe(1);
+      expect(await counted(who)).toBe(2);
+    });
+
+    it('waits for a reply being taken before it reads the window', async () => {
+      const who = await person('rproomlock');
+      const key = `ua:person:${who.id}`;
+      // The window is over
+      await prisma.replyWindow.update({ where: { key }, data: { startedAt: at(-6 * HOUR) } });
+      let locked!: () => void;
+      let release!: () => void;
+      const taken = new Promise<void>((resolve) => (locked = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      // A typed reply under the lock: it begins a new window and fills it
+      const typed = prisma.$transaction(
+        async (tx) => {
+          await lockReplies(tx, `person:${who.id}`);
+          locked();
+          await gate;
+          await tx.replyWindow.update({ where: { key }, data: { startedAt: at(MIN) } });
+          await tx.botsAiUsage.createMany({ data: Array.from({ length: 30 }, () => ({ botId: who.brickId, providerId: 'universe-ai', talkedPersonId: who.id, channel: 'dm', timestamp: at(MIN) })) });
+        },
+        { timeout: 20_000 },
+      );
+      await taken;
+      const asked = prisma.$transaction((tx) => goalsRoom(who.id, at(2 * MIN), tx, undefined, '', NORMAL_LOOK), { timeout: 20_000 });
+      await Promise.race([asked, waitUntilBlockedOnLock()]);
+      release();
+      await typed;
+      expect(await asked).toMatchObject({ ok: false, spent: true });
+    });
+
+    it('goes on with a look that has begun on a later page, where there is room for one more and none for a new look', async () => {
+      // Runs left over by other cases are not part of this one
+      await prisma.brickItemRun.updateMany({ where: { state: { in: ['queued', 'claimed'] } }, data: { state: 'dropped', finishedAt: at(HOUR) } });
+      await prisma.brickItem.updateMany({ where: { state: 'on' }, data: { state: 'paused', nextDueAt: null } });
+      const who = await person('rpnextpage');
+      const begun = await watch(who, 'Begun');
+      const [look] = (await claim(at(HOUR + MIN), begun)).runs;
+      expect(await checkRun(look.runId, look.attempt, at(HOUR + 2 * MIN), 'universe')).toEqual({ ok: true });
+      await step(who, look.runId, at(HOUR + 2 * MIN));
+      // It was put down for room, and is due again: it is taken back as the same run
+      await prisma.brickItemRun.update({ where: { id: look.runId }, data: { state: 'dropped', error: 'There was no room in the usage for goals and tasks', finishedAt: at(2 * HOUR), leaseUntil: at(HOUR + 10 * MIN) } });
+      await prisma.brickItem.update({ where: { id: begun }, data: { nextDueAt: at(10 * HOUR) } });
+      // Another look is on its way (three places held), and four steps are counted: the share of nine has room for one more, not for three
+      const other = await watch(who, 'Other');
+      expect((await claim(at(2 * HOUR + MIN), other)).runs).toHaveLength(1);
+      await used(who, 4, 'task', 2 * HOUR + MIN);
+      const fresh = await watch(who, 'Fresh');
+      await prisma.brickItem.update({ where: { id: fresh }, data: { nextDueAt: at(2 * HOUR) } });
+      await prisma.brickItem.update({ where: { id: begun }, data: { nextDueAt: at(2 * HOUR + SEC), heldSince: null } });
+      // One place in the batch: the new look is on the first page, the begun one on the next
+      const work = await claimWork(at(2 * HOUR + 2 * MIN), 1);
+      expect(work.runs).toEqual([expect.objectContaining({ itemId: begun, runId: look.runId, attempt: 2 })]);
     });
 
     it('counts the steps of a look tried again in the new window', async () => {

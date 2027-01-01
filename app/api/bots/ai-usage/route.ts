@@ -19,7 +19,8 @@ import { lockReplies, readReplyId, readReportId, sentReportKey } from '@/lib/rep
  * Auth: Service token only
  * A report with a `reportId` of its own, and work between Bricks, is "tracked" only once its row and its copy in the books are saved (else
  * 503, and the bot server sends it again). With a `reportId`, a look-up that failed is a report that failed too: nothing is written down as a
- * guess when the same report can come again. A report with neither, from an older bot server, stays non-blocking.
+ * guess when the same report can come again, and a reply's row is written only under its lock. A report with neither, from an older bot
+ * server, stays non-blocking.
  */
 export async function POST(request: NextRequest) {
   let workCall = false;
@@ -123,9 +124,11 @@ export async function POST(request: NextRequest) {
       if (task && !work) {
         try {
           const run = typeof sentRunId === 'string' && sentRunId
-            ? await prisma.brickItemRun.findFirst({ where: { id: sentRunId.slice(0, 36), item: { botId } }, select: { countedAt: true, item: { select: { ownerId: true } } } })
+            ? await prisma.brickItemRun.findFirst({ where: { id: sentRunId.slice(0, 36), item: { botId } }, select: { countedAt: true, attempts: true, item: { select: { ownerId: true } } } })
             : null;
-          countedAt = run?.countedAt ?? null;
+          // A step's id begins with its try. One of an earlier try counts by its own time, not in the window the latest was let in
+          const stepTry = typeof clientEventId === 'string' ? /^(\d+)\./.exec(clientEventId)?.[1] : undefined;
+          countedAt = run && !(stepTry && Number(stepTry) < run.attempts) ? run.countedAt : null;
           const ownerId = run?.item.ownerId ?? (await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true } }))?.ownerId;
           if (ownerId) person = { personId: ownerId, guest: false };
         } catch (err) {
@@ -203,6 +206,7 @@ export async function POST(request: NextRequest) {
         try {
           placeHeld = await prisma.replyPlace.findUnique({ where: placeName, select: { personKey: true, guest: true } });
         } catch (err) {
+          if (reportId) throw err;
           console.error('Error looking up the place of a reply:', err);
         }
       }
@@ -250,13 +254,13 @@ export async function POST(request: NextRequest) {
           try {
             return await locked(false);
           } catch (err) {
+            // One that comes again waits for the lock: without it, two calls of one reply could each be counted as its first
+            if (reportId) throw err;
             console.error('Could not write a reply row together with its place, writing them one by one:', err);
           }
           try {
             return await write(prisma as unknown as Prisma.TransactionClient);
           } catch (err) {
-            // The row alone would lose when the reply was asked and whether it was counted already. One that comes again is not written so
-            if (reportId) throw err;
             console.error('Could not write a reply row with when it was asked, writing the row alone:', err);
           }
         }

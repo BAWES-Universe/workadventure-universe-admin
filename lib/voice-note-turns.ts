@@ -329,17 +329,22 @@ export async function reserveVoiceNote(
     // A note is never dated before a window it was just checked in: one asked a moment later may have begun it first
     const askedAt = slots.reduce((at, slot) => (slot.since > at ? slot.since : at), now);
     if (first) await lockReplies(tx, personKey, slots.some((slot) => slot.pending.guestsOnly) ? botId : null);
+    const refused = (slot: ReplySlot) => ({ allowed: false as const, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who, ...(slot.team ? { team: true, ...(slot.ownKey ? { ownKey: true } : {}) } : {}) });
+    let onlyOnTheWay: ReplySlot | null = null;
     for (const slot of slots) {
       // The notes and typed replies on their way are read first, then the replies used: one answered in between is then counted twice at
       // worst (as on its way and as used), never missed
       const onTheWay = (await notesOnTheWay(tx, slot, now, slot.since)) + (await placesOnTheWay(tx, slot.pending, slot.since, now));
       const used = await tx.botsAiUsage.count({ where: slot.usage });
-      if (used + onTheWay >= slot.limit) {
+      if (used >= slot.limit) {
         await tx.botReplyLimitHit.createMany({ data: [slot.hit], skipDuplicates: true });
         outOfReplies = slot.personId;
-        return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who, ...(slot.team ? { team: true, ...(slot.ownKey ? { ownKey: true } : {}) } : {}) } };
+        return { ok: false, reason: 'reply-limit', allowance: refused(slot) };
       }
+      if (used + onTheWay >= slot.limit) onlyOnTheWay ??= slot;
     }
+    // Someone who may still get this reply has not run out, so nothing is written down
+    if (onlyOnTheWay) return { ok: false, reason: 'reply-limit', allowance: { ...refused(onlyOnTheWay), waiting: true } };
 
     const counted = { released: false };
     const sum = async (where: Prisma.VoiceNoteTurnWhereInput) => (await tx.voiceNoteTurn.aggregate({ _sum: { seconds: true }, where: { ...counted, ...where } }))._sum.seconds ?? 0;

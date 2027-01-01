@@ -76,7 +76,7 @@ describe('a model call a goal or task made', () => {
     runs.findFirst.mockResolvedValue({ item: { ownerId: 'user-before' } });
     await track({ channel: 'task', runId: 'run-1' });
     await settle();
-    expect(runs.findFirst).toHaveBeenCalledWith({ where: { id: 'run-1', item: { botId: 'b1' } }, select: { countedAt: true, item: { select: { ownerId: true } } } });
+    expect(runs.findFirst).toHaveBeenCalledWith({ where: { id: 'run-1', item: { botId: 'b1' } }, select: { countedAt: true, attempts: true, item: { select: { ownerId: true } } } });
     expect(saved()).toMatchObject({ talkedPersonId: 'user-before' });
   });
 

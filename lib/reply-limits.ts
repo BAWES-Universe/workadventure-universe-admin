@@ -294,7 +294,9 @@ async function holdPlace(
     await lockReplies(tx, personKey, checks.some((check) => check.pending.guestsOnly) ? botId : null);
     const name = { botId, replyId };
     const place = await tx.replyPlace.findUnique({ where: { botId_replyId: name } });
-    if (place && place.personKey === personKey && isLive(place, now)) {
+    const own = place && place.personKey === personKey && isLive(place, now) ? place : null;
+    // One taken for the person's own key does not cover the reply on anything else: asked so, it is checked again below
+    if (own && (own.source !== 'own-key' || source === 'own-key')) {
       await tx.replyPlace.update({ where: { botId_replyId: name }, data: { renewedAt: now } });
       return null;
     }
@@ -304,8 +306,9 @@ async function holdPlace(
     const note = await tx.voiceNoteTurn.findFirst({ where: { scope: 'bot', botId, clientTurnId: replyId, personKey, released: false }, select: { createdAt: true } });
     // However late it is answered: a note that can no longer be answered never gets here
     const noteAskedAt = note?.createdAt ?? null;
-    // A typed reply is never dated before a window it was just checked in: a message asked a moment later may have begun it first
-    let typedAskedAt = now;
+    // A typed reply is never dated before a window it was just checked in: a message asked a moment later may have begun it first.
+    // One that holds a place already was asked when that says
+    let typedAskedAt = own?.askedAt ?? now;
     // A look that is going on is left out on purpose: a person's own message comes before a Brick's own work
     let onlyOnTheWay: { check: Check; resetsAt: Date; waiting: true } | null = null;
     for (const check of checks) {
