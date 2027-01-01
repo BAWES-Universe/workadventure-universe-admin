@@ -18,6 +18,8 @@ export type ItemGroup = 'progress' | 'scheduled' | 'done';
 export interface ScreenItem extends ItemView {
   brickName: string;
   group: ItemGroup;
+  /** Its Brick has a computer now, so the owner can be asked whether this goal or task may use it. */
+  computerAvailable: boolean;
   /** While a goal waits for its owner's answer: what it found when it asked, as said in their chat. Null until the question went out. */
   asked: string | null;
   /** Which question is open: the run that asks it, as its chat message names it. An answer sends it back. Null when none is open. */
@@ -36,17 +38,17 @@ export async function itemsForScreen(ownerId: string, brickId?: string): Promise
   const rows = await prisma.brickItem.findMany({
     // Going over chats at night is shown on the Brick's page on its own (lib/overnight.ts), not among goals and tasks
     where: { ownerId, ...(brickId ? { botId: brickId } : {}), kind: { not: 'dream' }, state: { not: 'deleted' }, bot: { roomId: null, deletedAt: null } },
-    include: { bot: { select: { name: true } } },
+    include: { bot: { select: { name: true, computer: { select: { enabled: true } } } } },
     orderBy: [{ nextDueAt: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }, { id: 'asc' }],
   });
-  const views = rows.map((row) => ({ view: viewOf(row), brickName: row.bot.name }));
+  const views = rows.map((row) => ({ view: viewOf(row), brickName: row.bot.name, computerAvailable: !!row.bot.computer?.enabled }));
   const askedBy = await askedOf(rows);
   const askRuns = new Map(rows.map((row) => [row.id, row.askKind ? row.askRunId : null]));
   const checks = new Map<string, ItemView[]>();
   for (const { view } of views) if (view.parentId) checks.set(view.parentId, [...(checks.get(view.parentId) ?? []), view]);
   return views
     .filter(({ view }) => !view.parentId)
-    .map(({ view, brickName }) => ({ ...view, brickName, group: groupOf(view), asked: askedBy.get(view.id) ?? null, askRun: askRuns.get(view.id) ?? null, checks: checks.get(view.id) ?? [] }));
+    .map(({ view, brickName, computerAvailable }) => ({ ...view, brickName, computerAvailable, group: groupOf(view), asked: askedBy.get(view.id) ?? null, askRun: askRuns.get(view.id) ?? null, checks: checks.get(view.id) ?? [] }));
 }
 
 /** What each open question found, by item: the result of the run that asked it, once the question is out (`askToldAt`). */
@@ -79,6 +81,8 @@ export interface DidRun {
   error: string | null;
   late: boolean;
   fresh: boolean;
+  /** It waited while the owner had control of the computer. Said only when it did. */
+  waitedComputer?: true;
   /** The message this run sent in the Brick's chat, or the one that told the person it failed, so the run can be shown there. */
   eventId: string | null;
   /** The person was told in their chat that this run failed. */
@@ -129,6 +133,7 @@ export async function didByBrick(ownerId: string, brickId: string, before?: { at
       error: run.error,
       late: run.late,
       fresh: run.fresh,
+      ...(run.waitedComputer ? { waitedComputer: true as const } : {}),
       eventId: run.toldEventId ?? run.deliveredEventId,
       told: run.toldEventId !== null,
       manual: run.manual,
@@ -158,4 +163,27 @@ export async function readFromScreen(ownerId: string, brickId: string, itemId: s
   const owner = await prisma.user.findUnique({ where: { id: ownerId }, select: { uuid: true } });
   if (!owner) return { ok: false as const, status: 404 as const, error: 'Brick not found' };
   return readItem(brickId, itemId, owner.uuid);
+}
+
+/**
+ * The owner's own yes (or no) to one goal or task using the computer. Only their tap sets it: it is not a change the Brick can make from
+ * chat. A yes is for the item as they were shown it (`revision`): one that changed meanwhile is refused, to be read again. A no always
+ * holds. Saying yes to a goal covers the checks it set for itself; so does taking it back.
+ */
+export async function allowComputerFromScreen(ownerId: string, brickId: string, itemId: string, allowed: boolean, revision?: number): Promise<{ ok: true; item: ItemView } | Refused> {
+  const item = await prisma.brickItem.findFirst({ where: { id: itemId, ownerId, botId: brickId, state: { not: 'deleted' }, kind: { not: 'reminder' } } });
+  if (!item) return { ok: false, status: 404, error: 'Not found' };
+  const data = { computer: allowed, ...(allowed ? {} : { computerWaitSince: null }) };
+  const changed = { ok: false as const, status: 409 as const, error: 'This changed since you saw it' };
+  if (allowed && revision === undefined) return changed;
+  return prisma.$transaction(async (tx) => {
+    // The lock a new item is made under: a check being made copies its goal's answer, so it is made wholly before or after this one
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${ownerId}`}))`;
+    // The item first: a change to it holds its row, so the yes is checked against what that change saved
+    const moved = await tx.brickItem.updateMany({ where: { id: item.id, ownerId, ...(allowed ? { revision } : {}) }, data });
+    if (moved.count === 0) return changed;
+    await tx.brickItem.updateMany({ where: { parentId: item.id, ownerId, kind: { not: 'reminder' } }, data });
+    // The row as it now stands: an edit saved while this waited for the lock is in the answer
+    return { ok: true as const, item: viewOf(await tx.brickItem.findUniqueOrThrow({ where: { id: item.id } })) };
+  });
 }

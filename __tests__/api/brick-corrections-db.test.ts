@@ -124,6 +124,23 @@ run('how a Brick’s owner likes things done (real database)', () => {
     expect(items.map((one) => one.text)).not.toContain('Wish number 0.');
   });
 
+  it('uses the stored account for a dated row, and the old name only for rows without one', async () => {
+    const updatedAt = new Date(Date.now() - 90 * 24 * 60 * 60_000);
+    const remove = () => cleanUp(new NextRequest('http://localhost/api/bots/memory/cleanup?olderThanDays=30', {
+      method: 'DELETE', headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+    }));
+    session.mockResolvedValue(null);
+    await prisma.brickCorrection.createMany({ data: ['sara', 'omar'].map((name) => ({
+      botId: brickId, ownerId: people[name].id, text: name, textHash: name, saidAt: updatedAt,
+    })) });
+    await prisma.botsMemory.create({ data: { botId: brickId, userUuid: people.sara.uuid, userId: people.omar.id, updatedAt } });
+    expect((await remove()).status).toBe(200);
+    expect(await prisma.brickCorrection.findMany({ where: { botId: brickId }, select: { ownerId: true } })).toEqual([{ ownerId: people.sara.id }]);
+    await prisma.botsMemory.create({ data: { botId: brickId, userUuid: people.sara.uuid, updatedAt } });
+    expect((await remove()).status).toBe(200);
+    expect(await prisma.brickCorrection.count({ where: { botId: brickId } })).toBe(0);
+  });
+
   it('goes with "Forget everything", with the memory clean-up, and with the Brick', async () => {
     await save('Keep answers short.');
     await forgetMyEverything(brickId, (await rememberingOf(people.sara.id))!);

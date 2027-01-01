@@ -111,8 +111,13 @@ export async function DELETE(request: NextRequest) {
             for (const { botId } of nights) await dropNightNotes(tx, botId, 'everyone');
           } else {
             for (const botId of botIds) {
-              const people = gone.filter((row) => row.bot_id === botId).flatMap((row) => (row.user_id ? [row.user_uuid, row.user_id] : [row.user_uuid]));
-              await tx.brickCorrection.deleteMany({ where: { botId, owner: { OR: [{ uuid: { in: people } }, { id: { in: people } }, { email: { in: people } }] } } });
+              const rows = gone.filter((row) => row.bot_id === botId);
+              const accounts = rows.flatMap((row) => row.user_id !== null ? [row.user_id] : []);
+              const legacy = rows.filter((row) => row.user_id === null).map((row) => row.user_uuid);
+              await tx.brickCorrection.deleteMany({
+                where: { botId, owner: { OR: [{ id: { in: accounts } }, { uuid: { in: legacy } }, { email: { in: legacy } }] } },
+              });
+              const people = rows.flatMap((row) => (row.user_id ? [row.user_uuid, row.user_id] : [row.user_uuid]));
               await dropNightNotes(tx, botId, people);
             }
           }
