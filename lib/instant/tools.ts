@@ -5,7 +5,7 @@ import { instantFundsAreWired } from '@/lib/instant/funds';
 import { instantPauseNow } from '@/lib/instant/recover';
 import { noteStopped } from '@/lib/stops/noticed';
 import { SCHEMA_TTL_MS, toolSchemas as schemas } from '@/lib/instant/schema-cache';
-import { getInstantLimits } from '@/lib/instant/state';
+import { getInstantLimits, getInstantPause } from '@/lib/instant/state';
 import { heldInstantTools } from '@/lib/instant/held';
 import { holdFor, instantAllowedArguments, instantAppOf, instantCatalog, missingInstantLimits, type InstantAppInfo } from '@/lib/instant/values';
 import { creditStanding } from '@/lib/credit-spend';
@@ -173,6 +173,8 @@ async function instantToolsWhere(wanted: (toolkit: string) => boolean): Promise<
   if ((await instantPauseNow()).paused) return { ready: false, reason: 'paused', tools: [] };
   const tools: OfferedTool[] = [];
   const priceHeld = await heldInstantTools();
+  // Reading a resting action's price may itself have stopped Instant (the price had gone up)
+  if ((await getInstantPause()).paused) return { ready: false, reason: 'paused', tools: [] };
   let held = false;
   for (const row of instantCatalog()) {
     const app = instantAppOf(row.toolkit);
