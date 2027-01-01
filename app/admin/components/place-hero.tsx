@@ -9,7 +9,7 @@ import type { ReactNode } from 'react';
 import { useContext } from 'react';
 import { ArrowDown, DoorOpen, Earth, LogIn, Plus, Star } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { timeAgo } from '@/lib/time-ago';
+import { timeAgo, visitTimeAr } from '@/lib/time-ago';
 import { cn } from '@/lib/utils';
 import { WorkAdventureContext } from '../workadventure-context';
 import type { Face, Here } from '../hooks/use-place-data';
@@ -17,6 +17,7 @@ import { botsText } from './live/live-now';
 import { WokaAvatar } from './profile-card';
 import { OrbitalIllustration } from './room-card';
 import { KIND_ICON } from './ds';
+import { useScrollRow } from './orbit/scroll-row';
 import styles from './place-hero.module.css';
 
 /** A room as a row: who is in it, when you or anyone was last there, and where the game goes. */
@@ -279,7 +280,11 @@ export function AddButton({ href, children }: { href: string; children: ReactNod
 }
 
 /** "You were here 3 days ago", "Last visit 2 hours ago", or nothing yet. */
-function lastLine(you?: string | null, latest?: string | null): string {
+function lastLine(you?: string | null, latest?: string | null, arabic = false): string {
+  if (arabic) {
+    if (you) return `كنت هنا ${visitTimeAr(new Date(you))}`;
+    return latest ? `آخر زيارة ${visitTimeAr(new Date(latest))}` : 'لا زيارات بعد';
+  }
   if (you) return `You were here ${timeAgo(new Date(you))}`;
   if (latest) return `Last visit ${timeAgo(new Date(latest))}`;
   return 'No visits yet';
@@ -362,34 +367,41 @@ export function WorldGroups({ worlds, canEdit }: { worlds: WorldGroupData[]; can
   );
 }
 
-export function AlsoIn({ rooms }: { rooms: RoomCardData[] }) {
+export function AlsoIn({ rooms, worldName }: { rooms: RoomCardData[]; worldName: string }) {
+  const title = { en: `Also in ${worldName}`, ar: `أيضًا في ${worldName}` };
+  const { arrows, rowProps, edges, arabic } = useScrollRow(title, rooms.map(room => room.id).join('|'));
+  const heading = arabic ? title.ar : title.en;
   return (
-    <div className={styles.siblings}>
-      {rooms.map((room) => (
-        <article key={room.id} className={styles.sib}>
-          <div className={styles.sibTop}>
-            <span className={styles.stars}><Star size={15} aria-hidden="true" />{room.favorites}</span>
-          </div>
-          <Link href={`/admin/rooms/${room.id}`} className={styles.sibName}><DoorOpen size={20} aria-hidden="true" />{room.name}</Link>
-          <p className={styles.sibDesc}>{room.description}</p>
-          <div className={styles.sibFoot}>
-            <p>
-              {lastLine(room.you, room.latest)}
-              {room.accesses !== null && (
-                <>
-                  <br />
-                  {room.accesses} {room.accesses === 1 ? 'access' : 'accesses'}{room.peak ? ` · busiest hour ${room.peak}` : ''}
-                </>
+    <section aria-label={heading} dir={arabic ? 'rtl' : undefined} className="min-w-0">
+      <SectionHead title={heading} count={rooms.length} action={arrows} />
+      <div {...rowProps} className={cn(styles.siblings, edges)}>
+        {rooms.map((room) => (
+          <article key={room.id} className={styles.sib}>
+            <div className={styles.sibTop}>
+              <span className={styles.stars}><Star size={15} aria-hidden="true" />{room.favorites}</span>
+            </div>
+            <Link href={`/admin/rooms/${room.id}`} className={styles.sibName}><DoorOpen size={20} aria-hidden="true" />{room.name}</Link>
+            <p className={styles.sibDesc}>{room.description}</p>
+            <div className={styles.sibFoot}>
+              <p>
+                {lastLine(room.you, room.latest, arabic)}
+                {room.accesses !== null && (
+                  <>
+                    <br />
+                    {room.accesses} {arabic ? 'زيارة' : room.accesses === 1 ? 'access' : 'accesses'}
+                    {room.peak && (arabic ? ` · ساعة الذروة ${room.peak}` : ` · busiest hour ${room.peak}`)}
+                  </>
+                )}
+              </p>
+              {room.here.youAreHere ? (
+                <span className={styles.youHere}>{arabic ? 'أنت هنا' : 'You’re here'}</span>
+              ) : (
+                <VisitButton label={arabic ? 'زيارة' : 'Visit'} playPath={room.playPath} roomId={room.id} name={room.name} />
               )}
-            </p>
-            {room.here.youAreHere ? (
-              <span className={styles.youHere}>You’re here</span>
-            ) : (
-              <VisitButton playPath={room.playPath} roomId={room.id} name={room.name} />
-            )}
-          </div>
-        </article>
-      ))}
-    </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
   );
 }

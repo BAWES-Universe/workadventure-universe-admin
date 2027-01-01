@@ -2,7 +2,7 @@
  * A face's highest role is found by its tag exactly as the role's key is stored: keys from tags typed before roles keep
  * their capitals (VIP), and the tags on world rows are written from those keys.
  */
-import { topUniverseRole } from '@/app/admin/components/members-row';
+import { topRole, topUniverseRole } from '@/app/admin/components/members-row';
 import type { UniverseRole } from '@/app/admin/components/universe-people';
 
 const role = (key: string, position: number) => ({ id: key, key, name: key, color: '#fff', position, people: 0 }) as unknown as UniverseRole;
@@ -19,5 +19,20 @@ describe('topUniverseRole', () => {
 
   it('is null when no tag is a role of the universe', () => {
     expect(topUniverseRole({ tags: ['ghost'] }, byKey)).toBeNull();
+  });
+});
+
+describe('the fallback pill before role details load', () => {
+  it.each([
+    [['vip', 'admin'], 'admin'],
+    [['admin', 'VIP', 'member'], 'admin'],
+    [['team', 'member', 'editor'], 'editor'],
+    [['VIP'], 'VIP'],
+    [[], 'member'],
+  ] as [string[], string][])('ranks known roles without changing the tags %j', (tags, expected) => {
+    const original = [...tags];
+    expect(topRole({ tags, isUniverseOwner: false })).toBe(expected);
+    expect(tags).toEqual(original);
+    expect(topRole({ tags, isUniverseOwner: true })).toBe('owner');
   });
 });

@@ -184,13 +184,23 @@ export function VisitLine({ you, latest, youWereLast }: { you?: string | null; l
 
 const ROLE_ORDER = ['owner', 'admin', 'editor', 'member'];
 
+export function roleNameAr(role: string) {
+  switch (role) {
+    case 'owner': return 'المالك';
+    case 'admin': return 'مشرف';
+    case 'editor': return 'محرر';
+    case 'member': return 'عضو';
+    default: return role;
+  }
+}
+
 /** Someone's role in a world or universe: one neutral style; owner carries the gold dot. */
-export function RolePill({ role }: { role: string }) {
+export function RolePill({ role, arabic = false }: { role: string; arabic?: boolean }) {
   const name = role.toLowerCase();
   return (
     <span className={styles.pill} data-role={name}>
       {name === 'owner' && <i className={styles.ownerDot} aria-hidden="true" />}
-      {name.charAt(0).toUpperCase() + name.slice(1)}
+      {arabic ? roleNameAr(role) : name.charAt(0).toUpperCase() + name.slice(1)}
     </span>
   );
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { localPeakHour } from '@/lib/analytics-peak';
-import { AlsoIn, Crumb, PlaceHero, SectionHead, StarButton, playPathOf, type RoomCardData } from '../../components/place-hero';
+import { AlsoIn, Crumb, PlaceHero, StarButton, playPathOf, type RoomCardData } from '../../components/place-hero';
 import { useEntitySummaries } from '../../hooks/use-entity-summaries';
 import { useHere } from '../../hooks/use-place-data';
 import RecentVisitors from '../../components/recent-visitors';
@@ -1023,10 +1023,7 @@ export function RoomDetailPage({ view = 'details' }: { view?: 'details' | 'visit
           )}
 
           {activeTab === 'details' && siblingCards.length > 0 && (
-            <section aria-labelledby="room-siblings">
-              <SectionHead title={`Also in ${room.world.name}`} count={siblingCards.length} />
-              <AlsoIn rooms={siblingCards} />
-            </section>
+            <AlsoIn rooms={siblingCards} worldName={room.world.name} />
           )}
 
           {activeTab === 'analytics' && (

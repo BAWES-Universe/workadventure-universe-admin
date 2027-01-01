@@ -561,7 +561,7 @@ describe('a role page', () => {
     expect(within(bots).getByText('Lets people, including guests, summon a Brick to them in its own room.')).toBeTruthy();
     expect(within(bots).getByText('Ask Bricks to create and edit in Apps')).toBeTruthy();
     expect(
-      within(bots).getByText("Ask a Brick to create or edit things in its connected Apps, like a Linear issue or a draft post. The Brick's settings decide whether it asks first."),
+      within(bots).getByText("Ask a Brick to create or edit things in its connected Apps. The Brick's settings decide whether it asks first."),
     ).toBeTruthy();
     expect(within(bots).getByText('Ask Bricks to delete and send in Apps')).toBeTruthy();
     expect(within(bots).getByText('Ask a Brick to delete things in its connected Apps, or send email and messages outside Universe.')).toBeTruthy();

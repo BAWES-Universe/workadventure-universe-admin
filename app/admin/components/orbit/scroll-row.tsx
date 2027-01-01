@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { Children, isValidElement, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, type LucideIcon } from 'lucide-react';
+import { useArabic } from '../../hooks/use-arabic';
 import styles from './scroll-row.module.css';
 
 /** How wide the fade is at the row's edge. The CSS gets it as --fade, so a card is always placed clear of it. */
@@ -32,6 +33,85 @@ export function stepTarget(cards: { left: number; right: number }[], scrollLeft:
   return target;
 }
 
+/** Share Orbit's controls with rows that already have their own header, layout and touch gestures. */
+export function useScrollRow<T extends HTMLElement = HTMLDivElement>(
+  label: string | { en: string; ar: string },
+  order: string,
+  enabled = true,
+) {
+  const row = useRef<T>(null);
+  const arabic = useArabic() && typeof label !== 'string';
+  const [more, setMore] = useState({ back: false, next: false });
+  // Where the row was last seen and the tap that is still moving it, if any.
+  const seen = useRef(0);
+  const moving = useRef<{ target: number; until: number } | null>(null);
+  const measure = useCallback(() => {
+    const el = row.current;
+    if (!el) return;
+    seen.current = Math.abs(el.scrollLeft);
+    const back = seen.current > 4;
+    const next = seen.current + el.clientWidth < el.scrollWidth - 4;
+    setMore((current) => (current.back === back && current.next === next ? current : { back, next }));
+  }, []);
+  useEffect(() => {
+    const el = row.current;
+    if (!el || !enabled) return;
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    for (const child of Array.from(el.children)) observer.observe(child);
+    return () => observer.disconnect();
+  }, [measure, order, enabled, arabic]);
+  // The cards changed their order (a room got busier) while the row sat at its start: the browser keeps the card it
+  // was snapped to in view, which pushes the new first card out of sight, so the row goes back to its start.
+  useLayoutEffect(() => {
+    const el = row.current;
+    moving.current = null;
+    if (el && seen.current <= 4 && Math.abs(el.scrollLeft) > 4) el.scrollLeft = 0;
+  }, [order]);
+  const go = (direction: 1 | -1) => {
+    const el = row.current;
+    if (!el) return;
+    const now = performance.now();
+    const from = moving.current && now < moving.current.until ? moving.current.target : Math.abs(el.scrollLeft);
+    // Measure from the reading edge. In an RTL scroller the browser reports negative offsets.
+    const rtl = getComputedStyle(el).direction === 'rtl';
+    const bounds = el.getBoundingClientRect();
+    const edge = (rtl ? bounds.right : bounds.left) - el.scrollLeft;
+    const cards = Array.from(el.children).map((child) => {
+      const box = child.getBoundingClientRect();
+      return rtl ? { left: edge - box.right, right: edge - box.left } : { left: box.left - edge, right: box.right - edge };
+    });
+    const target = stepTarget(cards, from, el.clientWidth, el.scrollWidth, direction);
+    moving.current = { target, until: now + MOVING_MS };
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    el.scrollTo({ left: rtl ? -target : target, behavior: still ? 'auto' : 'smooth' });
+  };
+  const name = typeof label === 'string' ? label : arabic ? label.ar : label.en;
+  const arrows = enabled && (more.back || more.next) ? (
+    <span className={styles.arrows} dir={arabic ? 'rtl' : undefined}>
+      <button type="button" className={styles.arrow} disabled={!more.back} aria-label={arabic ? `السابق: ${name}` : `Back: ${name}`} onClick={() => go(-1)}>
+        <ChevronLeft aria-hidden="true" />
+      </button>
+      <button type="button" className={styles.arrow} disabled={!more.next} aria-label={arabic ? `المزيد: ${name}` : `More: ${name}`} onClick={() => go(1)}>
+        <ChevronRight aria-hidden="true" />
+      </button>
+    </span>
+  ) : null;
+  const stopMoving = () => { moving.current = null; };
+  const rowProps = {
+    ref: row,
+    style: { '--fade': `${FADE}px` } as CSSProperties,
+    'data-back': more.back,
+    'data-next': more.next,
+    onScroll: measure,
+    onWheel: stopMoving,
+    onPointerDown: stopMoving,
+  };
+  return { arrows, rowProps, edges: styles.edges, arabic };
+}
+
 /**
  * A section of Orbit whose items scroll sideways: its title and count, one action, and the row. The row fades on the
  * side that has more; with a mouse there is nothing to swipe, so ‹ › sit by the action. Both hide when it all fits.
@@ -59,55 +139,13 @@ export function ScrollSection({
   testId?: string;
   children?: ReactNode;
 }) {
-  const row = useRef<HTMLDivElement>(null);
-  const [more, setMore] = useState({ back: false, next: false });
-  // Where the row was last seen and the tap that is still moving it, if any.
-  const seen = useRef(0);
-  const moving = useRef<{ target: number; until: number } | null>(null);
-  const measure = useCallback(() => {
-    const el = row.current;
-    if (!el) return;
-    seen.current = el.scrollLeft;
-    const back = el.scrollLeft > 4;
-    const next = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
-    setMore((current) => (current.back === back && current.next === next ? current : { back, next }));
-  }, []);
-  useEffect(() => {
-    const el = row.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    for (const child of Array.from(el.children)) observer.observe(child);
-    return () => observer.disconnect();
-  }, [measure, children, empty]);
-  // The cards changed their order (a room got busier) while the row sat at its start: the browser keeps the card it
-  // was snapped to in view, which pushes the new first card out of sight, so the row goes back to its start.
   const order = Children.toArray(children)
     .map((child) => (isValidElement(child) ? String(child.key) : ''))
     .join('|');
-  useLayoutEffect(() => {
-    const el = row.current;
-    if (el && seen.current <= 4 && el.scrollLeft > 4) el.scrollLeft = 0;
-  }, [order]);
-  const go = (direction: 1 | -1) => {
-    const el = row.current;
-    if (!el) return;
-    const now = performance.now();
-    const from = moving.current && now < moving.current.until ? moving.current.target : el.scrollLeft;
-    const edge = el.getBoundingClientRect().left - el.scrollLeft;
-    const cards = Array.from(el.children).map((child) => {
-      const box = child.getBoundingClientRect();
-      return { left: box.left - edge, right: box.right - edge };
-    });
-    const target = stepTarget(cards, from, el.clientWidth, el.scrollWidth, direction);
-    moving.current = { target, until: now + MOVING_MS };
-    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    el.scrollTo({ left: target, behavior: still ? 'auto' : 'smooth' });
-  };
+  const { arrows, rowProps, edges } = useScrollRow(label, order, !empty);
   const Icon = action?.icon;
   return (
-    <section className={`${styles.section} ${className ?? ''}`} style={{ '--fade': `${FADE}px` } as CSSProperties} aria-labelledby={id} data-testid={testId}>
+    <section className={`${styles.section} ${className ?? ''}`} aria-labelledby={id} data-testid={testId}>
       <div className={styles.head}>
         <h2 id={id} className="orbit-display">
           {title}
@@ -120,20 +158,11 @@ export function ScrollSection({
               {action.label}
             </Link>
           )}
-          {!empty && (more.back || more.next) && (
-            <span className={styles.arrows}>
-              <button type="button" className={styles.arrow} disabled={!more.back} aria-label={`Back: ${label}`} onClick={() => go(-1)}>
-                <ChevronLeft aria-hidden="true" />
-              </button>
-              <button type="button" className={styles.arrow} disabled={!more.next} aria-label={`More: ${label}`} onClick={() => go(1)}>
-                <ChevronRight aria-hidden="true" />
-              </button>
-            </span>
-          )}
+          {arrows}
         </span>
       </div>
       {empty ?? (
-        <div ref={row} className={styles.row} data-back={more.back} data-next={more.next} onScroll={measure} onWheel={() => (moving.current = null)} onPointerDown={() => (moving.current = null)}>
+        <div {...rowProps} className={`${styles.row} ${edges}`}>
           {children}
         </div>
       )}

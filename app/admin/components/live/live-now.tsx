@@ -11,6 +11,7 @@ import { Context, NameGlyph, Place, SectionHeader } from '../ds';
 import { PersonSheet } from '../person-sheet';
 import { WokaAvatar } from '../profile-card';
 import { DoorEnterIcon } from './door-enter-icon';
+import { useScrollRow } from '../orbit/scroll-row';
 import styles from './live.module.css';
 
 /**
@@ -82,7 +83,7 @@ function VisitButton({
   );
 }
 
-function PlaceCard({ place, friendsOnly = false }: { place: LivePlace; friendsOnly?: boolean }) {
+function PlaceCard({ place, friendsOnly = false, rtl }: { place: LivePlace; friendsOnly?: boolean; rtl: boolean }) {
   const faces = place.people.slice(0, FACES);
   // Friends view: the faces are your friends, so the rest of the room isn't counted as "more" of them.
   const more = friendsOnly ? Math.max(0, place.people.length - faces.length) : place.count - faces.length;
@@ -102,7 +103,7 @@ function PlaceCard({ place, friendsOnly = false }: { place: LivePlace; friendsOn
         </div>
         <span className={styles.count}>
           <Dot status="online" />
-          {place.count} here
+          {place.count} {rtl ? 'هنا' : 'here'}
         </span>
       </div>
       <div className={styles.placeBottom}>
@@ -118,9 +119,9 @@ function PlaceCard({ place, friendsOnly = false }: { place: LivePlace; friendsOn
           </span>
         )}
         {place.here ? (
-          <span className={styles.youHere}>You’re here</span>
+          <span className={styles.youHere}>{rtl ? 'أنت هنا' : 'You’re here'}</span>
         ) : (
-          <VisitButton place={place} label="Visit" className={styles.action} />
+          <VisitButton place={place} label={rtl ? 'زيارة' : 'Visit'} className={styles.action} />
         )}
       </div>
     </article>
@@ -155,10 +156,12 @@ function PersonRow({ person, hereRoomId, onOpen }: { person: Person; hereRoomId:
 }
 
 function Chips({
+  rtl,
   universes,
   value,
   onChange,
 }: {
+  rtl: boolean;
   universes: { id: string; name: string }[];
   value: string;
   onChange: (value: string) => void;
@@ -166,7 +169,7 @@ function Chips({
   return (
     <div className={styles.chips} role="group" aria-label="Show">
       <button type="button" className={styles.chip} aria-pressed={value === EVERYWHERE} onClick={() => onChange(EVERYWHERE)}>
-        Everywhere
+        {rtl ? 'كل الأماكن' : 'Everywhere'}
       </button>
       {universes.map((universe) => (
         <button
@@ -180,7 +183,7 @@ function Chips({
         </button>
       ))}
       <button type="button" className={styles.chip} aria-pressed={value === FRIENDS} onClick={() => onChange(FRIENDS)}>
-        Friends
+        {rtl ? 'الأصدقاء' : 'Friends'}
       </button>
     </div>
   );
@@ -283,27 +286,39 @@ export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }
   const hereRoomId = here?.roomId ?? null;
   const empty = view.places.length === 0;
 
-  if (empty && layout === 'home-inline') return null;
-
   const limit = layout === 'all' ? Infinity : layout === 'home-inline' ? 5 : 4;
   const peopleLimit = layout === 'all' ? Infinity : layout === 'home-column' ? 3 : 4;
-  const seeAll = layout === 'all' ? null : { href: '/admin/live', label: 'See all' };
+  const scroll = useScrollRow(
+    { en: 'live now', ar: 'مباشر الآن' },
+    places.slice(0, limit).map(place => place.roomId).join('|'),
+    layout === 'space' && places.length > 0,
+  );
+  if (empty && layout === 'home-inline') return null;
+
+  const rtl = layout === 'space' && scroll.arabic;
+  const seeAll = layout === 'all' ? null : { href: '/admin/live', label: rtl ? 'عرض الكل' : 'See all' };
 
   const placesSection = (
-    <section className={styles.section} aria-labelledby={`live-${layout}-heading`} data-testid="live-now">
-      <SectionHeader id={`live-${layout}-heading`} title="Live now" count={total} action={seeAll} />
-      {!empty && <Chips universes={universes} value={active} onChange={setPicked} />}
+    <section className={styles.section} dir={rtl ? 'rtl' : undefined} aria-labelledby={`live-${layout}-heading`} data-testid="live-now">
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <SectionHeader id={`live-${layout}-heading`} title={rtl ? 'مباشر الآن' : 'Live now'} count={total} action={seeAll} />
+        </div>
+        {scroll.arrows}
+      </div>
+      {!empty && <Chips rtl={rtl} universes={universes} value={active} onChange={setPicked} />}
       {empty ? (
         <p className={styles.empty}>Nobody is in a room you can enter right now. When people come in, they show up here.</p>
       ) : active === FRIENDS && places.length === 0 ? (
         <p className={styles.empty}>None of your friends are in a room you can enter right now. When one comes in, they show up here.</p>
       ) : (
         <div
-          className={layout === 'all' ? styles.placesGrid : layout === 'home-column' ? styles.places : styles.placesScroll}
+          {...(layout === 'space' && scroll.rowProps)}
+          className={layout === 'all' ? styles.placesGrid : layout === 'home-column' ? styles.places : cn(styles.placesScroll, layout === 'space' && scroll.edges)}
           data-wide-grid={layout === 'space' || undefined}
         >
           {places.slice(0, limit).map((place) => (
-            <PlaceCard key={place.roomId} place={place} friendsOnly={active === FRIENDS} />
+            <PlaceCard rtl={rtl} key={place.roomId} place={place} friendsOnly={active === FRIENDS} />
           ))}
         </div>
       )}
