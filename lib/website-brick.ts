@@ -35,8 +35,8 @@ export class WebsiteError extends Error {
 
 export type WebsitePayer = 'universe-ai' | 'own-key';
 
-/** The starting values of a website that has no row yet. Both numbers are cited in universe-ux #105 and the owner changes them. */
-export const WEBSITE_STARTS = { perVisitorReplies: 20, perVisitorSeconds: 240, keepMonths: 12 } as const;
+/** Only retention has a starting value. The owner supplies both reply limits. */
+export const WEBSITE_STARTS = { keepMonths: 12 } as const;
 
 // Technical bounds on what one request may carry, never a usage limit. The origins go into one response header: servers
 // commonly refuse a header line past 8 KB (nginx large_client_header_buffers)
@@ -310,6 +310,11 @@ export async function saveWebsite(botId: string, ownerId: string, change: Websit
   if ((change.payer !== undefined || totalChanged) && (change.payer ?? current?.payer) && (replies === null || hours === null)) {
     throw new WebsiteError('Say how many replies all visitors may get together.', 400, 'total_needed');
   }
+  const perReplies = change.perVisitorReplies ?? current?.perVisitorReplies;
+  const perSeconds = change.perVisitorSeconds ?? current?.perVisitorSeconds;
+  if ((change.payer ?? current?.payer) || change.perVisitorReplies !== undefined || change.perVisitorSeconds !== undefined) {
+    if (!perReplies || !perSeconds) throw new WebsiteError('Set both the replies per visitor and the seconds.', 400, 'visitor_needed');
+  }
   const spaceChanged = change.fileMbPerVisitor !== undefined || change.fileMbTotal !== undefined;
   if (change.fileMbPerVisitor !== undefined) data.fileMbPerVisitor = change.fileMbPerVisitor;
   if (change.fileMbTotal !== undefined) data.fileMbTotal = change.fileMbTotal;
@@ -352,7 +357,7 @@ export async function websiteProblem(website: WebsiteBrick, brick: { enabled: bo
   if (!brick.enabled || brick.deletedAt || !brick.ownerId) return 'off';
   if (website.sites.length === 0) return 'no-sites';
   if (website.payer !== 'universe-ai' && website.payer !== 'own-key') return 'no-payer';
-  if (!website.totalReplies || !website.totalHours) return 'no-total';
+  if (!website.perVisitorReplies || !website.perVisitorSeconds || !website.totalReplies || !website.totalHours) return 'no-total';
   if (website.payer === 'own-key' && !(await ownKeys(brick.ownerId)).some((key) => key.id === website.keyId)) return 'no-key';
   return null;
 }
@@ -366,7 +371,7 @@ export async function ownerOutOfReplies(ownerId: string, now: Date = new Date())
 /** What the Website page and the two rows on the Brick page are drawn from. */
 export async function websiteView(botId: string, ownerId: string, orbit: string, now: Date = new Date()) {
   const bot = await ownedBrick(botId, ownerId);
-  if (!bot) throw new WebsiteError('Bot not found', 404);
+  if (!bot) throw new WebsiteError('Brick not found', 404);
   const website = await prisma.websiteBrick.findUnique({ where: { botId } });
   const keys = await ownKeys(ownerId);
   const checks = website ? checksOf(website.siteChecks) : {};
@@ -394,8 +399,8 @@ export async function websiteView(botId: string, ownerId: string, orbit: string,
     payer: (website?.payer ?? null) as WebsitePayer | null,
     keyId: website?.keyId ?? null,
     keys,
-    perVisitorReplies: website?.perVisitorReplies ?? WEBSITE_STARTS.perVisitorReplies,
-    perVisitorSeconds: website?.perVisitorSeconds ?? WEBSITE_STARTS.perVisitorSeconds,
+    perVisitorReplies: website?.perVisitorReplies ?? null,
+    perVisitorSeconds: website?.perVisitorSeconds ?? null,
     totalReplies: website?.totalReplies ?? null,
     totalHours: website?.totalHours ?? null,
     fileMbPerVisitor: website?.fileMbPerVisitor ?? null,
@@ -434,7 +439,7 @@ function olderThan(cursor: string | undefined): Prisma.WebsiteVisitorWhereInput 
 
 /** The visitors' chats, newest first. `before` is the `next` of the page before. */
 export async function listChats(botId: string, ownerId: string, before?: string) {
-  if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Bot not found', 404);
+  if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Brick not found', 404);
   const rows = await prisma.websiteVisitor.findMany({
     where: { botId, AND: [WITH_WORDS, olderThan(before)] },
     orderBy: [{ lastAt: 'desc' }, { id: 'desc' }],
@@ -462,7 +467,7 @@ export async function listChats(botId: string, ownerId: string, before?: string)
 }
 
 async function visitorOf(botId: string, ownerId: string, visitorId: string) {
-  if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Bot not found', 404);
+  if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Brick not found', 404);
   const visitor = await prisma.websiteVisitor.findUnique({
     where: { id: visitorId },
     include: {
@@ -500,7 +505,7 @@ export async function carryOn(botId: string, ownerId: string, visitorId: string,
 
 /** "Ask for more" for the Universe AI replies the website ran out of. It is a request only: no debt and no grant. */
 export async function askForReplies(botId: string, ownerId: string, lang: string) {
-  if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Bot not found', 404);
+  if (!(await ownedBrick(botId, ownerId))) throw new WebsiteError('Brick not found', 404);
   if (!(await prisma.websiteBrick.findUnique({ where: { botId }, select: { botId: true } }))) throw new WebsiteError('Set up the website first.', 409);
   // Where the news goes once it is answered is kept in the same write as the ask, so an admin who answers at once is not missed
   const result = await requestExtraUsage(ownerId, 'replies', botId, (tx, requestId) =>

@@ -227,7 +227,7 @@
   function stored(name) {
     try {
       return window.localStorage.getItem(name);
-    } catch (e) {
+    } catch {
       return memory[name] || null;
     }
   }
@@ -237,7 +237,7 @@
     try {
       if (value === null) window.localStorage.removeItem(name);
       else window.localStorage.setItem(name, value);
-    } catch (e) {
+    } catch {
       // Storage blocked: the chat lasts as long as the page
     }
   }
@@ -424,7 +424,7 @@
     var payload;
     try {
       payload = JSON.parse(waiting);
-    } catch (e) {
+    } catch {
       store(pendingKey, null);
       state.overlay = null;
       return false;
@@ -1242,7 +1242,7 @@
         if (caret) {
           try {
             again.setSelectionRange(caret[0], caret[1]);
-          } catch (e) {
+          } catch {
             // An email field has no caret to set
           }
         }

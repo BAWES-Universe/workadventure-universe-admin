@@ -168,7 +168,7 @@ run('a Brick on its owner’s website, in a real database', () => {
     await prisma.meterRequest.deleteMany({ where: { personId: sara.id } });
     await prisma.user.update({ where: { id: sara.id }, data: { matrixChatId: `@sara-${tag}:example.test` } });
     await prisma.bot.update({ where: { id: brickId }, data: { enabled: true, chatInstructions: 'PRIVATE: my own instructions' } });
-    siteKey = (await saveWebsite(brickId, sara.id, { sites: [SITE, `${HELP}/anything`], companyName: 'Lumen Tutors', instructions: 'Lessons are on weekdays.', payer: 'universe-ai', totalReplies: 1000, totalHours: 24 })).siteKey;
+    siteKey = (await saveWebsite(brickId, sara.id, { sites: [SITE, `${HELP}/anything`], companyName: 'Lumen Tutors', instructions: 'Lessons are on weekdays.', payer: 'universe-ai', perVisitorReplies: 20, perVisitorSeconds: 240, totalReplies: 1000, totalHours: 24 })).siteKey;
     as(sara);
   });
 
@@ -177,12 +177,17 @@ run('a Brick on its owner’s website, in a real database', () => {
     const made = await saveWebsite(brickId, sara.id, { sites: [SITE] });
     expect(made.payer).toBeNull();
     expect(made.siteKey).toMatch(/^pub_/);
-    expect(made).toMatchObject({ filesOn: false, perVisitorReplies: 20, perVisitorSeconds: 240, keepMonths: 12, totalReplies: null, totalHours: null });
+    expect(made).toMatchObject({ filesOn: false, perVisitorReplies: null, perVisitorSeconds: null, keepMonths: 12, totalReplies: null, totalHours: null });
     expect((await websiteView(brickId, sara.id, 'https://universe.example')).problem).toBe('no-payer');
     expect(await publicConfig(made.siteKey, SITE)).toBeNull();
     await expect(startVisitor({ siteKey: made.siteKey, site: SITE, lang: 'en', ip: '203.0.113.1' })).rejects.toMatchObject({ status: 404 });
     await expect(saveWebsite(brickId, sara.id, { payer: 'universe-ai' })).rejects.toMatchObject({ code: 'total_needed' });
-    await saveWebsite(brickId, sara.id, { payer: 'universe-ai', totalReplies: 100, totalHours: 24 });
+    await expect(saveWebsite(brickId, sara.id, { payer: 'universe-ai', totalReplies: 100, totalHours: 24 })).rejects.toMatchObject({ code: 'visitor_needed' });
+    await expect(saveWebsite(brickId, sara.id, { perVisitorReplies: 2 })).rejects.toMatchObject({ code: 'visitor_needed' });
+    await expect(saveWebsite(brickId, sara.id, { perVisitorSeconds: 60 })).rejects.toMatchObject({ code: 'visitor_needed' });
+    await saveWebsite(brickId, sara.id, { perVisitorReplies: 2, perVisitorSeconds: 60, totalReplies: 100, totalHours: 24 });
+    expect(await publicConfig(made.siteKey, SITE)).toBeNull();
+    await saveWebsite(brickId, sara.id, { payer: 'universe-ai' });
     await expect(saveWebsite(brickId, sara.id, { totalReplies: null, totalHours: null })).rejects.toMatchObject({ code: 'total_needed' });
     expect(await publicConfig(made.siteKey, SITE)).toMatchObject({ name: 'Lumen', filesOn: false, keepMonths: 12 });
   });
@@ -923,6 +928,17 @@ run('a Brick on its owner’s website, in a real database', () => {
     expect(text.split('\n').filter((line) => /URGENT|refund|Verify/.test(line)).every((line) => line.startsWith('> '))).toBe(true);
   });
 
+  it('starts with both limits, payer, chat, and file settings empty, and keeps incomplete sites closed', async () => {
+    await prisma.websiteBrick.update({ where: { botId: brickId }, data: { perVisitorReplies: null, perVisitorSeconds: null } });
+    expect(await publicConfig(siteKey, SITE)).toBeNull();
+    expect((await websiteView(brickId, sara.id, 'https://universe.example')).problem).toBe('no-total');
+    await prisma.websiteBrick.deleteMany({ where: { botId: brickId } });
+    expect(await websiteView(brickId, sara.id, 'https://universe.example')).toMatchObject({
+      payer: null, keyId: null, perVisitorReplies: null, perVisitorSeconds: null, totalReplies: null, totalHours: null,
+      filesOn: false, fileMbPerVisitor: null, fileMbTotal: null, pages: [], notes: [], instructions: '',
+    });
+  });
+
   it('answers nobody on a site whose total was never set', async () => {
     await prisma.websiteBrick.update({ where: { botId: brickId }, data: { totalReplies: null, totalHours: null } });
     expect(await publicConfig(siteKey, SITE)).toBeNull();
@@ -931,7 +947,7 @@ run('a Brick on its owner’s website, in a real database', () => {
 
   it('sweeps the other websites when one fails', async () => {
     const second = (await createBrick({ ownerId: sara.id, name: 'Second' })).id;
-    await saveWebsite(second, sara.id, { sites: [SITE], payer: 'universe-ai', totalReplies: 10, totalHours: 1 });
+    await saveWebsite(second, sara.id, { sites: [SITE], payer: 'universe-ai', perVisitorReplies: 20, perVisitorSeconds: 240, totalReplies: 10, totalHours: 1 });
     const old = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000);
     for (const botId of [brickId, second]) {
       await prisma.websiteVisitor.create({ data: { botId, tokenHash: randomUUID(), site: SITE, ipHash: 'x', createdAt: old, lastAt: old } });

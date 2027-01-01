@@ -119,13 +119,19 @@ export const bucketFiles: VisitorFiles = {
 // The bubble
 // ---------------------------------------------------------------------------------------------------------------------
 
+type WithVisitorLimit = WebsiteBrick & { perVisitorReplies: number; perVisitorSeconds: number };
+
+function hasVisitorLimit(website: WebsiteBrick | null): website is WithVisitorLimit {
+  return !!website?.perVisitorReplies && !!website.perVisitorSeconds;
+}
+
 async function liveWebsite(siteKey: unknown) {
   if (typeof siteKey !== 'string' || !/^pub_[A-Za-z0-9_-]{8,32}$/.test(siteKey)) return null;
   const website = await prisma.websiteBrick.findUnique({
     where: { siteKey },
     include: { bot: { select: { id: true, name: true, enabled: true, deletedAt: true, ownerId: true, characterTextureId: true, aiProviderRef: true, aiModel: true, maxReplyTokens: true, maxSteps: true, owner: { select: { name: true, uuid: true, matrixChatId: true } } } } },
   });
-  if (!website || (await websiteProblem(website, website.bot))) return null;
+  if (!hasVisitorLimit(website) || (await websiteProblem(website, website.bot))) return null;
   return website;
 }
 
@@ -646,10 +652,10 @@ async function giveBack(reply: Pick<WebsiteReply, 'id' | 'botId' | 'visitorId' |
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`web:bot:${botId}`}))`);
     const website = await tx.websiteBrick.findUnique({ where: { botId }, select: { perVisitorReplies: true, perVisitorSeconds: true } });
-    const kept = website
+    const kept = website?.perVisitorSeconds
       ? await tx.websiteReply.count({ where: { botId, givenBack: true, createdAt: { gt: new Date(now.getTime() - website.perVisitorSeconds * 1000) }, OR: [{ visitorId }, { ipHash }] } })
       : 0;
-    if (website && kept < website.perVisitorReplies) {
+    if (website?.perVisitorReplies && website.perVisitorSeconds && kept < website.perVisitorReplies) {
       await tx.websiteReply.updateMany({ where: { id, finishedAt: null }, data: { failed: true, givenBack: true, finishedAt: now } });
       return;
     }
@@ -861,7 +867,7 @@ async function settleAgain(tx: Prisma.TransactionClient, originalId: string, aga
  * counted on its own against the same number, so a file that keeps failing cannot be sent without end.
  */
 async function recordAgain(
-  website: WebsiteBrick,
+  website: WithVisitorLimit,
   visitorId: string,
   input: z.infer<typeof handoffSchema> & { again: { requestId: string; fileId: string } },
   now: Date,
@@ -898,12 +904,12 @@ export async function askForPerson(input: z.infer<typeof handoffSchema>, now: Da
   if (before && before.visitorId !== visitor.id) throw new WebsiteError('That request belongs to another chat.', 409);
   if (before && before.state !== 'pending') return { state: before.state as 'received' | 'refused' };
   if (!before && input.again) {
-    if (!(await liveWebsite(input.key))) return { state: 'refused' };
+    if (!hasVisitorLimit(website) || !(await liveWebsite(input.key))) return { state: 'refused' };
     const recorded = await recordAgain(website, visitor.id, { ...input, again: input.again }, now);
     if (recorded !== 'recorded') return { state: recorded };
   } else if (!before) {
     // A request the team's side turns down: the website is off, or the owner has no chat to get it in
-    if (!(await liveWebsite(input.key))) return { state: 'refused' };
+    if (!hasVisitorLimit(website) || !(await liveWebsite(input.key))) return { state: 'refused' };
     const fileIds = (await filesOfVisitor(visitor.id, input.files)).map((file) => file.id);
     const taken = () => new WebsiteError('That request belongs to another chat.', 409);
     const ipHash = hashIp(input.ip);

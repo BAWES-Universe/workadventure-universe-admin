@@ -14,7 +14,7 @@ export async function OPTIONS(request: NextRequest) {
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   return asOwner(request, async (userId) => {
-    if (!(await ownedBrick(id, userId))) throw new WebsiteError('Bot not found', 404);
+    if (!(await ownedBrick(id, userId))) throw new WebsiteError('Brick not found', 404);
     const { site } = await parsed(request, z.object({ site: z.string().max(300) }).strict());
     return checkSite(id, site);
   });

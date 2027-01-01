@@ -1,5 +1,5 @@
 import { isTimeZone, readWorkweek } from './brick-item-time';
-import { HIDE_LOCATION_KEY, SHARE_PASSPORT_KEY, SHARE_ROOM_KEY, isAudience, isPeopleSettingKey, isValidPeopleSetting } from './people-settings';
+import { HIDE_LOCATION_KEY, NAME_ON_PAGES_KEY, SHARE_PASSPORT_KEY, SHARE_ROOM_KEY, isAudience, isPeopleSettingKey, isValidPeopleSetting } from './people-settings';
 
 /**
  * Per-user Orbit preferences. Only allowlisted keys can be read or written, and
@@ -11,7 +11,7 @@ export const PREFERENCE_VALUE_MAX_BYTES = 2048;
 /** Invitations dismissed on Orbit home, `{ ids }`: hidden there and left out of the count on the Orbit tab. */
 export const INVITATIONS_DISMISSED_KEY = 'guidance.dismissed.invitations';
 
-export { HIDE_LOCATION_KEY, SHARE_PASSPORT_KEY, SHARE_ROOM_KEY };
+export { HIDE_LOCATION_KEY, NAME_ON_PAGES_KEY, SHARE_PASSPORT_KEY, SHARE_ROOM_KEY };
 
 /** The language the person's game is in ("ar-SA"), sent by the game: what the Home page on their Brick's computer is written in. */
 export const LANGUAGE_KEY = 'language';
@@ -24,6 +24,7 @@ const FIXED_PREFERENCE_KEYS = new Set([
   HIDE_LOCATION_KEY,
   SHARE_ROOM_KEY,
   SHARE_PASSPORT_KEY,
+  NAME_ON_PAGES_KEY,
   // The zone the person's own device is in, sent by the game, and the days they work (game #2002): what a Brick's reminders and briefings are read on
   'timeZone',
   'workweek',
@@ -39,11 +40,12 @@ export function isAllowedPreferenceKey(key: unknown): key is string {
 }
 
 /**
- * Keys with a fixed set of values (the `people.*` settings, the Live now switch and the two sharing choices) only accept those; other keys
+ * Keys with a fixed set of values (the `people.*` settings, the Live now switch and the sharing choices) only accept those; other keys
  * accept any JSON. Live now hides someone only for exactly `true`, so a "true" string must not get stored.
  */
 export function isAllowedPreferenceValue(key: string, value: unknown): boolean {
-  if (key === HIDE_LOCATION_KEY) return typeof value === 'boolean';
+  // A name is off only for exactly `false`, so a "false" string must not get stored either
+  if (key === HIDE_LOCATION_KEY || key === NAME_ON_PAGES_KEY) return typeof value === 'boolean';
   if (key === SHARE_ROOM_KEY || key === SHARE_PASSPORT_KEY) return isAudience(value);
   if (key === 'timeZone') return isTimeZone(value);
   if (key === 'workweek') return readWorkweek(value) !== null;

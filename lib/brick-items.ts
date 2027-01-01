@@ -819,8 +819,11 @@ function noticeWaits(cadence: Cadence | null, timeZone: string, now: Date, retry
   return next ? new Date(next.getTime() - retry) : null;
 }
 
-/** No room, and until when. `noUsage`: the person's number of replies is none, so there is no time it carries on. */
-export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: true };
+/**
+ * No room, and until when. `noUsage`: the person's number of replies is none, so there is no time it carries on. `whole`: their replies
+ * as a whole are used up, so live chat is held too; without it only the share goals and tasks may use is.
+ */
+export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: true; whole?: true };
 
 /**
  * Whether a watch, briefing or goal of this person may use their Universe AI now (game #2002). A model run on Universe AI is usage of
@@ -844,7 +847,7 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
   if (extra?.noLimit) return { ok: true };
   const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1);
   // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
-  if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true };
+  if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true, whole: true };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
   const ends = window ? new Date(window.startedAt.getTime() + windowHours * 60 * MINUTE) : null;
   // No window, or one that has ended, has nothing counted in it
@@ -869,14 +872,16 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
       + (SELECT count(*) FROM "brick_work_cards" c
           WHERE c."owner_id" = ${ownerId} AND c."held_until" > ${now} AND c."id" <> ${ownRunId}
             AND c."admitted"->(c."attempts"::text)->>'source' IN ('universe-ai', 'provider')
-            AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = c."id" AND a."bot_id" = c."to_id"
+            -- Held until the call it was last let make is reported: one more counted call of this try than it had then
+            AND (SELECT count(*) FROM "bots_ai_usage" a WHERE a."brick_run_id" = c."id" AND a."bot_id" = c."to_id"
               AND starts_with(a."report_key", 'w' || c."attempts"::text || '-')
-              AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
+              AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)}) <= COALESCE((c."admitted"->>'reported')::int, 0)) AS in_flight`);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
   const used = Number(rows[0]?.counted ?? 0) + inFlight;
   const byTasks = Number(rows[0]?.counted_tasks ?? 0) - Number(rows[0]?.own_tasks ?? 0) + inFlight;
   const share = Math.max(1, Math.floor((total * goalsShare) / 100));
-  return used >= total || byTasks >= share ? { ok: false, resumesAt: ends } : { ok: true };
+  if (used >= total) return { ok: false, resumesAt: ends, whole: true };
+  return byTasks >= share ? { ok: false, resumesAt: ends } : { ok: true };
 }
 
 /**

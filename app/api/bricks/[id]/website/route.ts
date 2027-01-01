@@ -22,7 +22,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 export async function PUT(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   return asOwner(request, async (userId) => {
-    if (!(await ownedBrick(id, userId))) throw new WebsiteError('Bot not found', 404);
+    if (!(await ownedBrick(id, userId))) throw new WebsiteError('Brick not found', 404);
     await saveWebsite(id, userId, await parsed(request, websiteSettingsSchema));
     return websiteView(id, userId, orbitUrl(request.nextUrl.origin));
   });

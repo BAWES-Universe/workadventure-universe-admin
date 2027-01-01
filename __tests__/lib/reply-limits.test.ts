@@ -17,6 +17,7 @@ jest.mock('@/lib/db', () => ({
     botsAiUsage: { count: jest.fn() },
     botReplyLimitHit: { createMany: jest.fn() },
     meterGrant: { findMany: jest.fn() },
+    meterRequest: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
     grantRule: { findMany: jest.fn().mockResolvedValue([]) },
   },
 }));
