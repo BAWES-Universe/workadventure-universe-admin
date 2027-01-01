@@ -38,6 +38,11 @@ export function requestOrigin(request: Request): string | null {
  * origin where nothing is configured (local development).
  */
 export function ownOrigin(request: Request): string {
+  return configuredOrigin() ?? new URL(request.url).origin;
+}
+
+/** The public address Orbit is configured with, where there is one (production always has it). */
+export function configuredOrigin(): string | undefined {
   // Each configured address is tried in order: one that is not an http(s) address does not hide a valid one after it
   for (const candidate of [process.env.NEXT_PUBLIC_API_URL, process.env.ADMIN_API_URL]) {
     const configured = candidate?.trim();
@@ -49,5 +54,5 @@ export function ownOrigin(request: Request): string {
       // not an address: try the next configured value
     }
   }
-  return new URL(request.url).origin;
+  return undefined;
 }

@@ -132,7 +132,8 @@ export async function claimAppSlot(tx: Prisma.TransactionClient, botId: string):
   // and under load callers waiting for that second connection starve the pool they are holding one of
   const max = await maxAppsPerBot(tx);
   await lockBotForApps(tx, botId);
-  if ((await tx.botMcpServer.count({ where: { botId } })) >= max) throw new AppsFull(max);
+  // Apps Universe gave the Brick on its own (lib/added-apps/give.ts) never take a place from the ones the person adds
+  if ((await tx.botMcpServer.count({ where: { botId, OR: [{ connectionId: null }, { connection: { source: { not: 'universe' } } }] } })) >= max) throw new AppsFull(max);
 }
 
 /** A key's reply limits: what its owner changed, the recommended value for the rest. */

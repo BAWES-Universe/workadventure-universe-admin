@@ -77,6 +77,83 @@ const typedClientMethod = (supported: string[] | null): string => (supported?.in
 /** Every request is made to the address that was checked, and no redirect is followed. */
 const fetcher: DiscoveryFetch = (url, init) => pinnedFetch(url, init);
 
+export type PreparedSignIn =
+  | { status: 'ok'; authConfig: string }
+  | { status: 'insecure' }
+  /** No client was typed and the App would not register one. */
+  | { status: 'register'; developerUrl: string | null }
+  /** The address now finishes sign-ins somewhere else than what was shown. */
+  | { status: 'changed'; message: string }
+  | { status: 'refused'; reason: Exclude<RefusalReason, 'changed'>; message: string };
+
+type SignInLook =
+  /** `unreachable`: something it was asked did not answer just now, so what was not found is not known to be gone. */
+  | { status: 'found'; found: FoundSignIn; unreachable: boolean }
+  | { status: 'refused'; reason: 'unchecked' | 'no_sign_in' }
+  | { status: 'changed' };
+
+/** The sign-in an address has now. */
+async function lookForSignIn(serverUrl: string, tokenHost?: string): Promise<SignInLook> {
+  let found;
+  let unreachable = false;
+  try {
+    found = await signInOf(serverUrl, fetcher, { onUnreachable: () => (unreachable = true) });
+  } catch {
+    found = null;
+    unreachable = true;
+  }
+  if (!found) return { status: 'refused', reason: unreachable ? 'unchecked' : 'no_sign_in' };
+  // Where sign-ins finish is where the codes go: nothing is kept when it moved since the super admin was shown it
+  if (tokenHost && new URL(found.tokenUrl).host !== tokenHost) return { status: 'changed' };
+  return { status: 'found', found, unreachable };
+}
+
+/**
+ * The sign-in setup of an App at an address: found at the address, with the client typed in or one registered there. Used for an App's own
+ * sign-in and for an App a super admin adds (lib/added-apps). The answer holds the client's secret: it is encrypted before it is kept.
+ */
+export async function prepareSignIn(name: string, serverUrl: string, input: { clientId: string; clientSecret: string; acceptInsecure: boolean; tokenHost?: string }): Promise<PreparedSignIn> {
+  const look = await lookForSignIn(serverUrl, input.tokenHost);
+  if (look.status === 'found') return setUpSignIn(name, serverUrl, look.found, input);
+  if (look.status === 'changed') return { status: 'changed', message: connectWords.refusals.changed() };
+  return { status: 'refused', reason: look.reason, message: connectWords.refusals[look.reason](name) };
+}
+
+/** The setup to keep for a sign-in that was found. */
+async function setUpSignIn(name: string, serverUrl: string, found: FoundSignIn, input: { clientId: string; clientSecret: string; acceptInsecure: boolean }): Promise<PreparedSignIn> {
+  const refused = (reason: 'no_return' | 'unusable'): PreparedSignIn => ({ status: 'refused', reason, message: connectWords.refusals[reason](name) });
+  if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
+
+  let client: { clientId: string; clientSecret: string | null; authMethod: string } | null = input.clientId
+    ? { clientId: input.clientId, clientSecret: input.clientSecret || null, authMethod: typedClientMethod(found.authMethodsSupported) }
+    : null;
+  if (!client) {
+    const callbackUrl = getOAuthCallbackUrl();
+    if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('no_return');
+    client = await registerClient(serverUrl, found, callbackUrl, fetcher);
+  }
+  if (!client) return { status: 'register', developerUrl: found.documentationUrl };
+
+  const scopes = found.scopesSupported ?? [];
+  const authConfig = JSON.stringify({
+    clientId: client.clientId,
+    ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
+    // Only the Basic header is written down: a secret goes in the form otherwise
+    ...(client.clientSecret && client.authMethod === 'client_secret_basic' ? { tokenAuthMethod: 'client_secret_basic' } : {}),
+    authorizeUrl: found.authorizeUrl,
+    tokenUrl: found.tokenUrl,
+    ...(found.issuer ? { issuer: found.issuer } : {}),
+    scopes: scopes.join(' '),
+    scopesSupported: found.scopesSupported,
+    ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
+    // Typed in by a super admin: told when the App stops accepting it, with where new ones are made (lib/app-codes-ended.ts)
+    ...(input.clientId ? { byHand: true, developerUrl: found.documentationUrl } : {}),
+  });
+  const setup = createMcpServerSchema.safeParse({ name, serverUrl, authType: 'oauth', authConfig });
+  if (!setup.success) return refused('unusable');
+  return { status: 'ok', authConfig };
+}
+
 export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> {
   const app = await resolveApp(input.key);
   if (!offered(app)) return { status: 'unknown_app' };
@@ -111,16 +188,9 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
   // Asked once for each new address: one already saved was chosen before
   if (!sameAddress && !isSecure(serverUrl) && !input.acceptInsecure) return { status: 'insecure' };
 
-  let found;
-  let unreachable = false;
-  try {
-    found = await signInOf(serverUrl, fetcher, { onUnreachable: () => (unreachable = true) });
-  } catch {
-    found = null;
-    unreachable = true;
-  }
-  if (!found) return refused(unreachable ? 'unchecked' : 'no_sign_in');
-  if (input.tokenHost && new URL(found.tokenUrl).host !== input.tokenHost) return changed;
+  const look = await lookForSignIn(serverUrl, input.tokenHost);
+  if (look.status !== 'found') return look.status === 'changed' ? changed : refused(look.reason);
+  const { found, unreachable } = look;
   // The same address with nothing typed keeps the sign-in it has, so turning it off and on again registers nothing new, as long as the
   // address still signs in at the same places
   if (existing && sameAddress && !clientId && signsInAt(existing.authConfig, found)) {
@@ -134,38 +204,16 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
     });
     return count ? saved() : changed;
   }
-  if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
-  let client: { clientId: string; clientSecret: string | null; authMethod: string } | null = clientId
-    ? { clientId, clientSecret: clientSecret || null, authMethod: typedClientMethod(found.authMethodsSupported) }
-    : null;
-  if (!client) {
-    const callbackUrl = getOAuthCallbackUrl();
-    if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('no_return');
-    client = await registerClient(serverUrl, found, callbackUrl, fetcher);
-  }
-  if (!client) return { status: 'register', developerUrl: found.documentationUrl, message: `${app.name} wants Universe to register first.` };
-
-  const scopes = found.scopesSupported ?? [];
-  const authConfig = JSON.stringify({
-    clientId: client.clientId,
-    ...(client.clientSecret ? { clientSecret: client.clientSecret } : {}),
-    // Only the Basic header is written down: a secret goes in the form otherwise
-    ...(client.clientSecret && client.authMethod === 'client_secret_basic' ? { tokenAuthMethod: 'client_secret_basic' } : {}),
-    authorizeUrl: found.authorizeUrl,
-    tokenUrl: found.tokenUrl,
-    ...(found.issuer ? { issuer: found.issuer } : {}),
-    scopes: scopes.join(' '),
-    scopesSupported: found.scopesSupported,
-    ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
-    // Typed in by a super admin: told when the App stops accepting it, with where new ones are made (lib/app-codes-ended.ts)
-    ...(clientId ? { byHand: true, developerUrl: found.documentationUrl } : {}),
-  });
-  const setup = createMcpServerSchema.safeParse({ name: app.name, serverUrl, authType: 'oauth', authConfig });
-  if (!setup.success) return refused('unusable');
+  const prepared = await setUpSignIn(app.name, serverUrl, found, { clientId, clientSecret, acceptInsecure: !!input.acceptInsecure });
+  if (prepared.status === 'insecure') return { status: 'insecure' };
+  if (prepared.status === 'refused') return refused(prepared.reason);
+  if (prepared.status === 'changed') return changed;
+  if (prepared.status === 'register') return { status: 'register', developerUrl: prepared.developerUrl, message: `${app.name} wants Universe to register first.` };
+  const { authConfig } = prepared;
 
   const data = { name: app.name, serverUrl, authType: 'oauth', authConfig: encryptApiKey(authConfig), enabled: false, ownSignIn: true, ownSignInOn: true };
-  const typed = clientId ? { clientId, clientSecret: client.clientSecret, tokenUrl: found.tokenUrl } : null;
+  const typed = clientId ? { clientId, clientSecret: clientSecret || null, tokenUrl: found.tokenUrl } : null;
   // Written only over what was read: the address was asked for a while, and a choice saved meanwhile stays. Together with what was said
   // about codes, so that a save that does not happen leaves it as it was
   const written = await prisma
@@ -254,7 +302,7 @@ export async function movedSignInAddress(connection: { catalogKey?: string | nul
     return null;
   }
   if (!moved) return null;
-  return (await db.appCatalogEntry.count({ where: { key: connection.catalogKey, ownSignIn: true, serverUrl: moved } })) ? moved : null;
+  return (await db.appCatalogEntry.count({ where: { key: connection.catalogKey, serverUrl: moved, OR: [{ ownSignIn: true }, { access: 'signin' }] } })) ? moved : null;
 }
 
 /** The App's setup for a connection that was signed in once: nothing of the old sign-in comes with it, only that there was one. */
@@ -271,7 +319,8 @@ async function takeSetupAsItIsNow(connection: AppConnection, key: string, again 
   return prisma.$transaction(async (tx) => {
     // The App's row is held while its setup is read and written here: a save made at the same moment comes before or after, never between
     await tx.$queryRaw`SELECT 1 FROM app_catalog_entries WHERE key = ${key} FOR SHARE`;
-    const entry = await tx.appCatalogEntry.findFirst({ where: { key, ownSignIn: true, ownSignInOn: true } });
+    // An App's own sign-in, and an App a super admin added that people sign in to (lib/added-apps)
+    const entry = await tx.appCatalogEntry.findFirst({ where: { key, OR: [{ ownSignIn: true, ownSignInOn: true }, { access: 'signin', enabled: true }] } });
     if (!entry) {
       // Turned off since: what waits for an address the App no longer has can never finish, so it goes, and the sign-in is made where
       // the connection is

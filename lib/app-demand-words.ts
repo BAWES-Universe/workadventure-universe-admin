@@ -27,7 +27,7 @@ export function costLine(app: Pick<AppRow, 'costMicros' | 'unpriced' | 'ended' |
   return [cost, failedWords(app)].filter((part): part is string => !!part);
 }
 
-export const runsOnWords = (route: AppRow['route']): string => (route === 'universe' ? 'Runs on Universe' : 'Runs on Composio');
+export const runsOnWords = (route: AppRow['route']): string => (route === 'universe' ? 'Runs on Universe' : 'Uses a ready-made connection');
 
 /** The App key GitHub has on this page (the same key the ready-made list uses). */
 export const GITHUB_APP_KEY = 'github';
@@ -67,7 +67,7 @@ function routeCost(side: { costMicros: number | null; unpriced: number }): strin
 /** What the last days cost us on each route, for the sheet. */
 export function byRouteLine(app: AppRow): string | null {
   const parts: string[] = [];
-  for (const [route, label] of [['composio', 'Composio'], ['universe', 'Universe']] as const) {
+  for (const [route, label] of [['composio', 'Ready-made connection'], ['universe', 'Universe']] as const) {
     const side = app.byRoute[route];
     if (side.uses > 0) parts.push(`${routeCost(side)} on ${label} (${plural(side.uses, 'use', 'uses')})`);
   }
@@ -103,7 +103,7 @@ export const signInWords = {
   /** Under "Runs on" while the own sign-in is picked: the choice there is for the older connections only. */
   runsOnOnly: (app: string) => `Only for ${app} connections people made before.`,
   note: (app: string) => `New sign-ins go straight to ${app}, and people see “No Universe fee. ${app} may charge you.” People who already connected ${app} keep the connection they have. You can move it back any time.`,
-  backNote: (app: string) => `New sign-ins use Composio again. People who signed in on ${app}’s own page keep that connection. You can move it back any time.`,
+  backNote: (app: string) => `New sign-ins use the ready-made connection again. People who signed in on ${app}’s own page keep that connection. You can move it back any time.`,
 } as const;
 
 /** The page of one App: "How should people's accounts connect?" */
@@ -122,8 +122,8 @@ export const connectWords = {
   nothingToRenew: 'Nothing for you to set up or renew',
   changes: 'Reads, adds and changes',
   reads: 'Reads only',
-  composio: 'Through Composio',
-  composioLine: 'The company that connects most of our Apps. For Apps with no MCP link, or when theirs works less well.',
+  composio: 'Ready-made connection',
+  composioLine: 'The connection most Apps use. For Apps with no MCP link, or when theirs works less well.',
   eachUse: 'Each use costs Universe a small amount',
   usesThisMonth: (n: number) => `${n.toLocaleString('en')} ${n === 1 ? 'use' : 'uses'} this month`,
   noFee: 'No Universe fee for the people using it',
@@ -205,7 +205,7 @@ export const connectWords = {
   clientId: 'Client ID',
   clientSecret: 'Client secret',
   save: 'Save',
-  keepReadyMade: 'Keep using Composio for now',
+  keepReadyMade: 'Keep the ready-made connection for now',
   ends: (app: string) => `If ${app} ever ends those codes, Orbit tells you and links back here. Nobody has to remember a date.`,
 } as const;
 
@@ -242,8 +242,8 @@ export const connectWordsAr: ConnectWords = {
   nothingToRenew: 'لا شيء عليك إعداده أو تجديده',
   changes: 'يقرأ ويضيف ويعدّل',
   reads: 'يقرأ فقط',
-  composio: 'عبر Composio',
-  composioLine: 'الشركة التي تربط معظم تطبيقاتنا. للتطبيقات التي ليس لها رابط MCP، أو حين يكون رابطها أقل جودة.',
+  composio: 'اتصال جاهز',
+  composioLine: 'الاتصال المستخدم لمعظم التطبيقات. للتطبيقات التي ليس لها رابط MCP، أو حين يكون رابطها أقل جودة.',
   eachUse: 'كل استخدام يكلّف Universe مبلغًا صغيرًا',
   usesThisMonth: (n) =>
     n === 0 ? 'لا استخدام هذا الشهر' : `${counted(n, { one: 'استخدام واحد', two: 'استخدامان', few: 'استخدامات', many: 'استخدامًا', other: 'استخدام' })} هذا الشهر`,
@@ -310,7 +310,7 @@ export const connectWordsAr: ConnectWords = {
   clientId: 'Client ID',
   clientSecret: 'Client secret',
   save: 'حفظ',
-  keepReadyMade: 'أبقِ على Composio الآن',
+  keepReadyMade: 'أبقِ على الاتصال الجاهز الآن',
   ends: (app) => `إذا أنهى ${own(app)} هذه الرموز يومًا، يخبرك Orbit ويعيدك إلى هنا. لا يلزم أحدًا أن يتذكر تاريخًا.`,
 };
 

@@ -1,4 +1,6 @@
 import { prisma } from '@/lib/db';
+import { howItIsUsed } from '@/lib/app-catalog';
+import { dollars } from '@/lib/added-apps/values';
 import { connectedState, confirmIfPending } from '@/lib/app-connections';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { getAdapter } from '@/lib/app-adapter';
@@ -19,6 +21,8 @@ export interface OfferableApp {
    * Universe's own GitHub App (POST /api/me/apps { catalogKey }); `readyMade` is a ready-made app (POST /api/me/apps/ready-made).
    */
   kind: 'listed' | 'readyMade';
+  /** Connecting it needs their own key, typed by them on the App's own screen (never in chat). */
+  needsKey?: true;
   /** The owner's own connection made from it, when they have one. */
   connectionId: string | null;
   /** That connection is signed in and works. */
@@ -160,7 +164,9 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     const own = byCatalogKey.get(entry.key);
     // A listed App the person already connected is shown as connected; one they only have by their own link is not suggested at all
     if (!own && alreadyAdded(entry)) continue;
-    addListed({ key: entry.key, name: entry.name, blurb: entry.blurb, kind: 'listed', ...view(own) });
+    // An App a super admin added says who makes it and what using it takes, so the Brick can name the best way and say when something costs
+    const use = howItIsUsed(entry);
+    addListed({ key: entry.key, name: entry.name, blurb: offerWords(entry.blurb, use), kind: 'listed', ...view(own), ...(use.needsKey ? { needsKey: true as const } : {}) });
   }
   for (const app of readyMade) {
     if (!app.enabled) continue;
@@ -174,4 +180,11 @@ async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string
     out.push({ key: app.key, name: app.name, blurb: '', kind: 'readyMade', ...state, ...(ownSignIn ? { ownSignIn } : {}) });
   }
   return out;
+}
+
+/** The line a Brick reads about a listed App, with what using it takes. */
+export function offerWords(blurb: string, use: ReturnType<typeof howItIsUsed>): string {
+  const cost = use.paid ? (use.paid.fromMicros === use.paid.toMicros ? `${dollars(use.paid.toMicros)} a use` : `${dollars(use.paid.fromMicros)} to ${dollars(use.paid.toMicros)} a use`) : null;
+  const words = [use.company ? `by ${use.company}` : '', cost ? `paid from their Instant Apps credit, ${cost}` : '', use.needsKey ? 'with their own key' : ''].filter(Boolean).join('; ');
+  return words ? `${blurb} (${words})` : blurb;
 }

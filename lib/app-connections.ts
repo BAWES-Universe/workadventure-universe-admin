@@ -18,6 +18,7 @@ import { createMcpServerSchema } from '@/lib/mcp/server-input';
 import { isReconnectRequired, parseOAuthConfig, refreshBlockedReason } from '@/lib/mcp/oauth-token';
 import { syncToolSignInNotices, finishConnectionNotices } from '@/lib/tool-signin';
 import { revokeAtApp } from '@/lib/mcp/revoke';
+import { lockBotForApps } from '@/lib/bot-limits';
 import { holdRefreshLease } from '@/lib/mcp/oauth-refresh';
 import { checkSharedUse, isAppShareable, type OwnerNote } from '@/lib/app-share';
 import { GITHUB_ROW_KEY, GITHUB_SOURCE, revokeGitHub } from '@/lib/github/connection';
@@ -148,7 +149,11 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   // switched off stop it too
   const ownSignInApp = connection.source === 'listed' && !!connection.catalogKey && (await hasOwnSignIn(connection.catalogKey)) ? connection.catalogKey : null;
   // The team paused Apps: a use (it has a call id) is refused before anything is counted or sent. Listing what an App can do is not a use.
-  if (input.callId && (connection.source === 'ready_made' || ownSignInApp) && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  if (input.callId && (connection.source === 'ready_made' || connection.source === 'universe' || ownSignInApp) && (await appCallIsPaused(botId, input.callId))) return refuse('paused');
+  // An App Universe pays for that a super admin removed (lib/added-apps): its entry is gone, and so is the way to it
+  if (connection.source === 'universe' && !connection.catalogKey) return refuse('gone');
+  // Turned off by a super admin, it takes no use and no charge
+  if (connection.source === 'universe' && !(await prisma.appCatalogEntry.findFirst({ where: { key: connection.catalogKey!, access: 'universe', enabled: true }, select: { id: true } }))) return refuse('off');
   if (ownSignInApp && !(await resolveOnApp(ownSignInApp))) return refuse('off');
 
   // A room bot: through a lend of a person's app, or through its universe's own app
@@ -192,7 +197,7 @@ export async function checkAppUse(botId: string, serverId: string, input: z.infe
   // The person's own copy of this App works and is on for this Brick (lib/app-same.ts): it comes first, so the ready-made copy is as good as
   // off here and nothing is sent to it or paid for, whatever a bot server that does not read `ownCopyServerId` asks
   if (connection.source === 'ready_made' && ownCopyOf(await ownGrantsOf(botId, (own) => connectedState(own).connected), { key: connection.providerToolkit, name: connection.name })) return refuse('off');
-  const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' ? { readyMade: true } : {}) };
+  const allowed: AppUseVerdict = { allowed: true, viaConnection: true, ...(connection.source === 'ready_made' || connection.source === 'github' || connection.source === 'universe' ? { readyMade: true } : {}) };
   if (input.forOwner === true) return allowed;
   const asker = input.requesterKey ? await findUserByIdentifier(input.requesterKey) : null;
   if (asker && !asker.isGuest && asker.id === connection.ownerId) return allowed;
@@ -255,7 +260,7 @@ export const addConnectionSchema = createMcpServerSchema
 export const addLinkSchema = addConnectionSchema.safeExtend({ requestKey: z.string().trim().min(1, 'requestKey must not be empty').max(200, 'requestKey must be at most 200 characters').nullish() });
 
 /** A connection made from a person's own input is "link"; the list (lib/app-catalog.ts) adds `catalogKey` for its own. */
-type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
+type NewConnection = Omit<z.infer<typeof addConnectionSchema>, 'source'> & { source: 'link' | 'listed' | 'ready_made' | 'github' | 'universe'; catalogKey?: string | null; requestKey?: string | null; providerToolkit?: string | null; providerAccountId?: string | null; connectKind?: 'none' | 'signIn' | 'key' | 'setup' | null };
 
 /** The person connects an app. The way in is stored encrypted and never read back by a screen. */
 export async function createConnection(ownerId: string, input: NewConnection, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<AppConnection> {
@@ -483,20 +488,27 @@ export async function grantToBrick(ownerId: string, connectionId: string, botId:
   // A key app's grant carries no way in at all (effectiveServer): this is also how a Brick taken off it gets it back
   const bot = await prisma.bot.findUnique({ where: { id: botId }, select: { roomId: true, ownerId: true, deletedAt: true } });
   if (!bot || !ownsBrick(bot, ownerId)) return null;
-  let grant: BotMcpServer;
+  let grant: BotMcpServer | null;
   try {
-    grant = await prisma.botMcpServer.create({
-      // The link is the connection's and is never copied: the column is not null, so it stays empty here and is read through effectiveServer
-      data: {
-        botId,
-        connectionId,
-        name: connection.name,
-        serverUrl: '',
-        authType: 'none',
-        connectedById: ownerId,
-        // GitHub works as its owner says in chat (merging included), with no question cards of its own (game #2041)
-        ...(connection.source === 'github' ? { changeSetting: 'rightAway', deleteSendSetting: 'rightAway' } : {}),
-      },
+    grant = await prisma.$transaction(async (tx) => {
+      // The Brick's row is held and its owner asked again: one handed over a moment ago gets nothing of the old owner's
+      await lockBotForApps(tx, botId);
+      const held = await tx.bot.findFirst({ where: { id: botId, ownerId }, select: { sharedAt: true } });
+      if (!held) return null;
+      return tx.botMcpServer.create({
+        // The link is the connection's and is never copied: the column is not null, so it stays empty here and is read through effectiveServer
+        data: {
+          botId,
+          connectionId,
+          name: connection.name,
+          serverUrl: '',
+          authType: 'none',
+          connectedById: ownerId,
+          // GitHub works as its owner says in chat (merging included), with no question cards of its own (game #2041)
+          // On a Brick someone else has been in, it starts on the ordinary ask-first defaults, which the owner may change
+          ...(connection.source === 'github' && !held.sharedAt ? { changeSetting: 'rightAway', deleteSendSetting: 'rightAway' } : {}),
+        },
+      });
     });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -504,6 +516,7 @@ export async function grantToBrick(ownerId: string, connectionId: string, botId:
     }
     throw error;
   }
+  if (!grant) return null;
   // A ready-made App's list of actions is read now (in the background, never a reason the grant fails), so the grant's first read as
   // actions (the bot server's or the Brick's screen, `?actions=1`) finds it there
   if (connection.source === 'ready_made' && connection.providerToolkit) void ensureAppActions(connection.providerToolkit);

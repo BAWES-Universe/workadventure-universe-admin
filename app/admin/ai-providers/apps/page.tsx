@@ -11,9 +11,11 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, StatLine } from '../../components/ds';
 import styles from '../../components/ds/ds.module.css';
 import { dollars } from '@/lib/costs-words';
-import { GITHUB_APP_KEY, askedLine, byRouteLine, costLine, costTotalLabel, costTotalNote, dayWords, findWords, githubAppWords, runsOnWords, sheetLine, signInWords, connectWords, usesLine } from '@/lib/app-demand-words';
+import { GITHUB_APP_KEY, askedLine, byRouteLine, costLine, costTotalLabel, costTotalNote, dayWords, findWords, githubAppWords, runsOnWords, sheetLine, signInWords, connectWords, connectWordsAr, usesLine } from '@/lib/app-demand-words';
 import type { AppRow, DemandReport } from '@/lib/app-demand';
 import type { AppRouteName } from '@/lib/app-routes';
+import { AddedAppSheet, AddedAppsList, useAddedApps, useAddedWords } from './added-apps';
+import type { AddedAppView } from '@/lib/added-apps/admin';
 
 const RANGES = [7, 30, 90];
 
@@ -89,6 +91,11 @@ export default function AppsDemandPage() {
     load();
   }, [load]);
 
+  // The Apps added from here, and the sheet that adds one (null) or changes one
+  const added = useAddedApps();
+  const { words: addedWords } = useAddedWords();
+  const [adding, setAdding] = useState<{ app: AddedAppView | null } | null>(null);
+
   // Search over every App, used or not. Only the latest answer shows
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<{ q: string; apps: AppRow[] | null } | null>(null);
@@ -140,6 +147,9 @@ export default function AppsDemandPage() {
         }
         actions={
           <>
+            <Button className="h-11" onClick={() => setAdding({ app: null })} data-testid="apps-add">
+              {addedWords.add}
+            </Button>
             <Button asChild variant="outline" className="h-11">
               <Link href="/admin/ai-providers/apps-asked" data-testid="apps-asked-link">Asked for</Link>
             </Button>
@@ -166,12 +176,14 @@ export default function AppsDemandPage() {
               {costTotalNote(report.totals.cost)}
             </p>
           )}
+          <div className="relative">
+            <Search size={16} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" className="h-11 ps-9" aria-label={findWords.label} placeholder={findWords.placeholder} value={query} onChange={(event) => setQuery(event.target.value)} data-testid="apps-find" />
+          </div>
+          <AddedAppsList apps={added.apps} failed={added.failed} retry={added.load} query={query} onEdit={(app) => setAdding({ app })} />
+
           <section aria-labelledby="apps-used" className="min-w-0" data-testid="apps-used">
             <SectionHeader id="apps-used" title={q ? findWords.found : 'Most used, by cost to us'} count={q ? results?.length : report.apps.length} />
-            <div className="relative mb-2">
-              <Search size={16} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-              <Input type="search" className="h-11 ps-9" aria-label={findWords.label} placeholder={findWords.placeholder} value={query} onChange={(event) => setQuery(event.target.value)} data-testid="apps-find" />
-            </div>
             <div className="grid min-w-0 gap-0.5">
               {shownApps.map((row) => (
                 <button key={row.key} type="button" className={`${styles.row} text-left`} onClick={() => setOpen(row.key)} data-testid={`apps-row-${row.key}`}>
@@ -221,6 +233,8 @@ export default function AppsDemandPage() {
         </>
       )}
 
+      <AddedAppSheet open={adding !== null} app={adding?.app ?? null} onClose={() => setAdding(null)} onSaved={added.load} />
+
       <Sheet open={app !== null} onOpenChange={(next) => !next && setOpen(null)}>
         <SheetContent side="bottom" className="max-h-[92dvh] overflow-y-auto" data-testid="apps-sheet">
           {app && report && <RouteSheet key={`${app.key}:${app.routeVersion}`} app={app} githubApp={githubApp} days={report.days} note={note} onNote={(words) => opening.current === thisOpening && setNote(words)} onClose={() => opening.current === thisOpening && setOpen(null)} onSaved={() => loadRef.current()} />}
@@ -232,6 +246,8 @@ export default function AppsDemandPage() {
 
 /** One App: its numbers, and "Runs on" with the note that people see no change. */
 function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { app: AppRow; githubApp: GitHubApp; days: number; note: string | null; onNote: (words: string | null) => void; onClose: () => void; onSaved: () => Promise<boolean> }) {
+  const { lang, dir } = useAddedWords();
+  const connect = lang === 'ar' ? connectWordsAr : connectWords;
   const [route, setRoute] = useState<AppRouteName>(app.route);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -305,51 +321,55 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
 
       {app.key === GITHUB_APP_KEY && <GitHubAppPanel githubApp={githubApp} />}
 
-      <div className="grid gap-2" role="radiogroup" aria-label="Runs on" onKeyDown={moveBetweenRoutes}>
-        <h3 className="text-sm font-semibold">Runs on</h3>
-        {githubMade && (
-          <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-github-runs-on-note">
-            {githubAppWords.runsOnOnly}
-          </p>
-        )}
-        {app.ownSignIn && (
-          <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-sign-in-runs-on-note">
-            {signInWords.runsOnOnly(app.name)}
-          </p>
-        )}
-        <PickCard role="radio" tabIndex={route === 'composio' ? 0 : -1} picked={route === 'composio'} indicator={<Radio checked={route === 'composio'} />} title="Composio" onClick={() => setRoute('composio')} data-testid="apps-route-composio" />
-        <PickCard
-          role="radio"
-          tabIndex={route === 'universe' ? 0 : -1}
-          picked={route === 'universe'}
-          indicator={<Radio checked={route === 'universe'} />}
-          title="Universe"
-          description={githubMade ? githubAppWords.universeLine : app.own.ready ? (app.own.passedChecksOn ? `Our own version passed its checks on ${dayWords(app.own.passedChecksOn)}.` : undefined) : app.own.why.join(' ')}
-          disabled={universeOff}
-          onClick={() => setRoute('universe')}
-          data-testid="apps-route-universe"
-        />
-      </div>
+      {!app.added && (
+        <div className="grid gap-2" role="radiogroup" aria-label="Runs on" onKeyDown={moveBetweenRoutes}>
+          <h3 className="text-sm font-semibold">Runs on</h3>
+          {githubMade && (
+            <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-github-runs-on-note">
+              {githubAppWords.runsOnOnly}
+            </p>
+          )}
+          {app.ownSignIn && (
+            <p className="text-xs leading-relaxed text-muted-foreground" data-testid="apps-sign-in-runs-on-note">
+              {signInWords.runsOnOnly(app.name)}
+            </p>
+          )}
+          <PickCard role="radio" tabIndex={route === 'composio' ? 0 : -1} picked={route === 'composio'} indicator={<Radio checked={route === 'composio'} />} title={lang === 'ar' ? 'اتصال جاهز' : 'Ready-made connection'} onClick={() => setRoute('composio')} data-testid="apps-route-composio" />
+          <PickCard
+            role="radio"
+            tabIndex={route === 'universe' ? 0 : -1}
+            picked={route === 'universe'}
+            indicator={<Radio checked={route === 'universe'} />}
+            title="Universe"
+            description={githubMade ? githubAppWords.universeLine : app.own.ready ? (app.own.passedChecksOn ? `Our own version passed its checks on ${dayWords(app.own.passedChecksOn)}.` : undefined) : app.own.why.join(' ')}
+            disabled={universeOff}
+            onClick={() => setRoute('universe')}
+            data-testid="apps-route-universe"
+          />
+        </div>
+      )}
 
       {app.signsIn && (
-        <Link href={`/admin/ai-providers/apps/${encodeURIComponent(app.key)}`} className="flex min-h-11 items-center justify-between gap-3 rounded-2xl border bg-card p-3 text-sm font-semibold" data-testid="apps-connect-link">
-          {connectWords.open}
+        <Link href={`/admin/ai-providers/apps/${encodeURIComponent(app.key)}`} dir={dir} lang={lang} className="flex min-h-11 items-center justify-between gap-3 rounded-2xl border bg-card p-3 text-sm font-semibold" data-testid="apps-connect-link">
+          {connect.open}
           <ChevronRight size={18} aria-hidden="true" className="shrink-0 rtl:rotate-180" />
         </Link>
       )}
 
-      <p className="rounded-2xl border bg-card p-3 text-sm leading-relaxed text-muted-foreground" data-testid="apps-sheet-note">
-        {app.ownSignIn ? (
-          signInWords.note(app.name)
-        ) : app.ownSignIn === false ? (
-          signInWords.backNote(app.name)
-        ) : (
-          <>
-            People see no change: same name, same price, same credit. New runs go to the one you pick, so what people pay stays with us.
-            {app.onOwnVersionAtMostMicros !== null && app.byRoute.composio.uses > 0 && <> The same {app.byRoute.composio.uses.toLocaleString('en')} uses would cost us at most {dollars(app.onOwnVersionAtMostMicros)} on our own version.</>} Runs already going finish where they started. You can move it back any time.
-          </>
-        )}
-      </p>
+      {!app.added && (
+        <p className="rounded-2xl border bg-card p-3 text-sm leading-relaxed text-muted-foreground" data-testid="apps-sheet-note">
+          {app.ownSignIn ? (
+            signInWords.note(app.name)
+          ) : app.ownSignIn === false ? (
+            signInWords.backNote(app.name)
+          ) : (
+            <>
+              People see no change: same name, same price, same credit. New runs go to the one you pick, so what people pay stays with us.
+              {app.onOwnVersionAtMostMicros !== null && app.byRoute.composio.uses > 0 && <> The same {app.byRoute.composio.uses.toLocaleString('en')} uses would cost us at most {dollars(app.onOwnVersionAtMostMicros)} on our own version.</>} Runs already going finish where they started. You can move it back any time.
+            </>
+          )}
+        </p>
+      )}
 
       {shown && (
         <p role="alert" className="text-sm text-destructive" data-testid="apps-sheet-error">
@@ -360,9 +380,11 @@ function RouteSheet({ app, githubApp, days, note, onNote, onClose, onSaved }: { 
         <Button variant="outline" className="h-11" onClick={onClose} disabled={saving}>
           Cancel
         </Button>
-        <Button className="h-11" onClick={save} disabled={saving || route === app.route} data-testid="apps-route-save">
-          Save
-        </Button>
+        {!app.added && (
+          <Button className="h-11" onClick={save} disabled={saving || route === app.route} data-testid="apps-route-save">
+            Save
+          </Button>
+        )}
       </div>
     </div>
   );

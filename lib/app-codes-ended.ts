@@ -22,6 +22,8 @@ interface ByHand {
   key: string;
   name: string;
   developerUrl: string | null;
+  /** An App with its own page; one added by a super admin is changed from the list of Apps instead. */
+  ownPage: boolean;
 }
 
 /** The client a sign-in or a renewal was made with. */
@@ -49,11 +51,14 @@ export const typedInByHand = (authConfig: string | null): boolean => byHand(auth
 
 /** The App whose kept codes these are: Client ID, secret and token address together. */
 async function appOfClient(used: UsedClient): Promise<ByHand | null> {
-  const entries = await prisma.appCatalogEntry.findMany({ where: { ownSignIn: true, ownSignInOn: true, authConfig: { not: null } }, select: { key: true, name: true, authConfig: true } });
+  const entries = await prisma.appCatalogEntry.findMany({
+    where: { authConfig: { not: null }, OR: [{ ownSignIn: true, ownSignInOn: true }, { access: 'signin', enabled: true }] },
+    select: { key: true, name: true, authConfig: true, ownSignIn: true },
+  });
   for (const entry of entries) {
     const kept = byHand(entry.authConfig);
     if (entry.key && kept && kept.clientId === used.clientId && kept.tokenUrl === used.tokenUrl && (kept.clientSecret ?? '') === (used.clientSecret ?? '')) {
-      return { key: entry.key, name: entry.name, developerUrl: kept.developerUrl };
+      return { key: entry.key, name: entry.name, developerUrl: kept.developerUrl, ownPage: entry.ownSignIn };
     }
   }
   return null;
@@ -74,8 +79,8 @@ export async function tellCodesEnded(used: UsedClient): Promise<void> {
         kind: KIND,
         dedupeKey: dedupeKey(app.key, used),
         title: `${app.name} stopped accepting Universe’s codes`,
-        body: `People can’t sign in to ${app.name} until new codes are added. Open its page to add them.`,
-        href: `/admin/ai-providers/apps/${encodeURIComponent(app.key)}`,
+        body: `People can’t sign in to ${app.name} until new codes are added. ${app.ownPage ? 'Open its page to add them.' : 'On Apps, edit it and add them under Advanced.'}`,
+        href: app.ownPage ? `/admin/ai-providers/apps/${encodeURIComponent(app.key)}` : '/admin/ai-providers/apps',
       });
     }
     // New codes may have been saved while this was being written, after they cleared what was said: then it is about codes that are gone.
@@ -97,6 +102,11 @@ export async function codesEnded(key: string, authConfig: string | null): Promis
 /** Codes are being saved: what was said before about these same ones is over, so their next ending is told again. */
 export async function forgetCodesEndedOf(key: string, saved: UsedClient, db: Pick<Prisma.TransactionClient, 'userNotice'> = prisma): Promise<void> {
   await db.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: dedupeKey(key, saved) } });
+}
+
+/** The App is gone: nothing said about its codes is left. */
+export async function forgetCodesEndedFor(key: string): Promise<void> {
+  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key) } } });
 }
 
 /** New codes are saved: what was said about older ones is over. What may already have been said about the new ones stays. */

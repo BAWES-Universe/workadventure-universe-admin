@@ -64,7 +64,8 @@ export async function universeSortsTools(serverId: string, db: Db = prisma): Pro
     where: { id: serverId },
     select: { bot: { select: { ownerId: true, roomId: true } }, connection: { select: { source: true, kind: true, ownerId: true } } },
   });
-  if (!server?.connection || server.connection.kind === 'direct' || !isOwnApp(server.connection)) return false;
+  // An App a super admin added with Universe's key is sorted the same way (lib/added-apps): its paid actions ask first whatever the heading
+  if (!server?.connection || server.connection.kind === 'direct' || !(isOwnApp(server.connection) || server.connection.source === 'universe')) return false;
   // Only the person's own App on their own Brick: an App lent to a universe, or a universe's own App, is confirmed as before by who manages its bots
   return server.bot.roomId === null && !!server.bot.ownerId && server.connection.ownerId === server.bot.ownerId;
 }

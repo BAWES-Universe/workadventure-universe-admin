@@ -6,7 +6,11 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 /** "Apps: use and demand" (spec "Paying for Apps", sections 21 and 22), in the words of the approved mock. */
 
 const fetchMock = jest.fn();
-jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: (...args: unknown[]) => fetchMock(...args) }));
+/** The Apps a super admin added are read apart from the page's own numbers, so they are answered apart. */
+let mockAdded: unknown[] = [];
+jest.mock('@/lib/client-auth', () => ({
+  authenticatedFetch: (...args: unknown[]) => (args[0] === '/api/admin/added-apps' ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ apps: mockAdded }) }) : fetchMock(...args)),
+}));
 const replace = jest.fn();
 jest.mock('@/app/admin/orbit-frame-context', () => ({ useReplacePage: () => replace }));
 jest.mock('next/link', () => ({ __esModule: true, default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
@@ -58,6 +62,7 @@ const answer = (data: DemandReport | number = report()) =>
   fetchMock.mockImplementation(() => (typeof data === 'number' ? Promise.resolve({ ok: false, status: data, json: () => Promise.resolve({}) }) : Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) })));
 
 beforeEach(() => {
+  mockAdded = [];
   fetchMock.mockReset();
   replace.mockReset();
 });
@@ -80,7 +85,7 @@ describe('Apps: use and demand', () => {
     expect(video).toHaveTextContent('Instant');
     expect(video).toHaveTextContent('$118.40 to us');
     expect(video).toHaveTextContent('4% failed');
-    expect(screen.getByTestId('apps-runs-on-video')).toHaveTextContent('Runs on Composio');
+    expect(screen.getByTestId('apps-runs-on-video')).toHaveTextContent('Uses a ready-made connection');
     expect(screen.getByTestId('apps-runs-on-gmail')).toHaveTextContent('Runs on Universe');
     expect(screen.getByTestId('apps-row-gmail')).toHaveTextContent('Their own account');
 
@@ -320,7 +325,7 @@ describe('GitHub row: Universe’s GitHub App', () => {
     serve({ made: false });
     render(<AppsDemandPage />);
     await screen.findByText('14,017');
-    expect(screen.getByTestId('apps-runs-on-github')).toHaveTextContent('Runs on Composio');
+    expect(screen.getByTestId('apps-runs-on-github')).toHaveTextContent('Uses a ready-made connection');
     expect(screen.getByTestId('apps-github-hint')).toHaveTextContent('Tap to set up Universe’s GitHub App');
     expect(screen.getByTestId('apps-github-hint')).not.toHaveTextContent('own');
     // Only GitHub gets it
@@ -342,14 +347,14 @@ describe('GitHub row: Universe’s GitHub App', () => {
     expect(within(sheet).queryByTestId('apps-github-runs-on-note')).not.toBeInTheDocument();
   });
 
-  it('once the App is made: the row STILL says Runs on Composio (people still use it) with the line about new connections, and the sheet shows the status, where it lives, no setup button and new words under Runs on', async () => {
+  it('once the App is made: the row STILL says Uses a ready-made connection (people still use it) with the line about new connections, and the sheet shows the status, where it lives, no setup button and new words under Runs on', async () => {
     serve({ made: true, slug: 'bawes-universe', url: 'https://github.com/apps/bawes-universe' });
     render(<AppsDemandPage />);
     await screen.findByText('14,017');
     await waitFor(() => expect(screen.getByTestId('apps-github-hint')).toHaveTextContent('New connections use Universe’s GitHub App'));
-    expect(screen.getByTestId('apps-runs-on-github')).toHaveTextContent('Runs on Composio');
+    expect(screen.getByTestId('apps-runs-on-github')).toHaveTextContent('Uses a ready-made connection');
     // Other Apps are not touched
-    expect(screen.getByTestId('apps-runs-on-video')).toHaveTextContent('Runs on Composio');
+    expect(screen.getByTestId('apps-runs-on-video')).toHaveTextContent('Uses a ready-made connection');
     expect(screen.getByTestId('apps-row-video')).not.toHaveTextContent('New connections');
 
     fireEvent.click(screen.getByTestId('apps-row-github'));
@@ -382,7 +387,7 @@ describe('GitHub row: Universe’s GitHub App', () => {
     serve(500);
     render(<AppsDemandPage />);
     await screen.findByText('14,017');
-    expect(screen.getByTestId('apps-runs-on-github')).toHaveTextContent('Runs on Composio');
+    expect(screen.getByTestId('apps-runs-on-github')).toHaveTextContent('Uses a ready-made connection');
     fireEvent.click(screen.getByTestId('apps-row-github'));
     const sheet = await screen.findByTestId('apps-sheet');
     expect(within(sheet).getByTestId('apps-github-setup')).toBeInTheDocument();
@@ -442,5 +447,33 @@ describe('Apps: search, and how an App’s accounts connect', () => {
     serve(unused({ signsIn: false }));
     await openCalendly();
     expect(screen.queryByTestId('apps-connect-link')).not.toBeInTheDocument();
+  });
+});
+
+describe('Added by us', () => {
+  const added = (over: Record<string, unknown> = {}) => ({
+    id: 'a1',
+    key: 'ours-examplesongs',
+    name: 'Example songs',
+    company: 'Example Studio',
+    blurb: 'Songs from a description',
+    serverUrl: 'https://songs.example/mcp',
+    access: 'universe',
+    hasKey: true,
+    actions: [{ name: 'make_song', title: 'Make a song', description: null, priceMicros: 400_000 }],
+    ...over,
+  });
+
+  it('lists the added Apps with how each is used, and opens the sheet to add or change one', async () => {
+    mockAdded = [added(), added({ id: 'a2', key: 'ours-pictures', name: 'Pictures', blurb: 'Images', access: 'own_key', actions: [] })];
+    answer();
+    render(<AppsDemandPage />);
+    const list = await screen.findByTestId('apps-added');
+    expect(within(list).getByText('Universe’s key · paid per use')).toBeInTheDocument();
+    expect(within(list).getByText('Each person’s own key')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('apps-added-row-ours-examplesongs'));
+    const sheet = await screen.findByTestId('apps-added-sheet');
+    expect(within(sheet).getByDisplayValue('Example songs')).toBeInTheDocument();
+    expect(within(sheet).getByDisplayValue('0.40')).toBeInTheDocument();
   });
 });
