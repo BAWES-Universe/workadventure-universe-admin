@@ -11,7 +11,7 @@ import { DELETE as liftAll } from '@/app/api/admin/discover/listings/[id]/hold/r
 import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/[holdGen]/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing, orphanSources, reviewHoldSource } from '@/lib/discover';
+import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileDiscover, reconcileMissing, orphanSources, reviewHoldSource } from '@/lib/discover';
 import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
@@ -648,8 +648,51 @@ db('Pages on Discover private cases', () => {
     const refused = await change(number, 'release');
     expect(refused.status).toBe(409);
     expect((await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } })).state).not.toBe('on_discover');
+    // The page is being checked under its new name, so there is nothing left for a person to answer
+    expect((await read(number)).closedAt).toBeInstanceOf(Date);
+    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toBeUndefined();
+  });
+
+  it('ends the request when the page is taken off Discover, unpublished or renamed', async () => {
+    const asked = async () => {
+      const made = await page(true);
+      expect((await review(game({ itemId: made.itemId }, sara))).status).toBe(200);
+      const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: made.itemId } });
+      return { ...made, number };
+    };
+    const over = async (number: number) => {
+      expect(await read(number)).toMatchObject({ closedAt: expect.any(Date), nextAlertAt: null });
+      expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toBeUndefined();
+    };
+    const off = await asked();
+    await setOnDiscover(off.ref, { on: false }, sara.id);
+    await over(off.number);
+    // Turned on again, the same answer comes back and can be asked about again
+    await setOnDiscover(off.ref, { on: true }, sara.id);
+    expect(await discoverStatus(off.ref)).toMatchObject({ state: 'needs_changes', review: { state: 'open' } });
+    expect((await review(game({ itemId: off.itemId }, sara))).status).toBe(200);
+    expect((await read(off.number)).closedAt).toBeNull();
+
+    const unpublished = await asked();
+    await prisma.artifact.update({ where: { id: unpublished.ref.id }, data: { publishedVersion: null } });
+    // Unpublishing brings the listings in line in its own step
+    await prisma.$transaction((tx) => reconcileDiscover(tx, unpublished.ref));
+    await over(unpublished.number);
+
+    const renamed = await asked();
+    await prisma.artifact.update({ where: { id: renamed.ref.id }, data: { publishedTitle: 'Another name' } });
+    expect(await discoverStatus(renamed.ref)).toMatchObject({ state: 'checking' });
+    await over(renamed.number);
+  });
+
+  it('keeps a request open as a hold when a person holds the page from it', async () => {
+    const { itemId, ref } = await page(true);
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    expect((await change(number, 'hold')).status).toBe(200);
+    expect(await read(number)).toMatchObject({ closedAt: null, heldRev: String(await holdsOf(itemId)) });
+    await discoverStatus(ref);
     expect((await read(number)).closedAt).toBeNull();
-    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toMatchObject({ refused: null });
   });
 
   it('serializes a review request with a report being written for the same listing', async () => {

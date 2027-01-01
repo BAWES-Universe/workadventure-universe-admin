@@ -491,7 +491,26 @@ export function recheckDelayMs(epoch: number): number {
  *      · otherwise (checking, on Discover, needs changes, cannot be verified) it is left as it is.
  *  - A listing entering Checking clears the automatic shelf (it is worked out again); the maker's and Universe's choices stay.
  */
-export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null } = {}): Promise<void> {
+export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null; keepReviews?: boolean } = {}): Promise<void> {
+  await bringInLine(tx, ref, options);
+  if (options.keepReviews) return;
+  const item = await tx.discoverItem.findUnique({ where: itemWhere(ref), select: { id: true } });
+  if (item) await closeSupersededReviews(tx, item.id, options.now ?? new Date());
+}
+
+/**
+ * A request to look at a check's "no" is over once that "no" is not the answer there is any more (see refusalRevision): the page was taken off
+ * Discover or unpublished, it is being checked again (a new version or title), or it was decided. Nobody has to answer it.
+ */
+async function closeSupersededReviews(tx: Db, itemId: string, now: Date): Promise<void> {
+  const open = await tx.discoverCase.findMany({ where: { itemId, closedAt: null, heldRev: { startsWith: 'check:' } }, select: { number: true, heldRev: true } });
+  if (!open.length) return;
+  const refused = (await tx.discoverListing.findMany({ where: { itemId } })).filter(isRefused).map(refusalRevision);
+  const over = open.filter((found) => !refused.includes(found.heldRev as string)).map((found) => found.number);
+  if (over.length) await tx.discoverCase.updateMany({ where: { number: { in: over }, closedAt: null }, data: { closedAt: now, nextAlertAt: null } });
+}
+
+async function bringInLine(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null }): Promise<void> {
   const actorId = options.actorId ?? null;
   await lockSubject(tx, ref);
   // The moment is taken when this step has the lock, not before waiting for it: every time it writes (a check asked for, an approval) is then
@@ -518,11 +537,6 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsCh
     await tx.discoverListing.updateMany({ where: { itemId: item.id, versionNumber: options.wordsChanged, heldReason: { not: null } }, data: { heldReason: null } });
   }
   if (desired === null) return;
-  // A new version ends a request to look at a refusal of an older one: nobody has to answer it, and the new version is checked on its own
-  const older = item.listings.filter((listing) => listing.versionNumber !== desired).map((listing) => listing.id);
-  if (older.length) {
-    await tx.discoverCase.updateMany({ where: { itemId: item.id, closedAt: null, reviewListingId: { in: older }, heldRev: { startsWith: 'check:' } }, data: { closedAt: now, nextAlertAt: null } });
-  }
   const found = item.listings.find((listing) => listing.versionNumber === desired);
   // A listing whose counter differs from the subject's went through an end of its publication that nothing here saw (an older Orbit, see readGate):
   // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
@@ -1138,7 +1152,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
   replace?: { jobId: string; claim: number; fingerprint: string; waitForPicture: boolean };
 }): Promise<Accepted> {
   const outcome = checkedOutcome(input.outcome);
-  const found = await (handover?.tx ?? prisma).discoverListing.findUnique({ where: { id: input.listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
+  const found = await (handover?.tx ?? prisma).discoverListing.findUnique({ where: { id: input.listingId }, select: { itemId: true, item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return { accepted: false, why: 'stale' };
   const ref = refOf(found.item);
   const apply = async (tx: Db): Promise<Accepted> => {
@@ -1225,7 +1239,13 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     await logListing(tx, item, listing, listing.state, state, outcome.reason, null);
     return { accepted: true as const, state };
   };
-  return handover ? apply(handover.tx) : prisma.$transaction(apply);
+  const answer = async (tx: Db): Promise<Accepted> => {
+    const said = await apply(tx);
+    // A second look can replace a "no" that somebody asked about
+    if (said.accepted) await closeSupersededReviews(tx, found.itemId, askedNow ?? new Date());
+    return said;
+  };
+  return handover ? answer(handover.tx) : prisma.$transaction(answer);
 }
 
 /**
@@ -1298,6 +1318,7 @@ export async function recheckListing(listingId: string, askedNow?: Date, expecte
     const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, askedAtTick(clock, released), gate), listedAt: null } });
     await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null, secondAutoId: null, autoTags: [] } });
     await logListing(tx, item, next, 'cant_verify', 'checking', null, null);
+    await closeSupersededReviews(tx, item.id, now);
     return true;
   });
 }
@@ -1495,8 +1516,8 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
     const item = await tx.discoverItem.update({ where: { id: listing.itemId }, data: { universeHold: reason } });
     await rememberHold(tx, ref, reason);
     await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, reason } } });
-    // The published version (if any) is held now, in this step
-    await reconcileDiscover(tx, ref, { now, actorId: adminId });
+    // The published version (if any) is held now, in this step. A Hold made from a request to look at a check's "no" marks that case below
+    await reconcileDiscover(tx, ref, { now, actorId: adminId, keepReviews: true });
     await record?.(tx);
     const after = await tx.discoverListing.findUnique({ where: { id: listingId } });
     return after?.state === 'needs_changes';
