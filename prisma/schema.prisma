@@ -5779,6 +5779,8 @@ model DailyProfilePin {
   // When the owner published the version this pin was made for (artifacts.published_at). A later publication is a new
   // moment, so a pin never comes back by itself after the page was withdrawn and published again.
   publishedAt DateTime? @map("published_at")
+  // When it was pinned, or its reason last saved: the latest is shown at the top of the page. Null for a pin from before this.
+  pinnedAt DateTime? @map("pinned_at")
   publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, artifactId])
@@ -6081,8 +6083,10 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. A maker handle survives opting out. No avatar or personal
-// details are copied. The migration removes a person's rows on account deletion.
+// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). It holds the web address; the name, bio and links on the
+// page are read from the person's profile. `name` and `bio` are what an earlier Orbit saved on the page itself: `enabled` keeps such a name as a
+// pen name until the person next saves their profile (lib/discover-credit.ts). Nothing new is written to any of the three.
+// The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)

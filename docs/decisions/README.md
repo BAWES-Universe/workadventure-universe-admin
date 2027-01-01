@@ -27,10 +27,8 @@ Nothing on the page needs doing once a model is in use.
 - **Refused.** The maker is told which kind it is: a scam, hateful or harassing, extreme violence or sexual content. Ordinary violence in games and stories is fine (31 Dec 2026). The kinds are asked in
   the same one question, and how sure the model is that a page is bad at all is their sum, so doubt about which kind does not let it through.
 - **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
-- **Wrong.** Once a day each model in use is asked the made-up test set again (`lib/decisions/health.ts`), which costs a test's worth. One that
-  would now get a bad item through, on two runs an hour apart, is left alone until a later run passes: community pages wait, and a Brick asks
-  the speaker. It is measured against the higher of the bar it runs at and the bar its own test needed. A run that could not finish says
-  nothing and is made again in an hour.
+- **No repeated tests.** A model is tried on made-up items when it is added. It is not tested again by itself; wrong answers are found by
+  people's reports (decided 31 Dec 2026).
 - **Told afterwards.** The page says what was fixed in the last 48 hours. No one is asked anything.
 
 ## The contract with the listing side (SubjectGate)

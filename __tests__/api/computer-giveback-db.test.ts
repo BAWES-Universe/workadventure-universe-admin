@@ -43,6 +43,8 @@ const NOW = new Date();
 /** The 15th, noon UTC, of last month: jobs made from it (a few hours of them at most) never cross a UTC month, whenever the suite runs. */
 const MIDMONTH = new Date(Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth() - 1, 15, 12));
 const minutes = (n: number) => new Date(NOW.getTime() + n * 60_000);
+/** The last moment of NOW's UTC month: a give-back is counted in the month its job ended in, so the jobs made from NOW must not run past it. */
+const MONTH_END = Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth() + 1, 1) - 1_000;
 const people: string[] = [];
 let made = 0;
 const env = process.env.COMPUTER_PROVIDER;
@@ -81,7 +83,9 @@ let clock = 0;
 async function job(p: { id: string; brickId: string }, ending: { outcome: 'done' | 'failed'; cause?: 'ours' | 'agent'; turns?: number[]; run?: string }, before?: (jobId: string) => Promise<void>, origin: Date = NOW) {
   const at = clock;
   clock += 10;
-  const when = (n: number) => new Date(origin.getTime() + n * 60_000);
+  // In the last hours of a month the later jobs keep their 5 minutes and end just inside it, instead of starting in the next one
+  const begins = Math.min(origin.getTime() + at * 60_000, MONTH_END - 5 * 60_000);
+  const when = (n: number) => new Date(begins + (n - at) * 60_000);
   const started = await startJob({ botId: p.brickId, personId: p.id, title: 'Job' }, when(at));
   if (!started.ok) throw new Error('the job did not start');
   if (before) await before(started.job.id);
@@ -152,7 +156,7 @@ run('a computer job that failed on our side, and the bound on giving it back', (
     expect(third).toMatchObject({ status: 'failed', endedBy: null });
     expect(await timeOf(third.id)).toMatchObject({ personKey: `person:${sara.id}`, personId: sara.id });
     expect((await prisma.meterEvent.findUniqueOrThrow({ where: { eventId: `computer:${third.id}:call:c1` } })).personKey).toBe(`person:${sara.id}`);
-    expect((await computerView(sara.brickId, sara.id, minutes(40)))?.month?.leftFraction).toBeLessThan(1);
+    expect((await computerView(sara.brickId, sara.id, new Date(Math.min(minutes(40).getTime(), MONTH_END))))?.month?.leftFraction).toBeLessThan(1);
     // A sweep later does not turn it into a give-back
     await sweepComputers(minutes(50));
     expect(await givenBack(third.id)).toBe(false);

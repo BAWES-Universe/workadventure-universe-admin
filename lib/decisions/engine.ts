@@ -425,10 +425,6 @@ export function createEngine(deps: EngineDeps) {
       const saved = job.firstAnswer?.revisionId === revision.id ? job.firstAnswer.result : null;
       const before = await stillAllowed(null);
       if ('kind' in before) return before;
-      // A community model that got its made-up test pages wrong decides nothing until it passes again: the page waits
-      if (job.slot === 'discover-check' && job.mode === 'live' && !before.held && !subject.held && (await store.lastSelfTest(job.slot, revision.id))?.passed === false) {
-        return retryLater(revision.id, 'model_stopped', true, null, null, false);
-      }
       primary = saved ?? (await callRoute(job.slot, revision, input, false, revision.id));
       if (refusedForSpend(primary)) return waitForBudget(primary?.error?.code ?? 'spending_unavailable');
       if (!saved && second && primary.status === 'unsure') {

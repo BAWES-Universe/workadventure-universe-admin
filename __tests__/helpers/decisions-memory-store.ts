@@ -162,14 +162,6 @@ export class MemoryDecisionStore implements DecisionStore {
   spend = new Map<DecisionSlotId, SpendRecord>();
   /** Test seam: make the budget unreadable. */
   spendBroken = false;
-  async lastSelfTest(slot: DecisionSlotId, revisionId: string) {
-    const rows = this.events.filter((event) => event.slot === slot && event.revisionId === revisionId && event.action === 'selftest').reverse();
-    if (!rows.length) return null;
-    const evidence = rows.map((row) => row.evidence as { passed?: unknown; doubt?: boolean; again?: boolean } | null);
-    const verdict = evidence.findIndex((found) => typeof found?.passed === 'boolean');
-    const doubt = evidence.findIndex((found) => found?.doubt === true);
-    return { passed: verdict < 0 ? null : (evidence[verdict]?.passed as boolean), finished: typeof evidence[0]?.passed === 'boolean' && !evidence[0]?.again, doubt: doubt >= 0 && (verdict < 0 || doubt < verdict), at: rows[0].createdAt };
-  }
   async getSpend(slot: DecisionSlotId): Promise<SpendRecord> {
     if (this.spendBroken) throw new Error('ledger down');
     return { ...(this.spend.get(slot) ?? { committedMicros: 0, paidRejectRetries: null }) };
