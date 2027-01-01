@@ -123,8 +123,8 @@ export async function renewTransition(botId: string, state: Transition, epoch: n
  * `check` (when given) is the take-over check the row has from now on, written in the SAME update: a leader that dies cannot leave the new state with the old check
  * (a stale `anyway` or `running` that a later fence would read as a choice nobody made).
  */
-export async function finishTransition(botId: string, state: Transition, epoch: number, to: 'agent' | 'human_ready', check?: string | null): Promise<boolean> {
-  const { count } = await prisma.brickComputer.updateMany({
+export async function finishTransition(botId: string, state: Transition, epoch: number, to: 'agent' | 'human_ready', check?: string | null, db: Pick<Prisma.TransactionClient, 'brickComputer'> = prisma): Promise<boolean> {
+  const { count } = await db.brickComputer.updateMany({
     where: { botId, controlState: state, controlEpoch: epoch },
     data: { controlState: to, controlLeaseUntil: null, ...(to === 'human_ready' ? { humanReadyAt: new Date() } : {}), ...(check === undefined ? {} : { takeOverCheck: check }) },
   });

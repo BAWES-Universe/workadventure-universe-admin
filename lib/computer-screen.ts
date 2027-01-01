@@ -90,7 +90,7 @@ async function look(botId: string, personId: string, mode: ScreenMode, input?: {
   if (mode === 'input') {
     // The person's input needs the fence proved (human_ready) under the epoch the ticket was made for, and a job that is theirs
     if (!input || row.controlState !== 'human_ready' || row.controlEpoch !== input.epoch) return { ok: false, reason: 'not_taken_over' };
-    if ((await prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person' } })) === 0) return { ok: false, reason: 'not_taken_over' };
+    if ((await prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person', OR: [{ route: { not: 'browser' } }, { browserUsedAt: { not: null } }] } })) === 0) return { ok: false, reason: 'not_taken_over' };
     if (authorize && !(await authorizeHumanInput(botId, input.epoch, authorize.leaseMs, authorize.socket))) return { ok: false, reason: 'not_taken_over' };
     return { ok: true, ref: row.providerRef, mode };
   }

@@ -16,6 +16,14 @@ import { createBrick } from '@/lib/brick-create';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { CONTROL_TIMING } from '@/lib/computer-control';
+import { loadOwnerSignIns } from '@/lib/computer-owner-signins';
+import { endPhonePage } from '@/lib/computer-phone';
+import { underLookLock } from '@/lib/computer-look-lock';
+
+jest.mock('@/lib/computer-look-lock', () => {
+  const actual = jest.requireActual('@/lib/computer-look-lock');
+  return { ...actual, underLookLock: jest.fn(actual.underLookLock) };
+});
 import { checkScreen, openScreen, screenTicket } from '@/lib/computer-screen';
 import { FakeComputerProvider, setComputerProviderForTests } from '@/lib/computer-provider';
 import { cancelJob, pauseJob, resumeJob } from '@/lib/computer-job-controls';
@@ -33,6 +41,7 @@ let made = 0;
 let provider: FakeComputerProvider;
 /** What the pretend browser says it holds, and what the sign-in commands were asked to do. */
 let cookies = 0;
+let replayed = false;
 let asked: string[] = [];
 let loadFails = false;
 let keepFails = false;
@@ -87,10 +96,12 @@ run('“Open browser”, in a real database', () => {
     Object.assign(CONTROL_TIMING, { openLeaseMs: 60, inputLeaseMs: 60, pollMs: 10, joinMs: 4000 });
   });
   beforeEach(async () => {
+    jest.mocked(underLookLock).mockReset().mockImplementation(jest.requireActual('@/lib/computer-look-lock').underLookLock);
     await wipe();
     await seedGiveBackLimits();
     await prisma.brickComputer.deleteMany({ where: { bot: { ownerId: { in: people } } } });
     cookies = 0;
+    replayed = false;
     asked = [];
     loadFails = false;
     keepFails = false;
@@ -106,7 +117,7 @@ run('“Open browser”, in a real database', () => {
       if (action && command.includes('owner-signins')) {
         asked.push(action);
         if ((action === 'load' && loadFails) || (action === 'keep' && keepFails) || ((action === 'forget' || action === 'drop') && deleteFails)) return { exitCode: 1, stdout: '' };
-        return { stdout: `signins=1 cookies=${cookies}\n` };
+        return { stdout: `signins=1 cookies=${cookies}${action === 'load' && replayed ? ' replayed=1' : ''}\n` };
       }
       const phone = command.includes('phone-layout.py') ? /^ACTION="(on|off)"$/m.exec(command)?.[1] : undefined;
       if (phone) {
@@ -157,6 +168,109 @@ run('“Open browser”, in a real database', () => {
     const omar = await person('omar');
     expect(await openBrowser(sara.brickId, omar.id, 'Browser', NOW)).toEqual({ ok: false, reason: 'not_found' });
     expect(await browserPage(sara.brickId, omar.id)).toBe('not_found');
+  });
+
+  it('keeps input closed until the browser is initialized, including on a previously interrupted opening', async () => {
+    const sara = await person('sara');
+    const botId = sara.brickId;
+    await prisma.brickComputer.update({ where: { botId }, data: { signInsKeptFor: sara.id } });
+    cookies = 1;
+    const seen: unknown[] = [];
+    during = async (command) => {
+      if (/^ACTION="load"$/m.test(command)) seen.push([(await computerOf(botId)).controlState, (await screenTicket(botId, sara.id, 'input')).ok]);
+    };
+    expect((await openBrowser(botId, sara.id, 'Browser')).ok).toBe(true);
+    const ticket = await screenTicket(botId, sara.id, 'input');
+    expect(ticket.ok).toBe(true);
+    await prisma.computerJob.updateMany({ where: { botId }, data: { browserUsedAt: null, createdAt: minutes(-5) } });
+    expect(await screenTicket(botId, sara.id, 'input')).toMatchObject({ ok: false, reason: 'not_taken_over' });
+    if (ticket.ok) expect(await checkScreen(ticket.ticket)).toMatchObject({ ok: false, reason: 'not_taken_over' });
+    expect((await openBrowser(botId, sara.id, 'Browser')).ok).toBe(true);
+    // A take-over that finds an unfinished browser cannot grant input either. The next explicit opening resumes its fence, once.
+    await prisma.computerJob.updateMany({ where: { botId }, data: { browserUsedAt: null, createdAt: minutes(-5) } });
+    await prisma.brickComputer.update({ where: { botId }, data: { controlState: 'fencing', controlLeaseUntil: null } });
+    expect((await takeOver(botId, sara.id)).ok).toBe(false);
+    expect((await screenTicket(botId, sara.id, 'input')).ok).toBe(false);
+    expect((await openBrowser(botId, sara.id, 'Browser')).ok).toBe(true);
+    expect(seen).toEqual([['fencing', false], ['fencing', false], ['fencing', false]]);
+    expect((await screenTicket(botId, sara.id, 'input')).ok).toBe(true);
+  });
+
+  it('drains input before saving a browser and holds the job until the save finishes', async () => {
+    const sara = await person('sara');
+    const botId = sara.brickId;
+    await openBrowser(botId, sara.id, 'Browser');
+    const until = new Date(Date.now() + 500);
+    await prisma.brickComputer.update({ where: { botId }, data: { humanInputUntil: until } });
+    const seen: unknown[] = [];
+    during = async (command) => {
+      if (/^ACTION="keep"$/m.test(command)) {
+        seen.push([Date.now() >= until.getTime(), (await computerOf(botId)).controlState, (await jobsOf(botId))[0].status, (await screenTicket(botId, sara.id, 'input')).ok]);
+      }
+    };
+    expect((await handBack(botId, sara.id)).ok).toBe(true);
+    await settled(botId);
+    expect(seen).toEqual([[true, 'returning', 'waiting', false]]);
+  });
+
+  it('rechecks the control epoch before asking where the browser is', async () => {
+    const sara = await person('sara');
+    const botId = sara.brickId;
+    await openBrowser(botId, sara.id, 'Browser');
+    let sent = false;
+    during = async (command) => { if (/^ACTION="where"$/m.test(command)) sent = true; };
+    jest.mocked(underLookLock).mockImplementationOnce(async (id, run) => {
+      await prisma.brickComputer.update({ where: { botId }, data: { controlEpoch: { increment: 1 } } });
+      return jest.requireActual('@/lib/computer-look-lock').underLookLock(id, run);
+    });
+    expect(await browserPage(botId, sara.id)).toBeNull();
+    expect(sent).toBe(false);
+  });
+
+  it('does not wake a machine that rested before phone cleanup, and retries during return', async () => {
+    const sara = await person('sara');
+    const botId = sara.brickId;
+    await openBrowser(botId, sara.id, 'Browser');
+    await prisma.brickComputer.update({ where: { botId }, data: { phonePageOn: true, controlState: 'returning' } });
+    jest.mocked(underLookLock).mockImplementationOnce(async (id, run) => {
+      await prisma.brickComputer.update({ where: { botId }, data: { machine: 'resting' } });
+      return jest.requireActual('@/lib/computer-look-lock').underLookLock(id, run);
+    });
+    expect(await endPhonePage(botId)).toBe(false);
+    expect(asked).not.toContain('phone-off');
+    await prisma.brickComputer.update({ where: { botId }, data: { machine: 'working' } });
+    expect(await endPhonePage(botId)).toBe(true);
+    expect(asked).toContain('phone-off');
+  });
+
+  it('checks pending deletion even when no retained owner is marked', async () => {
+    const sara = await person('sara');
+    const botId = sara.brickId;
+    await openBrowser(botId, sara.id, 'Browser');
+    await prisma.brickComputer.update({ where: { botId }, data: { signInsKeptFor: null, signInsDeleteDue: 'all' } });
+    expect(await loadOwnerSignIns(botId, sara.id)).toBe(false);
+    expect(signIns()).toEqual([]);
+  });
+
+  it('retires a missing copy without clearing a newer save for the same owner', async () => {
+    const sara = await person('sara');
+    const botId = sara.brickId;
+    await openBrowser(botId, sara.id, 'Browser');
+    await prisma.brickComputer.update({ where: { botId }, data: { signInsKeptFor: sara.id } });
+    // A replay that accepted nothing still had a saved copy.
+    replayed = true;
+    expect(await loadOwnerSignIns(botId, sara.id)).toBe(true);
+    expect((await computerOf(botId)).signInsKeptFor).toBe(sara.id);
+    replayed = false;
+    expect(await loadOwnerSignIns(botId, sara.id)).toBe(true);
+    expect((await computerOf(botId)).signInsKeptFor).toBeNull();
+    expect((await computerView(botId, sara.id))?.signInsKept).toBeUndefined();
+    await prisma.brickComputer.update({ where: { botId }, data: { signInsKeptFor: sara.id, updatedAt: minutes(-5) } });
+    during = async (command) => {
+      if (/^ACTION="load"$/m.test(command)) await prisma.brickComputer.update({ where: { botId }, data: { signInsKeptFor: sara.id } });
+    };
+    expect(await loadOwnerSignIns(botId, sara.id)).toBe(true);
+    expect((await computerOf(botId)).signInsKeptFor).toBe(sara.id);
   });
 
   it('says only the site the open page is on, and nothing once it is handed back', async () => {

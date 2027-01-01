@@ -55,10 +55,11 @@ export function ownerSignInsCommand(action: OwnerSignInsAction, personId: string
 }
 
 /** The last line the command printed: how many cookies it kept or put back, or null when it did not do what it was asked. */
-export function readOwnerSignInsAnswer(exitCode: number, stdout: string): { cookies: number } | null {
+export function readOwnerSignInsAnswer(exitCode: number, stdout: string): { cookies: number; replayed?: true } | null {
   const line = stdout.split('\n').map((one) => one.trim()).filter((one) => one.startsWith('signins=')).at(-1) ?? '';
-  const done = /^signins=1 cookies=([0-9]+)$/.exec(line);
-  return exitCode === 0 && done ? { cookies: Number(done[1]) } : null;
+  const done = /^signins=1 cookies=([0-9]+)( replayed=1)?$/.exec(line);
+  if (exitCode !== 0 || !done) return null;
+  return done[2] ? { cookies: Number(done[1]), replayed: true } : { cookies: Number(done[1]) };
 }
 
 export const OWNER_SIGNINS_SCRIPT = String.raw`set -u
@@ -167,7 +168,8 @@ except Exception as error:
             put += 1
         except Exception as error:
             refused(error)
-print("signins=1 cookies=%d" % put)
+# Distinguish a completed replay with no accepted entries from a missing copy.
+print("signins=1 cookies=%d" % put if put else "signins=1 cookies=0 replayed=1")
 PYEND
 CODE=$?
 [ "$ACTION" = "forget" ] && [ "$CODE" = "3" ] || exit "$CODE"

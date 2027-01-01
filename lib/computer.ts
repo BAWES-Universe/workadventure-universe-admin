@@ -35,8 +35,8 @@ import {
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
 import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, readBesideJob, showOnScreen, untilLooked, untilScreenWritten } from '@/lib/computer-screen-home';
-import { endPhonePage, openAddress, turnPhonePageOn } from '@/lib/computer-phone';
-import { phonePageCommand, readWhereAnswer, type PhonePageArea, type PhoneSize } from '@/lib/computer-phone-script';
+import { currentPage, endPhonePage, openAddress, turnPhonePageOn } from '@/lib/computer-phone';
+import type { PhonePageArea, PhoneSize } from '@/lib/computer-phone-script';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -340,7 +340,7 @@ export async function computerView(botId: string, ownerId: string, now: Date = n
     available,
     on: !!row && row.enabled,
     ...(available && row?.enabled ? { browser: { idleMinutes: (await getBrickLimits()).browserIdleMinutes, size: { cpu: BRICK_SHAPE.cpu, memoryGb: BRICK_SHAPE.memory, diskGb: BRICK_SHAPE.disk } } } : {}),
-    ...(row?.signInsKeptFor === ownerId ? { signInsKept: true as const } : {}),
+    ...(row?.providerRef && !row.signInsDeleteDue && row.signInsKeptFor === ownerId ? { signInsKept: true as const } : {}),
     ...(row?.controlState === 'returning' || (row?.controlState === 'fencing' && row.takeOverCheck !== 'blocked') ? { screenChangingHands: true } : {}),
     machine: (row?.machine ?? 'none') as MachineState,
     job: holding ? viewed(holding) : null,
@@ -4777,6 +4777,8 @@ async function secureMachine(botId: string, stillLeader?: StillLeader, anyway = 
   return 'proved';
 }
 
+type BrowserOpening = { id: string; ownerId: string; began: number; failed?: boolean };
+
 type Fenced = 'ready' | 'idle' | 'unproved' | 'lost' | 'blocked';
 
 /**
@@ -4788,7 +4790,7 @@ type Fenced = 'ready' | 'idle' | 'unproved' | 'lost' | 'blocked';
  * A fence that cannot be proved leaves control in `fencing`: the person has no input and nothing is lost, and the next request or the
  * sweep tries again. `epoch` is null only for a computer with no row.
  */
-async function leadFence(botId: string, epoch: number | null, now: Date, anyway = false): Promise<Fenced> {
+async function leadFence(botId: string, epoch: number | null, now: Date, anyway = false, opening?: BrowserOpening): Promise<Fenced> {
   const mine = async () => epoch === null || (await renewTransition(botId, 'fencing', epoch));
   let rounds = 0;
   // The person chose to go on with a program still running (the fence could not stop it): said on the computer's row before they have the screen
@@ -4851,7 +4853,39 @@ async function leadFence(botId: string, epoch: number | null, now: Date, anyway 
     await retireScreenBack(botId);
     return 'ready';
   }
-  const reached = await finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null);
+  let reached: boolean;
+  if (opening) {
+    // No screen input while the owner's browser is being prepared. A stopped machine may need to wake after the fence.
+    const up = await wakeIfStopped(botId, { ms: powerTiming().waitMs, dead: false }, 'person');
+    if (up !== 'up' || (await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true } }))?.machine !== 'working'
+      || !(await deleteDueSignIns(botId)) || !(await loadOwnerSignIns(botId, opening.ownerId))) {
+      opening.failed = true;
+      await finishTransition(botId, 'fencing', epoch, 'agent', null);
+      return 'unproved';
+    }
+    // The start of counted time and the right to use the screen are one handover, under this leader's epoch.
+    reached = await prisma.$transaction(async (tx) => {
+      if (!(await renewTransition(botId, 'fencing', epoch, tx))) return false;
+      const at = new Date(now.getTime() + (Date.now() - opening.began));
+      const handed = await tx.computerJob.updateMany({
+        where: { id: opening.id, botId, personId: opening.ownerId, route: 'browser', status: 'waiting', control: 'person', browserUsedAt: null },
+        data: { browserUsedAt: at, stretchStarted: at, secondsRun: 0, leaseVersion: { increment: 1 } },
+      });
+      return handed.count === 1 && finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null, tx);
+    });
+    if (!reached) {
+      opening.failed = true;
+      await finishTransition(botId, 'fencing', epoch, 'agent', null);
+      return 'unproved';
+    }
+  } else {
+    // A normal take-over or the sweep cannot finish an interrupted browser opening.
+    if (await prisma.computerJob.count({ where: { botId, route: 'browser', status: 'waiting', browserUsedAt: null } })) {
+      await releaseLease(botId, 'fencing', epoch);
+      return 'unproved';
+    }
+    reached = await finishTransition(botId, 'fencing', epoch, 'human_ready', accepted ? 'running' : null);
+  }
   // A status that changed while the fence held Home's writes off (a job that ended or began to wait) was not written: it is, now that the person has the computer
   if (reached) {
     showAfterHandsChanged(botId);
@@ -4891,7 +4925,7 @@ async function afterTakeOver(botId: string): Promise<Control> {
  * `still_running` (post 0.5.0, 1B): the fence ran and a program the agent left behind is still running, which the fence could not stop. Nothing was stopped; the
  * person is asked (see `restartComputer`), or says `anyway`, which goes on with it running and says so on the computer until the hand back.
  */
-export async function takeOver(botId: string, ownerId: string, now: Date = new Date(), options: { anyway?: boolean } = {}): Promise<Control> {
+export async function takeOver(botId: string, ownerId: string, now: Date = new Date(), options: { anyway?: boolean } = {}, opening?: BrowserOpening): Promise<Control> {
   const anyway = options.anyway === true;
   if (!(await brickOf(botId, ownerId))) return { ok: false, reason: 'not_found' };
   const deadline = Date.now() + CONTROL_TIMING.joinMs;
@@ -4903,12 +4937,14 @@ export async function takeOver(botId: string, ownerId: string, now: Date = new D
       break;
     }
     const t = Date.now();
-    if (row.state === 'agent' || (row.state === 'human_ready' && (await hasStragglers(botId)))) {
+    // A resumed fence (or another opener) may already have committed this handover while we joined it.
+    if (opening && row.state === 'human_ready' && await prisma.computerJob.count({ where: { id: opening.id, botId, status: 'waiting', control: 'person', browserUsedAt: { not: null } } })) break;
+    if (row.state === 'agent' || (row.state === 'human_ready' && (opening || (await hasStragglers(botId))))) {
       // A computer the person already has, with a program running that they chose to go on with, keeps that choice when a job joined later and the fence runs again
       const goOn = anyway || (row.state === 'human_ready' && (await anywayChosen(botId)));
       const epoch = await beginTransition(botId, row.state, row.epoch, 'fencing');
       if (epoch === null) continue;
-      const done = await leadFence(botId, epoch, now, goOn);
+      const done = await leadFence(botId, epoch, now, goOn, opening);
       if (done === 'unproved') return { ok: false, reason: 'not_secured' };
       if (done === 'blocked') return { ok: false, reason: 'still_running' };
       if (done === 'lost') continue;
@@ -4926,7 +4962,7 @@ export async function takeOver(botId: string, ownerId: string, now: Date = new D
       const resumed = await resumeTransition(botId, row);
       if (resumed === null) continue;
       if (row.state === 'fencing') {
-        const done = await leadFence(botId, resumed, now, anyway || (await anywayChosen(botId)));
+        const done = await leadFence(botId, resumed, now, anyway || (await anywayChosen(botId)), opening);
         if (done === 'unproved') return { ok: false, reason: 'not_secured' };
         if (done === 'blocked') return { ok: false, reason: 'still_running' };
       } else if ((await finishReturnOf(botId, resumed)) === 'pending') {
@@ -5049,7 +5085,7 @@ async function restartBankedStretches(botId: string, now: Date): Promise<void> {
  *   4. only then does control become Brick's.
  * Brick is not admitted at any point before step 4, whatever state the jobs are in.
  */
-async function finishReturn(botId: string, epoch: number | null, restart = false): Promise<'back' | 'lost' | 'pending'> {
+async function finishReturn(botId: string, epoch: number | null, restart = false, browserId?: string): Promise<'back' | 'lost' | 'pending'> {
   const mine = async () => epoch === null || (await renewTransition(botId, 'returning', epoch));
   if (epoch !== null) await drainHumanInput(botId);
   // Brick never gets the computer back as a phone (see lib/computer-phone): while that cannot be done the return stays pending, and is asked again
@@ -5059,6 +5095,16 @@ async function finishReturn(botId: string, epoch: number | null, restart = false
   }
   if (!(await mine())) return 'lost';
   // Asked until a pass finds none: a job that joined the person while the others were being handed back is found by the next pass
+  if (browserId) {
+    // A browser is the owner's own job. Keep it held through the snapshot, after all granted input has drained.
+    let written = (): void => undefined;
+    const saved = new Promise<void>((resolve) => (written = resolve));
+    const ending = endJob(browserId, 'stopped', 'person', new Date(), true, undefined, true, null, false, { written });
+    await Promise.race([saved, ending]);
+    afterAnswer(ending);
+    if (epoch !== null && !(await finishTransition(botId, 'returning', epoch, 'agent', null))) return 'lost';
+    return 'back';
+  }
   for (let round = 0; round < 5; round++) {
     // The person's own hand back ends the ask a restart was offered for (the next ask offers one again); a restart's own return keeps it, so it is offered once per ask
     const back = await prisma.computerJob.updateMany({ where: { botId, status: 'waiting', control: 'person' }, data: { status: 'running', control: 'brick', waitingFor: null, readyWhat: null, readyWhere: null, leaseVersion: { increment: 1 }, ...(restart ? {} : { restartedAt: null }) } });
@@ -5115,7 +5161,9 @@ async function restartSteps(botId: string, epoch: number): Promise<'back' | 'los
  */
 async function finishReturnOf(botId: string, epoch: number): Promise<'back' | 'lost' | 'failed' | 'pending'> {
   const check = (await prisma.brickComputer.findUnique({ where: { botId }, select: { takeOverCheck: true } }))?.takeOverCheck ?? null;
-  return check === 'restarting' ? restartSteps(botId, epoch) : finishReturn(botId, epoch);
+  if (check === 'restarting') return restartSteps(botId, epoch);
+  const browser = await prisma.computerJob.findFirst({ where: { botId, route: 'browser', status: 'waiting', control: 'person' }, select: { id: true } });
+  return finishReturn(botId, epoch, false, browser?.id);
 }
 
 /** Whether a restart can still be offered for the ask that is open: none of the Brick's live jobs has had one since the person last had the screen. */
@@ -5201,31 +5249,21 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
   if (!(await brickOf(botId, ownerId))) return { ok: false, reason: 'not_found' };
   // The owner's own open browser is not given back to Brick: there is nothing for it to carry on with, so it closes
   const browsing = await prisma.computerJob.findFirst({ where: { botId, route: 'browser', status: { in: ['running', 'waiting'] } }, select: { id: true } });
-  if (browsing) {
-    // Answered once the ending is written (the game waits 20 s): listing and clearing the files, the copy, resting the machine and the next job go on after the answer
-    let written = (): void => undefined;
-    const saved = new Promise<void>((resolve) => (written = resolve));
-    await endPhonePage(botId);
-    const ending = endJob(browsing.id, 'stopped', 'person', new Date(), true, undefined, true, null, false, { written });
-    await Promise.race([saved, ending]);
-    afterAnswer(ending);
-    return { ok: true, job: jobView(await prisma.computerJob.findUniqueOrThrow({ where: { id: browsing.id }, include: JOB_INCLUDE })) };
-  }
   const deadline = Date.now() + CONTROL_TIMING.joinMs;
   for (;;) {
     const row = await readControl(botId);
     if (!row) {
       // No transition to hold open here (no lease to let go): a return that could not wake the machine yet is answered as on its way, and the next request or the sweep asks again (Sentry on #1040)
-      if ((await finishReturn(botId, null)) === 'pending') return { ok: false, reason: 'in_progress' };
+      if ((await finishReturn(botId, null, false, browsing?.id)) === 'pending') return { ok: false, reason: 'in_progress' };
       break;
     }
     const t = Date.now();
-    const personHolds = row.state === 'agent' ? (await prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person' } })) > 0 : false;
+    const personHolds = row.state === 'agent' ? !!browsing || (await prisma.computerJob.count({ where: { botId, status: 'waiting', control: 'person' } })) > 0 : false;
     if (row.state === 'human_ready' || personHolds || (row.state === 'fencing' && leaseLapsed(row, t))) {
       // From `fencing` with its leader gone (a fence that was never proved): the person never had input, so there is nothing to drain
       const epoch = await beginTransition(botId, row.state, row.epoch, 'returning');
       if (epoch === null) continue;
-      const finished = await finishReturn(botId, epoch);
+      const finished = await finishReturn(botId, epoch, false, browsing?.id);
       if (finished === 'lost') continue;
       if (finished === 'pending') return { ok: false, reason: 'in_progress' };
       break;
@@ -5239,7 +5277,7 @@ export async function handBack(botId: string, ownerId: string): Promise<Control>
     if (t >= deadline) return { ok: false, reason: 'in_progress' };
     await sleep(CONTROL_TIMING.pollMs);
   }
-  const job = await prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], include: JOB_INCLUDE });
+  const job = browsing ? await prisma.computerJob.findUnique({ where: { id: browsing.id }, include: JOB_INCLUDE }) : await prisma.computerJob.findFirst({ where: { botId, status: { in: ['running', 'waiting'] } }, orderBy: [{ writes: 'desc' }, { createdAt: 'asc' }], include: JOB_INCLUDE });
   // Control is Brick's again: Home gets what is true now, whether or not a job is left (a final write a fence turned away is made here, as the final one)
   showAfterHandsChanged(botId);
   if (!job) return { ok: false, reason: 'nothing_waiting' };
@@ -5293,33 +5331,23 @@ export async function openBrowser(botId: string, ownerId: string, title: string,
       return { ok: false, reason: left?.queuedFor === 'allowance' ? 'allowance' : left?.queuedFor === 'pool' ? 'pool' : 'busy' };
     }
   }
-  let control = await takeOver(botId, ownerId, now);
+  const opening: BrowserOpening | undefined = session.used ? undefined : { id: session.id, ownerId, began };
+  let control = await takeOver(botId, ownerId, now, {}, opening);
   // A program an earlier job left running: nothing of the owner's is open yet, so the computer is restarted and taken again rather than shared with it
   if (!control.ok && control.reason === 'still_running') {
     await restartComputer(botId, ownerId, now);
-    control = await takeOver(botId, ownerId, now);
+    control = await takeOver(botId, ownerId, now, {}, opening);
   }
   const give = async (reason: BrowserRefusal): Promise<BrowserOpened> => {
     // Only a browser whose screen was never theirs is closed by a tap that failed: one that is open and in use stays open
     await endJob(session.id, 'stopped', 'person', new Date(), true, undefined, true, null, false, { still: { browserUsedAt: null } });
     return { ok: false, reason };
   };
+  if (opening?.failed) return give('failed');
   if (!control.ok || control.job.id !== session.id) return give(!control.ok && control.reason === 'not_secured' ? 'not_secured' : 'busy');
-  // The take over may have stopped the machine to prove nothing else drives it: it is up again before the screen, and its time, are theirs
-  const up = await wakeIfStopped(botId, { ms: powerTiming().waitMs, dead: false }, 'person');
-  if (up !== 'up' || (await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true } }))?.machine !== 'working') return give('failed');
-  if (!session.used) {
-    // Their sign-ins go in before anything they do can be kept over them: a browser without them is not handed over (closing it then keeps nothing). Nor is one that may
-    // still hold sign-ins that were thrown away
-    if (!(await deleteDueSignIns(botId)) || !(await loadOwnerSignIns(botId, ownerId))) return give('failed');
-    // The screen is theirs from here, and so is the time: what waking, securing and loading took is not booked against them
-    const at = new Date(now.getTime() + (Date.now() - began));
-    const handed = await prisma.computerJob.updateMany({
-      where: { id: session.id, browserUsedAt: null, status: { in: ['running', 'waiting'] } },
-      data: { browserUsedAt: at, stretchStarted: at, secondsRun: 0, leaseVersion: { increment: 1 } },
-    });
-    // It ended while it was being opened (and no other tap handed it over either)
-    if (handed.count === 0 && (await prisma.computerJob.count({ where: { id: session.id, status: { in: ['running', 'waiting'] }, NOT: { browserUsedAt: null } } })) === 0) return give('failed');
+  if (session.used) {
+    const up = await wakeIfStopped(botId, { ms: powerTiming().waitMs, dead: false }, 'person');
+    if (up !== 'up' || (await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true } }))?.machine !== 'working') return give('failed');
   }
   return { ok: true, job: control.job };
 }
@@ -5385,8 +5413,7 @@ export async function browserPage(botId: string, ownerId: string): Promise<{ hos
   const provider = providerFor(row);
   if (open === 0 || !row?.providerRef || !provider || row.machine !== 'working' || row.controlState !== 'human_ready') return null;
   try {
-    const done = await provider.exec(row.providerRef, phonePageCommand('where'), { timeoutMs: 8_000 });
-    return done.truncated ? null : readWhereAnswer(done.exitCode, done.stdout);
+    return await currentPage(botId, row.providerRef, row.controlEpoch);
   } catch {
     return null;
   }

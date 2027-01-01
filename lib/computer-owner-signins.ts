@@ -20,13 +20,13 @@ export type SignInsToDelete = 'file' | 'all';
 
 /** The awake machine of this Brick on this server's provider, or null: a command is never what wakes one. */
 async function awakeMachine(botId: string) {
-  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, provider: true, providerRef: true, signInsKeptFor: true, signInsForgottenAt: true, signInsDeleteDue: true } });
+  const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { machine: true, provider: true, providerRef: true, updatedAt: true, signInsKeptFor: true, signInsForgottenAt: true, signInsDeleteDue: true } });
   const provider = getComputerProvider();
   if (!row?.providerRef || !provider || row.provider !== provider.kind || row.machine !== 'working') return null;
-  return { provider, ref: row.providerRef, keptFor: row.signInsKeptFor, forgottenAt: row.signInsForgottenAt, due: row.signInsDeleteDue as SignInsToDelete | null };
+  return { provider, ref: row.providerRef, updatedAt: row.updatedAt, keptFor: row.signInsKeptFor, forgottenAt: row.signInsForgottenAt, due: row.signInsDeleteDue as SignInsToDelete | null };
 }
 
-async function run(machine: NonNullable<Awaited<ReturnType<typeof awakeMachine>>>, action: OwnerSignInsAction, personId: string): Promise<{ cookies: number } | null> {
+async function run(machine: NonNullable<Awaited<ReturnType<typeof awakeMachine>>>, action: OwnerSignInsAction, personId: string): Promise<ReturnType<typeof readOwnerSignInsAnswer>> {
   try {
     const places = action === 'keep' ? { ...OWNER_SIGNINS_PLACES, answerWait: KEEP_ANSWER_WAIT_S } : OWNER_SIGNINS_PLACES;
     const done = await machine.provider.exec(machine.ref, ownerSignInsCommand(action, personId, places), { user: 'root', timeoutMs: COMMAND_MS[action] });
@@ -74,16 +74,23 @@ export async function deleteDueSignIns(botId: string): Promise<boolean> {
 export async function loadOwnerSignIns(botId: string, personId: string): Promise<boolean> {
   if (!isSafePersonId(personId)) return true;
   const machine = await awakeMachine(botId);
+  if (machine?.due) return false;
   if (!machine || machine.keptFor !== personId) return true;
-  if (machine.due) return false;
-  const loaded = (await run(machine, 'load', personId)) !== null;
+  const loaded = await run(machine, 'load', personId);
   // Forgotten while they were being put back: they are taken out again
   const now = await prisma.brickComputer.findUnique({ where: { botId }, select: { signInsForgottenAt: true } });
   if (now?.signInsForgottenAt?.getTime() !== machine.forgottenAt?.getTime()) {
     await discardSignIns(botId, 'all');
     return deleteDueSignIns(botId);
   }
-  return loaded;
+  // An empty or absent saved copy has nothing left to offer. A later save, even for this same owner, wins.
+  if (loaded?.cookies === 0 && !loaded.replayed) {
+    await prisma.brickComputer.updateMany({
+      where: { botId, providerRef: machine.ref, updatedAt: machine.updatedAt, signInsKeptFor: personId, signInsForgottenAt: machine.forgottenAt, signInsDeleteDue: null },
+      data: { signInsKeptFor: null },
+    });
+  }
+  return loaded !== null;
 }
 
 /**
