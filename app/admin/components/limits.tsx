@@ -820,6 +820,20 @@ export function brickLimits(values: BrickLimits): Limit[] {
       ],
     },
     {
+      id: 'checkRounds',
+      label: 'Steps one check may take',
+      hint: 'A reminder, briefing, watch or goal thinks and uses Apps in steps. On its last one it reports what it found and what is left.',
+      unit: 'steps',
+      value: values.checkRounds,
+      recommended: recommended.checkRounds,
+      note: 'Applies from the next check. More steps use more of the person’s usage.',
+      options: [
+        { value: 8, label: '8 steps', meaning: 'A short check.' },
+        { value: 20, label: '20 steps', meaning: 'Several lookups.' },
+        { value: 40, label: '40 steps', meaning: 'Long checks.' },
+      ],
+    },
+    {
       id: 'computerSteps',
       label: 'Steps of a computer job kept for its Activity',
       hint: 'Activity lists what a computer job has done so far, step by step, beside Watch and Files. A job that takes more steps than this keeps the newest ones.',
