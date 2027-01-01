@@ -670,7 +670,7 @@ export class Agent37ComputerProvider implements ComputerProvider {
     if (instance.status !== 'running') {
       const existing = await this.copies.latest(botId);
       const sleptAt = instance.slept_at ? instance.slept_at * 1000 : null;
-      if (existing && (instance.status === 'stopped' || (sleptAt !== null && existing.savedAt.getTime() >= sleptAt - FRESH_COPY_MS))) return existing;
+      if (existing && (instance.status === 'stopped' || (sleptAt !== null && (existing.uploadedAt ?? existing.savedAt).getTime() >= sleptAt - FRESH_COPY_MS))) return existing;
       // No copy that is as the machine was left: it is woken once, for this
       await this.wake(ref);
     }

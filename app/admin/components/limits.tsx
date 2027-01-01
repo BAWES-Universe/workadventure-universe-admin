@@ -39,6 +39,7 @@ export interface LimitOption {
   meaning: string;
 }
 export interface Limit {
+  locale?: 'ar-SA' | 'en-US';
   id: string;
   label: string;
   hint: string;
@@ -108,6 +109,8 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
       onClick={onOpen}
       // The Budget page links straight to a row
       id={`limit-${limit.id}`}
+      dir={limit.locale === 'ar-SA' ? 'rtl' : undefined}
+      lang={limit.locale}
       data-testid={`limit-${limit.id}`}
       className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-start transition-colors hover:border-foreground/20"
     >
@@ -172,6 +175,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
         {limit.options.map((option) => (
           <PickCard
             key={option.value}
+            className={limit.locale === 'ar-SA' ? 'text-start' : undefined}
             role="radio"
             picked={picked === option.value}
             onClick={() => setPicked(option.value)}
@@ -190,7 +194,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
         )}
         {!limit.fixedSteps && (
           <>
-            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title={ar ? 'قيمة أخرى' : 'Other'} />
+            <PickCard className={limit.locale === 'ar-SA' ? 'text-start' : undefined} role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title={ar ? 'قيمة أخرى' : 'Other'} />
             {picked === 'other' && (
               <span className="grid gap-1.5 px-3.5">
                 <span className="flex items-center gap-2">
@@ -269,7 +273,7 @@ export function LimitGroup({ title, note, limits, onChange }: { title: string; n
           }}
         />
       ))}
-      <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint}>
+      <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.locale === 'ar-SA' ? <span lang="ar-SA" dir="rtl" className="block text-start">{open.label}</span> : open?.label ?? ''} description={open?.hint}>
         {open && (
           <LimitChoices
             key={opening}
@@ -645,7 +649,8 @@ export function fairUsageLimits(values: FairUsage): Limit[] {
  * suggests another. The Brick for guests (game #1997): its own allowance, apart from the replies a guest gets from a
  * host's bots, so a guest who talks to it can still talk to a host's bots as much as before.
  */
-export function brickLimits(values: BrickLimits): Limit[] {
+export function brickLimits(values: BrickLimits, locale: 'en-US' | 'ar-SA' = 'en-US'): Limit[] {
+  const arabic = locale === 'ar-SA';
   const recommended = BRICK_LIMITS_RECOMMENDED;
   return withRanges([
     {
@@ -899,6 +904,34 @@ export function brickLimits(values: BrickLimits): Limit[] {
         { value: 20, label: '20%', meaning: 'Chat keeps most of it.' },
         { value: 30, label: '30%', meaning: 'A steady balance.' },
         { value: 50, label: '50%', meaning: 'Half for goals and tasks.' },
+      ],
+    },
+    {
+      id: 'goalsComputerShare',
+      locale,
+      label: arabic ? 'حصة الأهداف والمهام من وقت الكمبيوتر المتاح للشخص' : 'Share of a person’s computer time that goals and tasks may use',
+      hint: arabic ? 'تُحسب الحصة من وقت الكمبيوتر المتاح كل شهر. لا يستخدم الهدف أو المتابعة أو الموجز الكمبيوتر إلا إذا سمح المالك بذلك لكل منها. وعند نفاد الحصة يتوقف استخدامه ليبقى وقت لطلبات الدردشة.' : 'Out of the computer time a person gets each month. A goal, watch or briefing uses a computer only when its owner turned that on for it. Past this share they stop using it, so what the person asks for in chat keeps room.',
+      unit: '%',
+      value: values.goalsComputerShare,
+      recommended: recommended.goalsComputerShare,
+      options: [
+        { value: 20, label: '20%', meaning: arabic ? 'يبقى معظم الوقت للدردشة.' : 'Chat keeps most of it.' },
+        { value: 30, label: '30%', meaning: arabic ? 'توازن بين الاستخدامين.' : 'A steady balance.' },
+        { value: 50, label: '50%', meaning: arabic ? 'النصف للأهداف والمهام.' : 'Half for goals and tasks.' },
+      ],
+    },
+    {
+      id: 'computerWarnPercent',
+      locale,
+      label: arabic ? 'التنبيه عند استهلاك معظم وقت الكمبيوتر لهذا الشهر' : 'Say that most of the month’s computer time is used',
+      hint: arabic ? 'عند بلوغ هذه النسبة، يُنبّه Brick صاحب الوقت وحده مرة واحدة في الشهر، مع رابط للاستخدام ودون ذكر أي رقم. اختر صفرًا لإيقاف التنبيه.' : 'At this much used, a Brick says it once that month, only to the person whose time it is, with a link to Usage and no number. 0 means it never says it.',
+      unit: '%',
+      value: values.computerWarnPercent,
+      recommended: recommended.computerWarnPercent,
+      options: [
+        { value: 0, label: arabic ? 'أبدًا' : 'Never', meaning: arabic ? 'لا يُرسل تنبيه قبل نفاد الوقت.' : 'Nothing is said before the time runs out.' },
+        { value: 75, label: '75%', meaning: arabic ? 'تنبيه مبكر.' : 'Early notice.' },
+        { value: 85, label: '85%', meaning: arabic ? 'تنبيه متأخر.' : 'Later notice.' },
       ],
     },
     {
@@ -1741,6 +1774,7 @@ export function useSaveVoiceKeyLimit() {
  * the "Say when nothing was saved" switch and fair usage. Each value is saved as soon as it is picked.
  */
 export function UniverseAiLimits() {
+  const { lang } = useAdminLanguage();
   const { addToast } = useToast();
   const [limits, setLimits] = useState<ServerLimits | null>(null);
   const [voice, setVoice] = useState<VoiceLimits | null>(null);
@@ -1999,7 +2033,7 @@ export function UniverseAiLimits() {
             title="Bricks"
             note="Every member starts with these, so nothing is switched on per person. The starting values come from our own test on the dev server."
             // The Bricks limits that were read stay when only the allowance could not be read; its row comes in once it is
-            limits={[...(allowance ? [computerAllowanceLimit(allowance.micros)] : []), ...brickLimits(limits.bricks)]}
+            limits={[...(allowance ? [computerAllowanceLimit(allowance.micros)] : []), ...brickLimits(limits.bricks, lang)]}
             onChange={(id, value) => (id === COMPUTER_ALLOWANCE_ID ? saveAllowance(value) : save({ bricks: { [id]: value } }))}
           />
           {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed)} onChange={saveInstant} />}

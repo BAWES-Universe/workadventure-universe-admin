@@ -90,6 +90,28 @@ run('goals and tasks on the Usage page', () => {
     expect(await goalsRoom(omar.id)).not.toHaveProperty('whole');
   });
 
+  it('excludes only the latest recoverable run’s own steps and daily slot from its wait, never from totals', async () => {
+    const owner = await person('recover');
+    await openWindow(owner);
+    const watch = await item(owner, { heldSince: new Date() });
+    const other = await item(owner, { heldSince: new Date() });
+    const lost = await ran(watch.id, {
+      state: 'dropped', finishedAt: new Date(), error: 'There was no room in the usage for goals and tasks',
+    });
+    await replies(owner, share, { channel: 'task', brickRunId: lost.id });
+    const { runsPerDay } = await getBrickLimits();
+    for (let i = 1; i < runsPerDay; i++) await ran(other.id);
+    const usage = await goalUsage(owner.id);
+    expect(usage).toMatchObject({ state: 'share_full', split: { tasks: share }, runsToday: { used: runsPerDay } });
+    expect(usage.waiting).toEqual([expect.objectContaining({ itemId: other.id, reason: 'share_full' })]);
+    await replies(owner, total - share);
+    const full = await goalUsage(owner.id);
+    expect(full.waiting.find(one => one.itemId === watch.id)).toMatchObject({ reason: 'window_full', eligibleAt: full.resumesAt });
+    await prisma.brickItemRun.update({ where: { id: lost.id }, data: { deliveredEventId: 'already-sent' } });
+    const sent = await goalUsage(owner.id);
+    expect(sent.waiting.find(one => one.itemId === watch.id)?.eligibleAt).toBe(sent.waiting.find(one => one.itemId === other.id)?.eligibleAt);
+  });
+
   it('still counts what the window used under a grant with no limit, so the figures add up with the runs', async () => {
     const huda = await person('huda');
     await openWindow(huda);
@@ -144,6 +166,21 @@ run('goals and tasks on the Usage page', () => {
     const now = await goalUsage(kai.id);
     expect(now).toMatchObject({ state: 'ok', runsToday: { used: runsPerDay, max: runsPerDay } });
     expect(now.waiting).toEqual([expect.objectContaining({ itemId: due.id, reason: 'daily_runs', eligibleAt: new Date(oldest.getTime() + 24 * 60 * 60_000).toISOString() })]);
+  });
+
+  it('names a time inside a check’s hours when the run that frees up falls outside them', async () => {
+    const noor = await person('noor');
+    const { runsPerDay } = await getBrickLimits();
+    const done = await item(noor);
+    const oldest = new Date(Date.now() - 20 * 60 * 60_000);
+    await ran(done.id, { claimedAt: oldest });
+    for (let n = 1; n < runsPerDay; n += 1) await ran(done.id, { claimedAt: new Date(Date.now() - 60 * 60_000) });
+    // A run frees up in 4 hours; the check's hours start 2 hours after that
+    const start = new Date(oldest.getTime() + 26 * 60 * 60_000);
+    start.setUTCMinutes(0, 0, 0);
+    const clock = (hours: number) => `${String(new Date(start.getTime() + hours * 60 * 60_000).getUTCHours()).padStart(2, '0')}:00`;
+    const due = await item(noor, { timeZone: 'UTC', cadence: { type: 'every', minutes: 60, from: clock(0), to: clock(2) }, nextDueAt: new Date(Date.now() - 60_000) });
+    expect((await goalUsage(noor.id)).waiting).toEqual([expect.objectContaining({ itemId: due.id, eligibleAt: start.toISOString() })]);
   });
 
   it('counts nothing of a Brick on the person’s own key, and names it', async () => {

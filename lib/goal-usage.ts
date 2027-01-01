@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
+import { readCadence } from '@/lib/brick-item-time';
+import { recoverableRunSql, alreadyCountedToday, withinCheckHours, countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 
 /**
@@ -74,7 +75,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   // Their own keys only: a Brick pinned to one of the server's providers is paid for by nobody of theirs and is counted like any other
   const ownKeys = (await prisma.botsAiProvider.findMany({ where: { ownerId: personId }, select: { providerId: true } })).map((key) => key.providerId);
   // The figures and the lines of the runs are read from ONE snapshot, so they add up: a step written while this reads is in both or in neither
-  const { standing, since, split, listed } = await prisma.$transaction(
+  const { standing, since, split, listed, recoveries } = await prisma.$transaction(
     async (tx) => {
       const standing = await goalsStanding(personId, now, tx, { signedIn: limits.signedIn, windowHours: limits.windowHours, goalsShare: brickLimits.goalsShare });
       // With no personal limit nothing is held, and the runs are still theirs to see: those of the running window, or of the last window's length
@@ -88,7 +89,16 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
           FROM "bots_ai_usage" a WHERE ${countedUsage(personId, since)}`);
         split = { chat: Number(counted.counted) - Number(counted.tasks), tasks: Number(counted.tasks), inFlight: Number(counted.in_flight) };
       }
-      return { standing, since, split, listed: since ? await windowRuns(tx, personId, since, now) : { runs: [], allRuns: 0, allSteps: 0 } };
+      // Read the recoveries in the same snapshot as the totals. A dropped run holds no in-flight
+      // place. Its own counted steps affect the whole window, but never compete for its share again.
+      const recoveries = await tx.$queryRaw<{ itemId: string; universeAi: boolean; claimedAt: Date; steps: bigint }[]>(Prisma.sql`
+        SELECT i.id AS "itemId", r.universe_ai AS "universeAi", r.claimed_at AS "claimedAt",
+          ${since && standing.hold === 'share_full' ? Prisma.sql`(SELECT count(*) FROM bots_ai_usage a
+            WHERE a.brick_run_id = r.id AND a.channel = 'task' AND ${countedUsage(personId, since)})` : Prisma.sql`0::bigint`} AS steps
+        FROM brick_items i JOIN brick_item_runs r ON r.id = (${recoverableRunSql})
+        WHERE i.owner_id = ${personId} AND i.state = 'on' AND i.kind <> 'reminder'
+          AND (i.held_since IS NOT NULL OR i.next_due_at <= ${now})`);
+      return { standing, since, split, recoveries, listed: since ? await windowRuns(tx, personId, since, now) : { runs: [], allRuns: 0, allSteps: 0 } };
     },
     // Room for a heavy account: the default 5 s would fail the page where separate reads only took longer
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 30_000 },
@@ -106,7 +116,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
         bot: { ...liveBrick, enabled: true },
         OR: [{ heldSince: { not: null } }, { nextDueAt: { lte: now } }],
       },
-      select: { id: true, botId: true, kind: true, words: true, heldSince: true, heldGoOnRef: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
+      select: { id: true, botId: true, kind: true, words: true, cadence: true, timeZone: true, heldSince: true, heldGoOnRef: true, nextDueAt: true, bot: { select: { name: true, aiProviderRef: true, ownerId: true, aiModel: true } } },
       orderBy: { nextDueAt: 'asc' },
     }),
   ]);
@@ -129,6 +139,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
   };
   const forWord: WaitingItem[] = [];
   const forUsage: WaitingItem[] = [];
+  const byItem = new Map(recoveries.map(run => [run.itemId, run]));
   for (const item of held) {
     const row = { itemId: item.id, brickId: item.botId, brickName: item.bot.name, kind: item.kind, words: item.words };
     if (!(await onUniverse(item.bot))) {
@@ -138,11 +149,16 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
       continue;
     }
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting
-    const reason = standing.hold ?? (dailyFull ? 'daily_runs' : null);
+    const back = byItem.get(item.id) ?? null;
+    const day = alreadyCountedToday(back, now) ? null : freeDay;
+    const hasRoom = back && standing.hold === 'share_full' && standing.tasks - Number(back.steps) + standing.inFlight < standing.share;
+    const usage = hasRoom ? null : standing.hold;
+    const reason = usage ?? (day ? 'daily_runs' : null);
     if (!reason) continue;
-    // With both used up, the later of the two is when it can run
-    const eligible = reason === 'daily_runs' ? freeDay : freeDay && standing.resumesAt && freeDay > standing.resumesAt ? freeDay : standing.resumesAt;
-    forUsage.push({ ...row, reason, eligibleAt: standing.noUsage ? null : eligible?.toISOString() ?? null });
+    const until = usage ? standing.resumesAt : null;
+    const eligible = day && (!until || day > until) ? day : until;
+    const eligibleAt = standing.noUsage || !eligible ? null : withinCheckHours(readCadence(item.cadence), item.timeZone, eligible).toISOString();
+    forUsage.push({ ...row, reason, eligibleAt });
   }
   // What needs their word comes first: it is the one thing here that only they can move
   const everyWait = [...forWord, ...forUsage];

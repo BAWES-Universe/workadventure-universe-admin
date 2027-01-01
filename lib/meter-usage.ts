@@ -5,9 +5,11 @@ import { drawableForComputers } from '@/lib/computer-credit';
 import { getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
+import { getComputerProvider } from '@/lib/computer-provider';
+import { roomFor } from '@/lib/computer-values';
 import { openRequestFor } from '@/lib/meter-requests';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
-import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
+import { monthOf, nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
 import { connectedAppReceipts, type ConnectedAppReceipt } from '@/lib/connected-app-receipts';
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
 import { goalUsage, type GoalUsage } from '@/lib/goal-usage';
@@ -56,7 +58,7 @@ export interface ComputerBar {
   unlimited: boolean;
   /** They have asked and nobody has answered yet. */
   asked: boolean;
-  /** "Ask for more" is only offered when the allowance ran out. */
+  /** "Ask for more" is offered when the allowance ran out, or a job waits or stopped because what is left was too little for it. */
   canAskForMore: boolean;
   /** The same allowance in dollars (omitted while extra usage lifts the member's own limit). */
   kind?: 'monthly';
@@ -132,6 +134,32 @@ async function usesComputer(personId: string): Promise<boolean> {
   return !!found;
 }
 
+/** A computer job of theirs that is in line, or paused, until there is more of the month. */
+async function waitsForMonth(personId: string): Promise<boolean> {
+  const found = await prisma.computerJob.findFirst({ where: { personId, status: 'queued', OR: [{ queuedFor: 'allowance' }, { queuedFor: 'paused', pausedWhy: 'allowance' }] }, select: { id: true } });
+  return !!found;
+}
+
+/**
+ * Whether one of their waiting jobs still needs more than the month has left: its room to run and, when a model call is what paused it, that
+ * call too (lib/computer-limit-pause reads the same). A job stays in line for a moment after enough arrived, and nothing is asked for it then.
+ */
+async function waitsForMore(personId: string, availableMicros: number, renewMinutes: number): Promise<boolean> {
+  const jobs = await prisma.computerJob.findMany({ where: { personId, status: 'queued', OR: [{ queuedFor: 'allowance' }, { queuedFor: 'paused', pausedWhy: 'allowance' }] }, select: { id: true, pauses: true }, orderBy: { createdAt: 'asc' }, take: 20 });
+  const run = roomFor(renewMinutes, getComputerProvider()?.microsPerMinute() ?? null);
+  for (const job of jobs) {
+    const pause = job.pauses > 0 ? await prisma.computerJobPause.findUnique({ where: { jobId_n: { jobId: job.id, n: job.pauses } }, select: { blockedKind: true, blockedMicros: true } }) : null;
+    if (run + (pause?.blockedKind === 'call' ? Number(pause.blockedMicros ?? 0) : 0) > availableMicros) return true;
+  }
+  return false;
+}
+
+/** A job of theirs that the month's end stopped, this month. */
+async function stoppedByMonth(personId: string, now: Date): Promise<boolean> {
+  const found = await prisma.computerJob.findFirst({ where: { personId, status: 'stopped', endedBy: 'allowance', endedAt: { gte: monthOf(now).start } }, select: { id: true } });
+  return !!found;
+}
+
 /** The bytes a person's Bricks keep: the newest size recorded for each of their Bricks, since a disk is a level. */
 async function storedBytes(personId: string): Promise<number> {
   const rows = await prisma.$queryRaw<{ bytes: bigint | null }[]>`
@@ -156,7 +184,8 @@ export function appsUsage(line: MoneyLine | Unavailable | null): MemberUsage['ap
 
 /** Shared by the owner and member views. Reads only. A missing computer and an unset allowance stay distinct. */
 export async function computerUsage(personId: string, now: Date) {
-  if (!(await usesComputer(personId))) return null;
+  const waits = await waitsForMonth(personId);
+  if (!waits && !(await usesComputer(personId))) return null;
   let computer: ComputerBar | null = null;
   // Read strictly: a failed read must reach the catch below and show the computer part as unavailable, not leave it out as "no allowance"
   // The allowance, the grant it was worked from and the room held are read from one snapshot, so an admin changing a grant between
@@ -184,6 +213,7 @@ export async function computerUsage(personId: string, now: Date) {
     const available = allowance.unlimited ? 0 : Math.max(0, (allowance.leftMicros ?? 0) - held);
     const left = allowance.unlimited ? 1 : total > 0 ? Math.min(1, Math.max(0, available / total)) : 0;
     const words = allowance.unlimited ? 'plenty' : usageWords(left);
+    const short = waits && !allowance.unlimited && (!grant || (await waitsForMore(personId, available, settings.renewMinutes)));
     // The legacy live-work field is not the held balance. Keep its existing independent read, including the fail-safe on errors.
     const inProgress = await prisma.meterReservation.aggregate({ where: { personKey: `person:${personId}`, state: 'held', expiresAt: { gt: now } }, _sum: { amountMicros: true } });
     // After a reduction, clamping availability to zero may hide an overhang. Do not infer spending from a clipped balance.
@@ -194,7 +224,7 @@ export async function computerUsage(personId: string, now: Date) {
       startsAgainAt: nextMonthStart(now).toISOString(),
       unlimited: allowance.unlimited,
       asked,
-      canAskForMore: words === 'out',
+      canAskForMore: words === 'out' || (!allowance.unlimited && (short || (!grant && words !== 'plenty' && (await stoppedByMonth(personId, now))))),
       ...(allowance.unlimited ? {} : { kind: 'monthly' as const, availableMicros: available, totalMicros: total, inProgressMicros: Number(inProgress._sum.amountMicros ?? 0), ...split, renewsAt: nextMonthStart(now).toISOString(), unavailable: false as const }),
     };
   }
