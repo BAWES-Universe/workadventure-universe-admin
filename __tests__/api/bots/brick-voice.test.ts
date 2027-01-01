@@ -38,6 +38,7 @@ const fakeDb = () => {
     },
     appSetting: { findUnique: async () => null },
     voiceKeyUsage: { findMany: async () => [] },
+    decisionSlot: { findUnique: async () => null },
     botVoiceDraft: {
       findUnique: async () => draft,
       upsert: async ({ create, update }: { create: Row; update: Row }) => (draft = { ...(draft ?? create), ...update, updatedAt: new Date('2026-11-12T12:00:00Z') }),
@@ -112,7 +113,7 @@ describe('a Brick’s voice settings', () => {
     bot.deletedAt = new Date('2026-11-12T09:00:00Z');
     const gone = await call(getVoice, 'GET');
     expect(gone.status).toBe(404);
-    expect(await gone.json()).toEqual({ error: 'Bot not found' });
+    expect(await gone.json()).toEqual({ error: 'Brick not found' });
     expect((await call(putDraft, 'PUT', FINISHED)).status).toBe(404);
     expect((await call(putVoice, 'PUT', { enabled: true })).status).toBe(404);
     expect(draft).toBeNull();

@@ -727,7 +727,7 @@ run('code jobs for Apps, in a real database', () => {
     it('stay when the job ends in a cancel record, expires, or the Brick is deleted, and only the Brick’s name turns into "A deleted Brick"', async () => {
       const { output } = await keepOne('keep.txt', 'keep me');
       const original = await prisma.bot.findUniqueOrThrow({ where: { id: saraBrick }, select: { roomId: true, enabled: true } });
-      await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: new Date(), goneAt: new Date(), roomId: null, enabled: false } });
+      await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: new Date(), goneAt: new Date(), roomId: null, enabled: false, enabledBeforeDelete: true } });
       try {
         asUser(sara);
         const listed = (await (await listRoute(request(''))).json()) as { results: { madeBy: string }[] };
@@ -737,7 +737,7 @@ run('code jobs for Apps, in a real database', () => {
         await sweepCodeJobs(deps());
         expect(await prisma.ownedResult.count({ where: { id: output.id } })).toBe(1);
       } finally {
-        await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: null, goneAt: null, roomId: original.roomId, enabled: original.enabled } });
+        await prisma.bot.update({ where: { id: saraBrick }, data: { deletedAt: null, goneAt: null, roomId: original.roomId, enabled: original.enabled, enabledBeforeDelete: null } });
       }
     });
 
@@ -928,9 +928,15 @@ run('code jobs for Apps, in a real database', () => {
     });
 
     it('ends a job whose worker is still waiting past its deadline, from the sweep, and the worker does not settle it again', async () => {
-      provider.state.runs.push(provider.hang);
+      // The clock moves only once the worker is waiting on its run: before that it reads its own deadline and ends the job itself
+      let reached!: () => void;
+      const waiting = new Promise<void>((resolve) => (reached = resolve));
+      provider.state.runs.push((ctx) => {
+        reached();
+        return provider.hang(ctx);
+      });
       const job = jobOf(await start({ code: 'while True: pass' }));
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await waiting;
       // Not yet: inside its time and the time to copy files
       expect((await sweepCodeJobs(deps())).stopped).toBe(0);
       clock.offset += 10_000 + 60_000 + 1_000;

@@ -1,5 +1,5 @@
 /**
- * The 14 groups people browse Apps by. The provider has about 100 categories; each one is folded into the groups below by plain words in
+ * The 15 groups people browse Apps by. The provider has about 100 categories; each one is folded into the groups below by plain words in
  * its name (a category may land in several, and an App with none goes to "other"). Plain English names only.
  */
 

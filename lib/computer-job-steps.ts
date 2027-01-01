@@ -75,7 +75,12 @@ export interface ActivityItem {
   at: Date;
 }
 
-export type Activity = { ok: true; job: { id: string; title: string; status: string }; steps: ActivityItem[] } | { ok: false; reason: 'not_found' };
+/**
+ * `job.background` (game #2170): true when the step in hand has no browser page to show (the runner said so with its report); false when it has one; absent when it was not said
+ * (an older runner, or no step yet), which keeps Watch showing the screen as it always did. `job.backgroundAt` is when the runner last reported (a repeat of the same step adds no line, so the last line's time can be older), and `job.backgroundStep` is the step it reported then, read from the same job row, so the time and the words always belong together even when the step's own line is late or was never added.
+ * `endedBy` says who or what stopped a stopped job (null while it goes on, or when it finished): the game says "Didn't work" only for a stop that was not the person's.
+ */
+export type Activity = { ok: true; job: { id: string; title: string; status: string; endedBy: string | null; background?: boolean; backgroundAt?: Date; backgroundStep?: string }; steps: ActivityItem[] } | { ok: false; reason: 'not_found' };
 
 /** The words of a pause line, by who or what paused it (decisions 23 Nov, section 2). Never a number or a price. */
 const PAUSED_WORDS: Record<string, string> = {
@@ -83,7 +88,7 @@ const PAUSED_WORDS: Record<string, string> = {
   allowance: "Paused: this month's computer time is used up",
   rule: 'Paused: it reached the spending limit you set',
 };
-const pausedWords = (why: string | null | undefined): string => PAUSED_WORDS[why ?? 'person'] ?? PAUSED_WORDS.person;
+export const pausedWords = (why: string | null | undefined): string => PAUSED_WORDS[why ?? 'person'] ?? PAUSED_WORDS.person;
 const ORDER: Record<ActivityItem['kind'], number> = { pause: 0, resume: 1, note: 2, step: 3 };
 
 /**
@@ -98,7 +103,7 @@ export async function jobActivity(botId: string, ownerId: string, jobId: string)
     stepsOf(job.id),
     prisma.computerJobNote.findMany({ where: { jobId }, orderBy: { seq: 'asc' }, select: { seq: true, text: true, createdAt: true } }),
     prisma.computerJobPause.findMany({ where: { jobId }, orderBy: { n: 'asc' }, select: { n: true, why: true, at: true } }),
-    prisma.computerJob.findUnique({ where: { id: jobId }, select: { queuedFor: true, pausedAt: true, pausedWhy: true } }),
+    prisma.computerJob.findUnique({ where: { id: jobId }, select: { queuedFor: true, pausedAt: true, pausedWhy: true, endedBy: true, stepBackground: true, stepReportedAt: true, stepLabel: true } }),
   ]);
   const lines: Omit<ActivityItem, 'seq'>[] = [
     ...steps.map((step) => ({ key: `step:${step.seq}`, kind: 'step' as const, label: step.label, detail: null, at: step.at })),
@@ -111,5 +116,5 @@ export async function jobActivity(botId: string, ownerId: string, jobId: string)
     lines.push({ key: 'paused:now', kind: 'pause', label: pausedWords(now.pausedWhy), detail: null, at: now.pausedAt });
   }
   lines.sort((a, b) => a.at.getTime() - b.at.getTime() || ORDER[a.kind] - ORDER[b.kind] || a.key.localeCompare(b.key));
-  return { ok: true, job: { id: job.id, title: job.title, status: job.status }, steps: lines.map((line, index) => ({ ...line, seq: index + 1 })) };
+  return { ok: true, job: { id: job.id, title: job.title, status: job.status, endedBy: now?.endedBy ?? null, ...(now?.stepBackground === null || now?.stepBackground === undefined ? {} : { background: now.stepBackground, ...(now.stepReportedAt ? { backgroundAt: now.stepReportedAt } : {}), ...(cleanStepLabel(now.stepLabel) ? { backgroundStep: cleanStepLabel(now.stepLabel)! } : {}) }) }, steps: lines.map((line, index) => ({ ...line, seq: index + 1 })) };
 }

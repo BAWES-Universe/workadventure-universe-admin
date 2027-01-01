@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
     if (!result.ok) return respond(request, result);
     const kept = toolModels(result.models, result.facts);
     if (kept.models.length === 0 && result.models.length > 0) {
-      return respond(request, { ok: false, message: `None of ${kindInfo(input.kind)?.label ?? 'this provider'}’s models can use tools, which bots need.` });
+      return respond(request, { ok: false, message: `None of ${kindInfo(input.kind)?.label ?? 'this provider'}’s models can use tools, which Bricks need.` });
     }
     return respond(request, { ...result, ...kept });
   } catch (error) {

@@ -4,6 +4,13 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 
+type ListedRoom = Prisma.RoomGetPayload<{
+  include: {
+    world: { include: { universe: { select: { id: true; name: true; slug: true } } } };
+    _count: { select: { favorites: true } };
+  };
+}>;
+
 // GET /api/admin/templates/maps/[id]/rooms
 // Get all rooms using this template map (public endpoint)
 export async function GET(
@@ -46,7 +53,7 @@ export async function GET(
       },
     });
 
-    let rooms: any[];
+    let rooms: ListedRoom[];
     let roomIds: string[] = [];
 
     // Handle sorting by access count or favorites using raw SQL
@@ -64,7 +71,7 @@ export async function GET(
         ORDER BY access_count DESC, r.created_at DESC
         LIMIT ${limit} OFFSET ${skip}
       `;
-      roomIds = result.map((r: any) => r.room_id);
+      roomIds = result.map((r) => r.room_id);
     } else if (sortBy === 'stars') {
       const result = await prisma.$queryRaw<Array<{ room_id: string; favorite_count: bigint }>>`
         SELECT 
@@ -79,7 +86,7 @@ export async function GET(
         ORDER BY favorite_count DESC, r.created_at DESC
         LIMIT ${limit} OFFSET ${skip}
       `;
-      roomIds = result.map((r: any) => r.room_id);
+      roomIds = result.map((r) => r.room_id);
     }
 
     // Fetch full room data
@@ -115,7 +122,7 @@ export async function GET(
 
         // Maintain the order from the sorted query
         const roomMap = new Map(rooms.map(r => [r.id, r]));
-        rooms = roomIds.map(id => roomMap.get(id)).filter(Boolean) as any[];
+        rooms = roomIds.map(id => roomMap.get(id)).filter(Boolean) as ListedRoom[];
       } else {
         rooms = [];
       }

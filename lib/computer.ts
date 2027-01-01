@@ -7,6 +7,7 @@ import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { getBrickLimits, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { drawComputerCredit } from '@/lib/computer-credit';
+import { recordLimitStop, turnedAwaySince } from '@/lib/limit-stops';
 import { DISK_ROOM_PREFIX, diskRoomKey, lockPool, memberAllowance, releaseRoom, renewRoomIn, reserveDiskRoom, reserveRoom, settleRoom, type NoRoom } from '@/lib/meter-allowance';
 import { monthOf } from '@/lib/meter-values';
 import { checkSpend } from '@/lib/spend-rules';
@@ -15,6 +16,7 @@ import { getComputerProvider, type ComputerProvider } from '@/lib/computer-provi
 import { renewJobTokens, revokeJobTokens, TOKEN_RENEW_EVERY_SECONDS } from '@/lib/computer-token';
 import {
   beginTransition,
+  agentMayAct,
   CONTROL_TIMING,
   drainHumanInput,
   finishTransition,
@@ -32,7 +34,7 @@ import {
 } from '@/lib/computer-control';
 import { cleanStepLabel } from '@/lib/computer-redact';
 import { appendStep } from '@/lib/computer-job-steps';
-import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, showOnScreen, untilScreenWritten } from '@/lib/computer-screen-home';
+import { holdScreenWrites, showAfterHandsChanged, showJobOnScreen, readBesideJob, showOnScreen, untilLooked, untilScreenWritten } from '@/lib/computer-screen-home';
 import { CALL_IN_LAST_STRETCH, HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { tellIn } from '@/lib/computer-tellings';
 import { callRoomKey, endIfCutoffDecided, endStuckCutoffs, giveBackModelCalls, releaseUnadmittedCallRoom, settleModelCall } from '@/lib/computer-calls';
@@ -44,10 +46,14 @@ import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } fr
 import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
+import { clearLeftoversIfAsked } from '@/lib/computer-leftovers-run';
 import { FILES_LIST_COMMAND, parseFilesList, readFilesList, type FilesList } from '@/lib/computer-files';
+import { underLookLock, untilLookedElsewhere, withLooksHeldOff } from '@/lib/computer-look-lock';
+import { takeInventory } from '@/lib/computer-look-script';
 import { computersArePaused } from '@/lib/capability-pause';
+import { noteStopped as noteWhoMetStop } from '@/lib/stops/noticed';
 import { noteHands, recordVisits } from '@/lib/computer-visits';
-import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles } from '@/lib/computer-file-cards';
+import { HAND_OVER_ALIVE_MS, HAND_OVER_BEAT_MS, HAND_OVER_LATEST_MS, handOverFiles, insideFolder, outputFolder } from '@/lib/computer-file-cards';
 import { cleanEndNote } from '@/lib/computer-report';
 import { hasFinishIntent, hasPoolCutoff, hasTurnAdmitted, lockCutoff, lockRelayReach } from '@/lib/computer-faults';
 import { extendHoldIn } from '@/lib/computer-lease';
@@ -99,7 +105,7 @@ import type { MachineMark } from '@/lib/computer-fence-script';
 import { carryOnFrom, type FreshBecause, type NamedJob } from '@/lib/computer-continue';
 import { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { WakeReplaced } from '@/lib/computer-wake-replaced';
-import { LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
+import { ARCHIVE_TIMEOUT_MS, LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
 import { endPowerOp, openPowerOpOf, pauseWhenRowFree, powerTiming, PROVIDER_MARGIN_MS, prunePowerOps, recordPowerOp, recordPowerOpIn, rowLockWait, setRowLockWaitForTests, underPowerOp, waitForPowerOps, type OpenPowerOp } from '@/lib/computer-power';
 export { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { claimCommandIn, commandRow, keepOutcome, recordResumeDecision, seenCommand, settlePendingResumesIn, type Command } from '@/lib/computer-commands';
@@ -151,6 +157,8 @@ export interface JobView {
   pausedWhy: PausedWhy | null;
   /** The job was paused before and has its work so far (a job "Do this next" put back in line carries on by itself, next). */
   pausedBefore: boolean;
+  /** A paused job's computer time so far, in whole seconds, from what was recorded at its pauses. Only on a paused job that has run. */
+  pausedSeconds?: number;
   /** The names of the chat files the job was asked to work on, given when it started ("with 1 file"): not a promise that each one was copied, which the copy's own answer says. Never a link, a path or a size. Empty for every job that has none. */
   files: string[];
 }
@@ -219,6 +227,8 @@ type JobRow = {
   pausedAt?: Date | null;
   pausedWhy?: string | null;
   pauses?: number;
+  secondsRun?: number;
+  secondsBilled?: number;
   effects?: { effectKey: string; kind: string; state: string; evidence: string | null }[];
   /** The chat file(s) the person said yes to copy onto the computer for this job (file reading, step 5). */
   inputs?: { name: string }[];
@@ -240,6 +250,7 @@ function jobView(row: JobRow): JobView {
       const [what, where] = (effect.evidence ?? '').split(DETAILS_SEPARATOR);
       return { key: effect.effectKey, what: what ?? '', where: where ?? '' };
     });
+  const pausedSeconds = row.queuedFor === 'paused' ? (row.secondsRun ?? 0) + (row.secondsBilled ?? 0) : 0;
   return {
     id: row.id,
     title: row.title,
@@ -261,6 +272,7 @@ function jobView(row: JobRow): JobView {
     pausedAt: row.queuedFor === 'paused' ? (row.pausedAt ?? null) : null,
     pausedWhy: row.queuedFor === 'paused' ? ((row.pausedWhy ?? null) as PausedWhy | null) : null,
     pausedBefore: (row.pauses ?? 0) > 0,
+    ...(pausedSeconds > 0 ? { pausedSeconds } : {}),
     // The names of the files the job was asked to work on (given when it started): not a list of copies that finished, which the broker's own answer says
     files: (row.inputs ?? []).map((input) => input.name),
   };
@@ -1438,7 +1450,10 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   if (!routed.ok) return { done: { ok: false, reason: 'cheaper_route', app: routed.app } };
   // The team paused computers: no new job starts (one already going finishes, and a job already in line waits with its work saved).
   // A retry of a run that already has its job was answered above, so a pause never hides the job a run already made
-  if (await computersArePaused()) return { done: { ok: false, reason: 'paused' } };
+  if (await computersArePaused()) {
+    await noteWhoMetStop('computers', input.personId);
+    return { done: { ok: false, reason: 'paused' } };
+  }
   // The job this run (or this key) made while the file was looked at again: a start that is only a second delivery of it is answered by that job, never by a refusal (its insert would have met the unique run or key)
   const jobMadeMeanwhile = async (): Promise<Started | null> => {
     if (input.runId) {
@@ -1783,7 +1798,7 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
           where: { id: job.id, status: 'queued', ...NOT_PAUSED },
           // A job that carries on is not ready to be worked on until its own browser is back (or a clean one is proved clean): `prep_state` keeps it out of the runnable list, refuses a claim and refuses every call until then (GPT round 6, finding 7).
           // Nothing is billable before readiness: `stretch_started` stays NULL (a stretch computed from NULL is 0 s) and is written by the ready write, never here; `started_at` stays, the restore timeout reads it (round 8, B2)
-          data: { status: 'running', queuedFor: null, reservationKey: key, startedAt: now, stretchStarted: null, ...(options.restoring ? { prepState: 'restoring' as const } : {}) },
+          data: { status: 'running', queuedFor: null, reservationKey: key, startedAt: now, stretchStarted: null, countedFrom: null, ...(options.restoring ? { prepState: 'restoring' as const } : {}) },
         });
         return { ok: true as const, count: done.count };
       },
@@ -1804,7 +1819,7 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
 async function markReady(jobId: string, key: string, at: Date): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const done = await prisma.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = ${at} WHERE "id" = ${jobId} AND "status" IN ('running', 'waiting') AND "reservation_key" = ${key} AND "prep_state" IS NULL AND "stretch_started" IS NULL`;
+      const done = await prisma.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = ${at}, "counted_from" = ${at} WHERE "id" = ${jobId} AND "status" IN ('running', 'waiting') AND "reservation_key" = ${key} AND "prep_state" IS NULL AND "stretch_started" IS NULL`;
       return done === 1;
     } catch (error) {
       console.error('[Computer] Could not mark a job ready:', error instanceof Error ? error.message : 'unknown');
@@ -1946,6 +1961,9 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
   const room = await reserveRoom({ key, personId: job.personId, amountMicros: roomFor(settings.renewMinutes, provider.microsPerMinute()), botId: job.botId, jobId: job.id, ...(alsoFits > 0 ? { alsoFits } : {}) }, now);
   if (!room.ok) {
     if (room.reason === 'not_set') return 'not_set';
+    // Kept so an admin can count who their own month turned away: once, not on every later look at a job already waiting for it,
+    // and once more in each new month it is still turned away in
+    if (room.reason === 'allowance' && (job.queuedFor !== 'allowance' || !(await turnedAwaySince('computer', job.personId, monthOf(now).start)))) await recordLimitStop({ product: 'computer', personId: job.personId, botId: job.botId, reason: 'person' }, now);
     // A job that already ran and was paused (its time so far is charged) does not end because its month or a limit it was resumed under refuses its next start: it stays paused, saying why, and is carried on later.
     // Nothing is held and no stretch starts: zero new billable time (round 8, C). A carry-on that is paused again is not carrying on any more (its pending mark goes in the same write)
     if ((room.reason === 'rule' || room.reason === 'allowance') && job.pauses > 0) {
@@ -2181,14 +2199,17 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
 /**
  * The list of files on the machine as the job begins, kept on the job. Best effort: a list that could not be taken is left empty, and then nothing is
  * attributed to the job (nothing can be proved), never a wrong file handed over. It never holds up the start for long (one quick command).
+ * With it, the computer's control number, read before the list and only while the computer is the Brick's: the same number at the job's end says nobody
+ * else had the computer while the job ran (every take over moves it).
  */
 async function takeBaseline(jobId: string, botId: string, provider: Provider, /** The start's own room key: the list is kept only while that try is still the job's (finding 3b). */ reservation?: string): Promise<void> {
   try {
-    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { providerRef: true } });
+    const row = await prisma.brickComputer.findUnique({ where: { botId }, select: { providerRef: true, controlState: true, controlEpoch: true } });
     if (!row?.providerRef) return;
     const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
     if (listed.exitCode !== 0 || listed.truncated) return;
-    await prisma.computerJob.updateMany({ where: { id: jobId, ...(reservation ? { reservationKey: reservation } : {}) }, data: { startFiles: parseFilesList(listed.stdout, new Date()) as unknown as Prisma.InputJsonValue } });
+    const list = { ...parseFilesList(listed.stdout, new Date()), ...(row.controlState === 'agent' ? { controlEpoch: row.controlEpoch } : {}) };
+    await prisma.computerJob.updateMany({ where: { id: jobId, ...(reservation ? { reservationKey: reservation } : {}) }, data: { startFiles: list as unknown as Prisma.InputJsonValue } });
   } catch (error) {
     console.error('[Computer] Could not list the files a job began with:', error instanceof Error ? error.message : 'unknown');
   }
@@ -2215,7 +2236,12 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
     return false;
   }
   // Its work is saved before it rests, and a save that failed is not claimed
+  const savingAt = Date.now();
   await saveCopy(botId, row.providerRef, provider);
+  console.log(`[Computer] Bot ${botId}: copy of the files before rest took ${Date.now() - savingAt} ms`);
+  // A look or an inventory that is still reading it ends before the sleep is sent, on this server or another: the rest is claimed, so no new one sends
+  await untilLooked(botId);
+  await untilLookedElsewhere(botId);
   // The sleep is a power operation (post-0.5.0 B), recorded under the row lock only while this rest's own claim still stands: a start that took the machine since (its ticket moved it on) gets no sleep sent under it, and one that
   // comes after sees the sleep open and waits for it
   const ref = row.providerRef;
@@ -2456,6 +2482,7 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
       if (!replaced) try {
         // The image current, the screen and the browser up, the model address listening: a job never starts on a machine that is not ready. Answers the fence's mark (kept in Orbit, written below with the machine's state)
         mark = (await provider.ready(ref, { ...(freshBoot ? { freshBoot: true } : {}), stillMine })) ?? null;
+        await clearLeftoversIfAsked(botId, ref, provider, stillMine);
       } catch (error) {
         // Awake and not ready: no job will use it, so it is put to sleep (and tried again by the sweep until proved) instead of left running. Only while this start still holds the machine (its ticket is the Brick's
         // number): a replacement that woke it meanwhile keeps it awake, and this start only throws its own error (the job it served is ended or left by the reservation guard as before)
@@ -2617,13 +2644,19 @@ async function wakeStillWanted(botId: string): Promise<boolean> {
 /**
  * Progress a running job reports: step n of m. Only the job's own running or waiting state may report it, and only its OWNER: the write is conditional on the owner epoch (a worker that was replaced never overwrites the owner's step), and
  * answers whether it landed (`applied`); `superseded` says the worker that asked does not own the job.
+ * `background` (game #2170): the step in hand has no browser page to show (commands, installs, long runs). It is kept with the step label, for Activity's answer.
  */
-export async function reportProgressAs(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null }, owner: { epoch?: EpochSaid } = {}): Promise<{ job: JobView | null; applied: boolean; superseded: boolean }> {
+export async function reportProgressAs(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null; background?: boolean | null }, owner: { epoch?: EpochSaid } = {}): Promise<{ job: JobView | null; applied: boolean; superseded: boolean }> {
   const stepDone = Math.max(0, Math.trunc(progress.stepDone));
   const stepTotal = progress.stepTotal === null || progress.stepTotal === undefined ? undefined : Math.max(1, Math.trunc(progress.stepTotal));
   const done = await prisma.computerJob.updateMany({
     where: { id: jobId, status: { in: ['running', 'waiting'] }, ...ownerWhere(owner.epoch) },
-    data: { stepDone, ...(stepTotal !== undefined ? { stepTotal } : {}), ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label) } : {}) },
+    data: {
+      stepDone,
+      ...(stepTotal !== undefined ? { stepTotal } : {}),
+      // A report that names a step also says whether it has no browser page (the runner knows the tool); one that does not say (an older runner) leaves it unsaid, never the previous step's answer
+      ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label), stepBackground: progress.background ?? null, stepReportedAt: new Date() } : {}),
+    },
   });
   // Activity: a new step the owner reported is kept in the job's list of steps (the same owner rule, in its own conditional write)
   if (done.count === 1) await appendStep(jobId, progress.label, owner);
@@ -2634,7 +2667,7 @@ export async function reportProgressAs(jobId: string, progress: { stepDone: numb
 }
 
 /** `reportProgressAs` for a caller that only wants the job as it stands. */
-export async function reportProgress(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null }, owner: { epoch?: EpochSaid } = {}): Promise<JobView | null> {
+export async function reportProgress(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null; background?: boolean | null }, owner: { epoch?: EpochSaid } = {}): Promise<JobView | null> {
   return (await reportProgressAs(jobId, progress, owner)).job;
 }
 
@@ -2880,7 +2913,7 @@ const saidByIntent = (intent: { outcome: string; why: string | null; cause: stri
 async function finishWith(
   jobId: string,
   said: Said,
-  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt'>,
+  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt' | 'later'>,
   /** Whether the next job in line may start once this one is over. False for a Stop of everything: nothing in line may start while that Stop ends them all. */
   advance = true,
 ): Promise<{ stale: boolean; superseded: boolean; ended: boolean; notBrick: boolean; job: JobView | null }> {
@@ -2901,7 +2934,7 @@ async function finishWith(
       // The run the runner reported is carried whatever else it named: it is where the relay's arrival is looked for (never another run's). Which fault rows are read does not follow it (no turn named: every row of the job)
       const runner = mine.outcome !== 'failed' ? null : { turns: mine.turns ?? null, run: mine.run ?? null, hint: ours ? ('ours' as const) : mine.cause === 'agent' ? ('agent' as const) : ('none' as const) };
       // A finish honors a pool cutoff Orbit decided for this job (`finish`): such a job ends as `pool` (ours, given back), never as the outcome the runner reports after its keys were ended for our own capacity
-      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt }, report);
+      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt, later: guard.later }, report);
     }
     if (!report.intent) break;
   }
@@ -2926,6 +2959,8 @@ export async function finishJobUnder(
   turns?: number[] | null,
   run?: string | null,
   epoch?: EpochSaid,
+  /** Runs the machine's copy and rest after the caller has answered (`EndGuard.later`). */
+  later?: Later,
 ): Promise<{ stale: boolean; /** Stale because another worker owns the job (not the control generation). */ superseded?: boolean; job: JobView | null }> {
   const intent = await prisma.computerFinishIntent.findUnique({ where: { jobId } });
   // A kept intent is the committed word that stands whoever sends the finish (a replacement, a worker that never claimed): it is completed as it said, so it is never turned away by the epoch
@@ -2939,7 +2974,7 @@ export async function finishJobUnder(
   }
   const at = now ?? new Date();
   const said: Said = intent ? saidByIntent(intent, at) : { outcome, now: at, why, cause, turns, run };
-  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null } });
+  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null }, later });
   return { stale: done.stale, ...(done.superseded ? { superseded: true } : {}), job: done.job };
 }
 
@@ -3093,13 +3128,26 @@ async function recordJobVisits(job: { id: string; botId: string; startedAt: Date
   }
 }
 
+/** How much longer than the longest input grant a job's end waits for the computer to be the Brick's again. */
+const BACK_SLACK_MS = 5_000;
+
+/** Waits for a computer no job holds to be the Brick's again (a person's input still draining). False when it is not within the time input can run. */
+async function untilBricks(botId: string): Promise<boolean> {
+  const until = Date.now() + Math.max(CONTROL_TIMING.openLeaseMs, CONTROL_TIMING.inputLeaseMs) + BACK_SLACK_MS;
+  for (;;) {
+    if (await releaseIfUnheld(botId)) return true;
+    if (Date.now() >= until) return false;
+    await sleep(CONTROL_TIMING.pollMs);
+  }
+}
+
 /**
  * Once no job holds an awake machine: what is on it is listed for the Files list, then the browser is cleared (the image's
  * `universe-clean`), so a page one job was signed in to never carries into the next and a screen link left open goes dead. Best
  * effort and quick: a machine that is not awake is left alone (a command would wake it), and a step that fails never holds up the end of
  * the job (it is logged for the one who looks; the list from the last job stays).
  */
-async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
+async function closeOutIfUnheld(botId: string, reading: Promise<unknown>[], atEnd: { controlState: string; controlEpoch: number } | null, /** The job that just ended: its own folder, and the control number it began under (null when that is not known). */ job?: { folder: string; began: number | null }): Promise<FilesList | null> {
   let claimedAt: Date | null = null;
   let taken: FilesList | null = null;
   try {
@@ -3112,6 +3160,8 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       void showOnScreen(botId);
       return null;
     }
+    // A person's turn that is just ending may still have input on its way, and what they put there is theirs until it is over: the list waits for the computer to be the Brick's again
+    const bricks = row.controlState === 'agent' || (await untilBricks(botId));
     // The cleanup is claimed first (one at a time, a claim that was never let go is taken over after a while), and the holders are counted
     // again after: a job that took the machine before the claim is seen here, and one that comes after it waits for the cleanup in bringUp
     const now = new Date();
@@ -3126,10 +3176,29 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
       return null;
     }
     try {
-      const listed = await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
-      if (listed.exitCode === 0 && !listed.truncated) {
-        taken = parseFilesList(listed.stdout, new Date());
-        await prisma.brickComputer.updateMany({ where: { botId, providerRef: row.providerRef }, data: { filesList: taken as unknown as Prisma.InputJsonValue } });
+      const began = new Date().toISOString();
+      const listed = bricks && (await agentMayAct(botId)) ? await provider.exec(row.providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 }) : null;
+      if (!listed) {
+        console.error('[Computer] The files after a job are listed later: the computer was not the Brick’s again in time');
+        // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
+        // The rest of the machine waits for it
+        if (!(await underTurnHold(botId))) reading.push(listOnceBricks(botId, row.providerRef, provider));
+      } else if (listed.exitCode === 0 && !listed.truncated) {
+        const list = parseFilesList(listed.stdout, new Date());
+        // The job's only when the computer was the Brick's, untouched by anyone, from the job's start until this list was read. A person who had it may have added files, and a file
+        // keeps whatever date it came with: of such a list only what is in the job's own folder is the job's, and what else the job made is not said
+        const after = await prisma.brickComputer.findUnique({ where: { botId }, select: { controlState: true, controlEpoch: true } });
+        if (job && atEnd?.controlState === 'agent' && atEnd.controlEpoch === job.began && after?.controlState === 'agent' && after.controlEpoch === atEnd.controlEpoch) taken = list;
+        else if (job) {
+          const own = list.items.filter((entry) => insideFolder(entry.path, job.folder));
+          if (own.length) taken = { ...list, items: own };
+        }
+        // With the list, what else is on it (software, programs, how full it is), so the Brick can still say while it sleeps (lib/computer-look). The one before is kept with the new
+        // list, and the new one is read on the side: the person is told their job is done without waiting for it, only the machine's rest does
+        const ref = row.providerRef;
+        await keepFilesList(botId, ref, list, began);
+        // Not on a machine under a turn hold: it is put to sleep and proved, and nothing of ours runs beside that
+        if (!(await underTurnHold(botId))) reading.push(keepInventory(botId, ref, provider));
       }
     } catch (error) {
       console.error('[Computer] Could not list the files after a job:', error instanceof Error ? error.message : 'unknown');
@@ -3153,6 +3222,85 @@ async function closeOutIfUnheld(botId: string): Promise<FilesList | null> {
     if (claimedAt) await prisma.brickComputer.updateMany({ where: { botId, cleanClaimedAt: claimedAt }, data: { cleanClaimedAt: null } }).catch(() => undefined);
   }
   return taken;
+}
+
+/**
+ * Keeps a list of files taken as a job ended. The inventory is carried over from the row as it is at this write, not as it was read before: an earlier job's read may have landed
+ * since. When its read `began` is kept with it: of two lists the one whose read began later is the newer, however long either took (one kept without it goes by when it was listed).
+ */
+async function keepFilesList(botId: string, providerRef: string, taken: FilesList, began: string = taken.listedAt): Promise<void> {
+  const kept = JSON.stringify({ ...taken, began });
+  await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = CASE WHEN "files_list"::jsonb -> 'inventory' IS NULL THEN ${kept}::jsonb ELSE jsonb_set(${kept}::jsonb, '{inventory}', "files_list"::jsonb -> 'inventory') END WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND COALESCE("files_list"::jsonb ->> 'began', "files_list"::jsonb ->> 'listedAt', '') <= ${began}`;
+}
+
+/** How many more times a list that had to wait for the person to leave the computer asks for it back, each as long as their input can run. */
+const LATE_LIST_TRIES = 4;
+
+/**
+ * The list a job's end could not take because the person was still at the computer: taken once it is the Brick's again and kept as the computer's. Never as the job's: they had it
+ * after the job ended, and a file they copy keeps its old date, so no time on it tells what the job made. It runs beside the ending (the machine's rest follows it); a job that
+ * starts meanwhile takes the machine, and then there is none. Best effort, never throws.
+ */
+async function listOnceBricks(botId: string, providerRef: string, provider: Provider): Promise<void> {
+  try {
+    let back = false;
+    for (let tries = 0; !back && tries < LATE_LIST_TRIES; tries += 1) back = await untilBricks(botId);
+    if (!back) return;
+    const jobs = () => prisma.computerJob.count({ where: { botId, status: { in: ['running', 'waiting'] } } });
+    // A look, like the inventory's (keepInventory): a take over waits for it, and what it saw is dropped when control moved, or a job started, while it was read
+    let began = '';
+    const taken = await readBesideJob(botId, async (stillOn) => {
+      const list = await underLookLock(botId, async (inTime) => {
+        const row = await prisma.brickComputer.findUnique({ where: { botId } });
+        if (row?.providerRef !== providerRef || row.machine !== 'working' || !(await agentMayAct(botId)) || (await jobs()) > 0 || !stillOn() || !inTime()) return null;
+        began = new Date().toISOString();
+        const listed = await provider.exec(providerRef, FILES_LIST_COMMAND, { timeoutMs: 20_000 });
+        const after = await prisma.brickComputer.findUnique({ where: { botId } });
+        if (after?.controlState !== 'agent' || after.controlEpoch !== row.controlEpoch || (await jobs()) > 0) return null;
+        return listed.exitCode === 0 && !listed.truncated ? parseFilesList(listed.stdout, new Date()) : null;
+      });
+      return list === 'fenced' ? null : list;
+    });
+    if (taken) await keepFilesList(botId, providerRef, taken, began);
+  } catch (error) {
+    console.error('[Computer] Could not list the files after a job, later:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/**
+ * Reads what is on a computer a job has just left and keeps it with its list of files. Runs beside the ending, which never waits for it; it counts as a look, so the take-over
+ * fence and the machine's rest do. Best effort: a take that fails keeps the one before.
+ */
+async function keepInventory(botId: string, providerRef: string, provider: Provider): Promise<void> {
+  await readBesideJob(botId, async (stillOn) => {
+    const inventory = await underLookLock(botId, async (inTime) => {
+      const row = await prisma.brickComputer.findUnique({ where: { botId } });
+      // Not on a person's turn, and not kept when control moved while it was read
+      if (!stillOn() || !inTime() || row?.providerRef !== providerRef || row.machine !== 'working' || row.controlState !== 'agent') return null;
+      const taken = await takeInventory((command) => provider.exec(providerRef, command, { timeoutMs: 15_000 }), new Date());
+      const after = await prisma.brickComputer.findUnique({ where: { botId } });
+      return after?.controlState === 'agent' && after.controlEpoch === row.controlEpoch ? taken : null;
+    });
+    if (!inventory || inventory === 'fenced') return;
+    // Only the inventory is written, so a list taken since stands, and never over one that was read later
+    await prisma.$executeRaw`UPDATE "brick_computers" SET "files_list" = jsonb_set("files_list"::jsonb, '{inventory}', ${JSON.stringify(inventory)}::jsonb) WHERE "bot_id" = ${botId} AND "provider_ref" = ${providerRef} AND "files_list" IS NOT NULL AND COALESCE("files_list"::jsonb -> 'inventory' ->> 'takenAt', '') <= ${inventory.takenAt}`;
+  }).catch((error) => console.error('[Computer] Could not keep the inventory of a computer:', error instanceof Error ? error.message : 'unknown'));
+}
+
+/** How long a job's end waits for what is still reading the computer, before it leaves the rest to follow on the side. */
+const READ_GRACE_MS = 1_000;
+
+/**
+ * Rests a computer a job has left, once nothing is reading it. A slow read holds up neither the person nor the next job in line: the rest then follows it on the side, and
+ * finds the machine taken if a job started meanwhile (the sweep rests one this never gets to).
+ */
+async function restAfterReads(botId: string, now: Date, jobId: string, reading: Promise<unknown>[]): Promise<void> {
+  const read = Promise.all([...reading, untilLooked(botId)]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const quick = await Promise.race([read.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(resolve, READ_GRACE_MS, false); })]);
+  clearTimeout(timer);
+  if (quick) await restIfUnheld(botId, now, jobId);
+  else void read.then(() => restIfUnheld(botId, now, jobId)).catch((error) => console.error('[Computer] Could not rest a computer after it was read:', error instanceof Error ? error.message : 'unknown'));
 }
 
 /** How long a claim for handing over files is believed: the hand-over ends within its own time budget, so one older than this was left by a server that stopped. */
@@ -3228,6 +3376,11 @@ interface EndGuard {
   startNextAt?: Date;
   /** One start's own room key: an ending decided while bringing the machine up lands only while that try's room is still the job's (GPT round 6, finding 3b). A pause and resume in between gave the job another room, so the old try's outcome lands on nothing and the job that runs now is left alone. */
   reservation?: string;
+  /**
+   * Runs what follows the message (the copy of the files, the machine's rest, the next job's turn), so that a request which ends the job can be answered first (the copy can take minutes, and a proxy gives up on an answer
+   * after about two minutes). Without it they are done before the ending returns. Either way they run only after the ending is closed, so the person is never told before the files and the bill are kept.
+   */
+  later?: Later;
   /** The person was told this job had NOT started (a Cancel that carries `expected: 'not_started'`): the ending is written only while the job is still in line, never paused, never run and with no step done, in the very write that lands it. A job that started since is left alone and the report says `started`. */
   notStarted?: boolean;
 }
@@ -3244,6 +3397,37 @@ interface EndReport {
   /** The ending was for a job that had not started, and it has (see `EndGuard.notStarted`): nothing was written. */
   started?: boolean;
   intent?: Prisma.ComputerFinishIntentGetPayload<Record<string, never>> | null;
+}
+
+/** Runs a piece of work that nothing waits for, or (where there is no request to answer first) returns it to be waited for. */
+export type Later = (work: () => Promise<void>) => void | Promise<void>;
+
+/** An ending that takes longer than this before the person can be told is reported, with the time of each step. */
+const SLOW_ENDING_MS = 30_000;
+
+/** How many times a job's ending writes its time to the books before it is left to the sweep, and how long the first wait between tries is. */
+const BILL_TRIES = 3;
+const BILL_RETRY_MS = 200;
+
+/** The longest a save of the computer's files can still be at work after it was written down: the archive's own limit, and then putting the copy in place. */
+const SAVE_AT_WORK_MS = ARCHIVE_TIMEOUT_MS + 12 * 60_000;
+
+/** Times the steps of one ending, for the one line that says where an end's time went. */
+function stepClock(): { time: <T>(step: string, work: () => Promise<T>) => Promise<T>; took: Record<string, number>; total: () => number } {
+  const took: Record<string, number> = {};
+  const began = Date.now();
+  return {
+    took,
+    total: () => Date.now() - began,
+    time: async (step, work) => {
+      const at = Date.now();
+      try {
+        return await work();
+      } finally {
+        took[step] = (took[step] ?? 0) + (Date.now() - at);
+      }
+    },
+  };
 }
 
 /** How many times an end is tried again when the job's state moved between reading it and writing the end. */
@@ -3505,27 +3689,38 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // Someone else ended it between the read and the write: that one counts and settles
   if (!job || ended.count === 0) return;
   report.ended = true;
+  const clock = stepClock();
   const held = job.status === 'running' || job.status === 'waiting';
+  // Who had the computer as the job ended, asked before anything here waits or gives it back
+  const atEnd = outside && held ? await prisma.brickComputer.findUnique({ where: { botId: job.botId }, select: { controlState: true, controlEpoch: true } }).catch(() => null) : null;
   // The job's computer holds no key from here on: a call it makes after this is refused
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
-  if (outside && held && job.agentResponseId) await cancelAgentTurn(job.botId, job.agentResponseId);
+  const turn = job.agentResponseId;
+  if (outside && held && turn) await clock.time('turn', () => cancelAgentTurn(job.botId, turn));
   // A job that was ever paused may have its sign-ins put away: they go with its ending, whatever the ending
-  if (outside && job.pauses > 0) await dropProfile(job.botId, jobId, now).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
+  const { botId, pauses } = job;
+  if (outside && pauses > 0) await clock.time('profile', () => dropProfile(botId, jobId, now)).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
 
   // A job that finished well hands over the files it made while its machine is still awake for it (the file card). The time that takes is the machine held for the
   // job, so it is counted with the job's; one that cannot be handed over is only named in the message. It never holds up the end of the job for long: it is limited by time.
   // The message about it waits for the ending to be closed below, so it never goes without its cards.
-  if (outside && held && status === 'done') seconds += await handOverJobFiles(job, now);
+  const ran = job;
+  if (outside && held && status === 'done') seconds += await clock.time('files', () => handOverJobFiles(ran, now));
   // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
   // A job that was paused and is still in line (not held) keeps its copy while it waits for its turn; ended there (the person stopped it), the copy goes too. `removeJobInputs` leaves a computer that is not working alone, so no sleeping machine is woken for it
-  if (outside && (held || job.pauses > 0)) await removeJobInputs(job.id, job.botId);
+  if (outside && (held || pauses > 0)) await clock.time('inputs', () => removeJobInputs(jobId, botId));
 
+  const billedAt = Date.now();
+  // Whether the job's time is in the books (a job with nothing to bill has nothing to wait for): the person is not told of an ending before it is
+  let billed = !(job.reservationKey && held);
   try {
     if (job.reservationKey) {
       if (held) {
         // What ran is written to the books first, and a write that fails is written again by the next sweep (same event id, so never twice)
-        const cost = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil);
+        const { cost, recorded } = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil, BILL_TRIES);
+        // A time of nothing owes nothing, and the sweep does not come for it: it is not waited for
+        billed = recorded || seconds <= 0;
         await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now);
       } else {
         await releaseRoom({ key: job.reservationKey }, now);
@@ -3535,6 +3730,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     // The job is over either way: the machine still rests and the line still moves, and the sweep gives the room back
     console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown');
   }
+  clock.took.bill = Date.now() - billedAt;
   // A job that ended as a failure still waiting for its give-back to be decided may have been decided while its time was being written (the decision found no event to
   // detach): it is read again NOW, after the event exists, and a given-back job's time is written against nobody (the sweep does the same for one this does not reach)
   if (status === 'failed' && endedBy === null && job.startedAt) {
@@ -3548,10 +3744,12 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
 
   // The list taken as THIS job ended is kept on the job, so a later job's list can never be read as this one's; none taken (another job still held the machine) says no files
   let endFiles: FilesList | null = null;
+  // What is still being read off the machine once its files are listed: the person is not made to wait for it, only the rest of the machine does
+  const reading: Promise<unknown>[] = [];
   const moves = advance && endedBy !== 'off' && endedBy !== 'deleted';
   if (held) {
     // Where the computer's browser went during the job is read before anything can clear it (the browser is cleared below once no job holds the machine)
-    if (outside) await recordJobVisits(job, now);
+    if (outside) await clock.time('visits', () => recordJobVisits(ran, now));
     // The person's hold on the computer ends with their last job: control goes back to Brick's so the next job can start
     await releaseIfUnheld(job.botId).catch((error) => console.error('[Computer] Could not release control:', error instanceof Error ? error.message : 'unknown'));
     // A pause beside a job that was still working left its browser to be emptied once none is left on the machine, and the machine holds every job in line until then: this ending may be the last one, so the wipe is tried now,
@@ -3561,16 +3759,41 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       if (pending) await finishParkOf(job.botId, pending, guard.startNextAt ?? now).catch((error) => console.error('[Computer] Could not finish a paused job’s browser after a job ended:', error instanceof Error ? error.message : 'unknown'));
     }
     if (outside) {
-      endFiles = await closeOutIfUnheld(job.botId);
-      // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
-      if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
-      else await restIfUnheld(job.botId, now, job.id);
+      const began = (job.startFiles as { controlEpoch?: unknown } | null)?.controlEpoch;
+      endFiles = await clock.time('list', () => closeOutIfUnheld(botId, reading, atEnd, { folder: outputFolder(jobId), began: typeof began === 'number' ? began : null }));
     }
   }
-  // Everything this ending does is finished: only now may Brick tell the person how it went (its time is in the books, its files are listed)
-  await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
-  // The turn passes to the next job in line, except while a Stop is ending everything
-  if (moves) await startNext(job.botId, guard.startNextAt ?? now);
+  // The person is told from here: the job's time is in the books and its files are handed over and listed. What is left (saving a copy of the computer's files and putting it to sleep) is housekeeping they need not wait for.
+  // A time that could not be written leaves the ending open: the sweep writes it and closes the ending then (the report has its own time limit, so it is never held for ever)
+  const closing: Prisma.ComputerJobUpdateManyMutationInput = { ...(billed ? { endClosedAt: new Date() } : {}), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) };
+  if (Object.keys(closing).length > 0) await prisma.computerJob.updateMany({ where: { id: jobId }, data: closing }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
+  noteEnding(jobId, status, clock, billed);
+
+  const afterwards = async (): Promise<void> => {
+    if (held && outside) {
+      // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
+      if (await underTurnHold(botId)) await settleTurnHold(botId);
+      // The rest is claimed at the time it is made, not at the time the job ended: the sweep takes an old claim for one a stopped server left
+      else await restAfterReads(botId, new Date(now.getTime() + clock.total()), jobId, reading);
+    }
+    // The turn passes to the next job in line, except while a Stop is ending everything
+    if (moves) await startNext(botId, guard.startNextAt ?? now);
+  };
+  if (!guard.later) return afterwards();
+  await guard.later(() =>
+    afterwards().catch((error) => {
+      // Nothing is lost: the sweep rests a machine nobody holds and starts the job in line
+      Sentry.captureException(error, { tags: { area: 'computer', step: 'after_ending' }, extra: { jobId } });
+      console.error('[Computer] Could not finish the housekeeping after a job ended:', error instanceof Error ? error.message : 'unknown');
+    }),
+  );
+}
+
+/** One line per ending that says where its time went before the person could be told; a slow one goes to Sentry too. */
+function noteEnding(jobId: string, status: string, clock: ReturnType<typeof stepClock>, billed: boolean): void {
+  const total = clock.total();
+  console.log(`[Computer] Job ${jobId} ${status}: ${billed ? 'ready to tell' : 'left open, its time is not in the books yet,'} after ${total} ms ${JSON.stringify(clock.took)}`);
+  if (total > SLOW_ENDING_MS) Sentry.captureMessage('A computer job took long to close', { level: 'warning', tags: { area: 'computer', step: 'slow_ending' }, extra: { jobId, totalMs: total, steps: clock.took } });
 }
 
 /**
@@ -3684,9 +3907,10 @@ async function handOver(job: { id: string; botId: string; personId: string; titl
 
 /**
  * Writes what a job ran into the meter's books as one event under the job's id; asked twice it is the same event. Returns the cost
- * it worked out (null when the provider has no price). The write never throws: a failure is logged and the sweep writes it again.
+ * it worked out (null when the provider has no price) and whether the event is in the books. The write never throws: it is tried
+ * `tries` times, a failure is logged and the sweep writes it again.
  */
-async function recordComputerTime(job: { id: string; botId: string; personId: string; runId?: string | null; startedAt?: Date | null; reservationKey?: string | null }, seconds: number, at: Date, why: { endedBy: EndedBy | null; status: string }, /** A pause writes its own stretch under its own id (lib/computer-job-controls); the job's ending writes the stretch since it last started under the job's. */ eventId: string = `computer:${job.id}:time`, /** Only the seconds a machine was proved awake were priced: the price window ends at that proof (`pricedUntil`), not at `at`, which stays the event's own time. */ pricedUntil: Date | null = null): Promise<number | null> {
+async function recordComputerTime(job: { id: string; botId: string; personId: string; runId?: string | null; startedAt?: Date | null; reservationKey?: string | null }, seconds: number, at: Date, why: { endedBy: EndedBy | null; status: string }, /** A pause writes its own stretch under its own id (lib/computer-job-controls); the job's ending writes the stretch since it last started under the job's. */ eventId: string = `computer:${job.id}:time`, /** Only the seconds a machine was proved awake were priced: the price window ends at that proof (`pricedUntil`), not at `at`, which stays the event's own time. */ pricedUntil: Date | null = null, /** A job's ending tries again at once, as the person is not told until it is written; the others leave it to the next sweep. */ tries = 1): Promise<{ cost: number | null; recorded: boolean }> {
   const row = await prisma.brickComputer.findUnique({ where: { botId: job.botId } });
   const provider = providerFor(row);
   // The job is priced at what its lease was priced at as each stretch was taken (the rates the room was held by), never at the provider's rate at the moment it
@@ -3732,8 +3956,16 @@ async function recordComputerTime(job: { id: string; botId: string; personId: st
         await lockPool(tx);
         return recordMeterEvent(timeEvent, tx);
       }, { timeout: 15_000, maxWait: 15_000 });
-  await publish().catch((error) => console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown'));
-  return cost;
+  for (let attempt = 1; attempt <= tries; attempt++) {
+    try {
+      await publish();
+      return { cost, recorded: true };
+    } catch (error) {
+      console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown');
+      if (attempt < tries) await new Promise((resolve) => setTimeout(resolve, BILL_RETRY_MS * attempt));
+    }
+  }
+  return { cost, recorded: false };
 }
 
 /** The next job in line for this Brick's computer gets its turn: the highest rank ("Do this next", a resume), then the oldest. A paused job is skipped. */
@@ -3772,7 +4004,9 @@ async function recordMissingComputerTime(now: Date, batch: number, botId?: strin
     ORDER BY j."ended_at" ASC
     LIMIT ${batch}`);
   for (const job of ended) {
-    const cost = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
+    const { cost, recorded } = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
+    // An ending that was left open for want of this write is closed now, so the person is told
+    if (recorded) await prisma.computerJob.updateMany({ where: { id: job.id, endClosedAt: null }, data: { endClosedAt: new Date() } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
     // Its room is closed at what it ran too, when the end that wrote the time did not get to (a room already closed stays as it closed): so the time is in the
     // books and the room is settled, never one of them only
     await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now).catch((error) => console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown'));
@@ -4017,6 +4251,8 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   for (const machine of stuck) {
     // A sleep of ours that can still land (live, or a dead sender's inside its life, longer than these 5 minutes) keeps the claim: the machine is not called working under it
     if (machine.providerRef && (await openPowerOpOf(prisma, machine.providerRef))) continue;
+    // A rest whose copy of the files is still being saved is not a stopped server's: a copy may take much longer than these 5 minutes
+    if ((await prisma.savedCopyWrite.count({ where: { botId: machine.botId, startedAt: { gt: new Date(now.getTime() - SAVE_AT_WORK_MS) } } })) > 0) continue;
     if ((await prisma.computerJob.count({ where: { botId: machine.botId, status: { in: ['running', 'waiting'] } } })) === 0) {
       // Only the claim that was seen to be stale: a rest that finished since, or a newer claim, is left as it is
       await prisma.brickComputer.updateMany({ where: { botId: machine.botId, machine: 'resting', restClaimedAt: machine.restClaimedAt }, data: { machine: 'working', restClaimedAt: null } });
@@ -4119,6 +4355,12 @@ async function windDownFlag(db: Pick<typeof prisma, 'appSetting'> = prisma): Pro
   const row = await db.appSetting.findUnique({ where: { key: WIND_DOWN_KEY } });
   const value = (row?.value && typeof row.value === 'object' ? row.value : {}) as { on?: unknown; since?: unknown; by?: unknown };
   return { on: value.on === true, since: typeof value.since === 'string' ? value.since : null, by: typeof value.by === 'string' ? value.by : null };
+}
+
+/** When the wind-down that is on was started; null when none is on. */
+export async function windingDownSince(): Promise<string | null> {
+  const flag = await windDownFlag();
+  return flag.on ? flag.since : null;
 }
 
 /** True while the team's wind-down is on: no computer takes new work, and none is given. */
@@ -4296,7 +4538,11 @@ export async function fenceMachine(botId: string, stillLeader?: StillLeader, opt
   const release = holdScreenWrites(botId);
   try {
     await untilScreenWritten(botId);
-    return await fenceMachineHeld(botId, stillLeader, options);
+    // Not every fence marks the row first (a turn that could not be cancelled): looks are held off for as long as it runs, on every server
+    return await withLooksHeldOff(botId, async () => {
+      await untilLookedElsewhere(botId);
+      return fenceMachineHeld(botId, stillLeader, options);
+    });
   } finally {
     release();
   }

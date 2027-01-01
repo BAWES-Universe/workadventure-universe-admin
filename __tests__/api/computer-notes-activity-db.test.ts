@@ -357,8 +357,11 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
         [3, 'Checking the form'],
       ]);
       const activity = await jobActivity(sara.brickId, sara.id, jobId);
-      expect(activity).toMatchObject({ ok: true, job: { id: jobId, title: 'Visa form', status: 'running' } });
+      expect(activity).toMatchObject({ ok: true, job: { id: jobId, title: 'Visa form', status: 'running', endedBy: null } });
       if (activity.ok) expect(activity.steps).toHaveLength(3);
+      // A job that was stopped says who or what stopped it, so the game can tell the person's own Stop from a job that did not work
+      await prisma.computerJob.update({ where: { id: jobId }, data: { status: 'stopped', endedBy: 'error' } });
+      expect(await jobActivity(sara.brickId, sara.id, jobId)).toMatchObject({ ok: true, job: { status: 'stopped', endedBy: 'error' } });
     });
 
     it('shows the person’s own notes and the pauses between the steps, in time order, each with a stable key; a job paused while in line shows its pause', async () => {
@@ -394,6 +397,71 @@ run('notes to a running job, Activity, and Brick’s door (computers full plan, 
       expect(await stepsOf(jobId)).toEqual([]);
       await reportProgressAs(jobId, { stepDone: 1, label: 'Owner step' }, { epoch: newer });
       expect((await stepsOf(jobId)).map((step) => step.label)).toEqual(['Owner step']);
+    });
+
+    it('says whether the step in hand has no browser page (game #2170): a background step says so, a later browser step clears it, a report that does not say leaves it unsaid; CONTROL: a worker that was replaced changes nothing', async () => {
+      const { sara, jobId, epoch } = await running('a-background');
+      const said = async () => {
+        const activity = await jobActivity(sara.brickId, sara.id, jobId);
+        return activity.ok ? activity.job : undefined;
+      };
+      // Nothing said yet: the answer carries no `background`, so Watch keeps showing the screen
+      await reportProgressAs(jobId, { stepDone: 1, label: 'Opening the site' }, { epoch });
+      expect(await said()).not.toHaveProperty('background');
+      await reportProgressAs(jobId, { stepDone: 2, label: 'Running commands', background: true }, { epoch });
+      expect(await said()).toMatchObject({ status: 'running', background: true });
+      // A worker that was replaced never changes what the owner said
+      await reportProgressAs(jobId, { stepDone: 2, label: 'Old worker step', background: false }, { epoch: epoch + 5 });
+      expect(await said()).toMatchObject({ background: true });
+      await reportProgressAs(jobId, { stepDone: 3, label: 'Checking the page', background: false }, { epoch });
+      expect(await said()).toMatchObject({ background: false });
+      // An older runner reports a step without saying: the earlier answer is not kept for it
+      await reportProgressAs(jobId, { stepDone: 4, label: 'Another step' }, { epoch });
+      expect(await said()).not.toHaveProperty('background');
+    });
+
+    it('says when the runner last reported, even when the step repeats and adds no line (game #2170): Last update is the last report; CONTROL: a worker that was replaced moves nothing', async () => {
+      const { sara, jobId, epoch } = await running('a-background-at');
+      const said = async () => {
+        const activity = await jobActivity(sara.brickId, sara.id, jobId);
+        return activity.ok ? activity.job : undefined;
+      };
+      const clock = async (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      await reportProgressAs(jobId, { stepDone: 1, label: 'Working on the computer', background: true }, { epoch });
+      const first = await said();
+      expect(first?.backgroundAt).toBeInstanceOf(Date);
+      await clock(30);
+      // The same terminal step again: Activity keeps one line, but the last report is later
+      await reportProgressAs(jobId, { stepDone: 2, label: 'Working on the computer', background: true }, { epoch });
+      const second = await said();
+      expect(second!.backgroundAt!.getTime()).toBeGreaterThan(first!.backgroundAt!.getTime());
+      const activity = await jobActivity(sara.brickId, sara.id, jobId);
+      expect(activity.ok && activity.steps.filter((step) => step.kind === 'step')).toHaveLength(1);
+      // A worker that was replaced moves nothing
+      await clock(30);
+      await reportProgressAs(jobId, { stepDone: 3, label: 'Working on the computer', background: true }, { epoch: epoch + 5 });
+      expect((await said())!.backgroundAt!.getTime()).toBe(second!.backgroundAt!.getTime());
+      // A job whose runner said nothing has neither
+      const other = await running('a-background-at-none');
+      await reportProgressAs(other.jobId, { stepDone: 1, label: 'Opening the site' }, { epoch: other.epoch });
+      const none = await jobActivity(other.sara.brickId, other.sara.id, other.jobId);
+      expect(none.ok && none.job).not.toHaveProperty('backgroundAt');
+    });
+
+    it('answers the step it reported with the time of the report, from the same job row, even when that step has no line yet (game #2170): a late or missed Activity line never pairs a new time with the previous step', async () => {
+      const { sara, jobId, epoch } = await running('a-background-step');
+      await reportProgressAs(jobId, { stepDone: 1, label: 'Opening the site', background: false }, { epoch });
+      // The step line for the next report never arrives (its own write failed or is late): only the job row moved
+      await prisma.computerJob.update({ where: { id: jobId }, data: { stepLabel: 'Working on the computer', stepBackground: true, stepReportedAt: new Date() } });
+      const activity = await jobActivity(sara.brickId, sara.id, jobId);
+      expect(activity.ok && activity.steps.map((step) => step.label)).toEqual(['Opening the site']);
+      expect(activity.ok && activity.job).toMatchObject({ background: true, backgroundStep: 'Working on the computer' });
+      expect(activity.ok && activity.job.backgroundAt).toBeInstanceOf(Date);
+      // A job whose runner said nothing has none of the three
+      const other = await running('a-background-step-none');
+      await reportProgressAs(other.jobId, { stepDone: 1, label: 'Opening the site' }, { epoch: other.epoch });
+      const none = await jobActivity(other.sara.brickId, other.sara.id, other.jobId);
+      expect(none.ok && none.job).not.toHaveProperty('backgroundStep');
     });
 
     it('a job that is over takes no new step, and keeps the ones it has', async () => {

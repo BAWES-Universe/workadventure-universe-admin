@@ -414,6 +414,11 @@ run('every App the provider lists, in a real database', () => {
       const summary = await (await groups(request('/api/me/apps/directory/groups'))).json();
       expect(summary.groups.find((group: { key: string }) => group.key === 'search')?.count).toBe(old.length);
       expect((await dir('?group=search&q=serp')).apps.map((app: { key: string }) => app.key)).toEqual(['serpapi']);
+      expect((await dir('?group=search&q=serpappi')).apps[0].key).toBe('serpapi');
+      await saveReadyMadeApps({ apps: { serpapi: { enabled: false } } }, boss);
+      expect((await keys()).some((app) => app.key === 'serpapi')).toBe(false);
+      const visible = await (await groups(request('/api/me/apps/directory/groups'))).json();
+      expect(visible.groups.find((group: { key: string }) => group.key === 'search')?.count ?? 0).toBe(old.length - 1);
     });
 
     it('makes an App one tap once a super admin gave it a sign-in setup, and counts groups and the most connected', async () => {
@@ -1923,10 +1928,13 @@ run('every App the provider lists, in a real database', () => {
         expect(text).toContain('busy');
         expect(text).not.toMatch(/limit/i);
         expect(managed.adapter.callLink).not.toHaveBeenCalled();
-        // The month's limit still has its own words
+        // The month's limit still has its own words, and a limit of 0 says paused rather than promise a date
         jest.restoreAllMocks();
+        await withLimits({ appUseCeilingMicros: 1, appUseMemberCeilingMicros: 1 }, async () => {
+          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('allowance') } });
+        });
         await withLimits({ appUseCeilingMicros: 0, appUseMemberCeilingMicros: 0 }, async () => {
-          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('limit') } });
+          expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toMatchObject({ ok: false, data: { stopped: true, error: expect.stringContaining('are off right now') } });
         });
         expect(await (await callApp(managed.serverId, 'SLACK_LIST_CHANNELS')).json()).toEqual({ ok: true, data: { fine: true } });
       });

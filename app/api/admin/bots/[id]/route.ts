@@ -26,7 +26,7 @@ export async function PATCH(
       WHERE id = ${id} AND room_id IS NOT NULL
       RETURNING id
     `);
-    if (updated.length === 0) return NextResponse.json({ error: 'Bot not found' }, { status: 404 });
+    if (updated.length === 0) return NextResponse.json({ error: 'Brick not found' }, { status: 404 });
     return NextResponse.json({ showToolCalls });
   } catch (error) {
     if (error instanceof z.ZodError || error instanceof SyntaxError) {
@@ -108,12 +108,14 @@ export async function GET(
 
     // A Brick (game #1992) is its owner's: its page is not opened here, by a super admin either
     if (bot && bot.roomId === null) {
-      return NextResponse.json({ error: 'Bot not found' }, { status: 404 });
+      return NextResponse.json({ error: 'Brick not found' }, { status: 404 });
     }
 
     // Build where clause for usage history (always fetch usage, even if bot was deleted)
+    // Rows whose key was removed are kept for each person's own counts; this page lists by provider, so it leaves them out as before
     const usageWhere: any = {
       botId: id,
+      providerId: { not: null },
     };
     
     if (startDate || endDate) {
@@ -135,6 +137,9 @@ export async function GET(
     // Calls that could not be priced (game #1173), in all and by provider
     let unknownTotal = 0;
     let unknownByProvider = new Map<string, number>();
+    // Millionths of a dollar by provider: real prices, and apart from them the estimates (a call stopped before the provider said what it used)
+    const pricedByProvider = new Map<string, number>();
+    const estimatedByProvider = new Map<string, number>();
 
     try {
       [usageStats, errorEntries, totalCount] = await Promise.all([
@@ -145,7 +150,6 @@ export async function GET(
             apiCalls: true,
             tokensUsed: true,
             cost: true,
-            costMicros: true,
             durationSeconds: true,
           },
         }),
@@ -165,12 +169,22 @@ export async function GET(
         }),
       ]);
 
-      const unknownRows = await prisma.botsAiUsage.groupBy({
-        by: ['providerId'],
-        where: { ...usageWhere, costBasis: 'unknown' },
-        _sum: { apiCalls: true },
+      // One read for every figure that depends on how a cost was worked out, so real prices and estimates come from the same rows
+      const basisRows = await prisma.botsAiUsage.groupBy({
+        by: ['providerId', 'costBasis'],
+        where: usageWhere,
+        _sum: { apiCalls: true, costMicros: true },
       });
-      unknownByProvider = new Map(unknownRows.map((row) => [row.providerId, Number(row._sum?.apiCalls || 0)]));
+      for (const row of basisRows) {
+        // Never null here: the filter above leaves out rows whose key was removed
+        if (!row.providerId) continue;
+        if (row.costBasis === 'unknown') {
+          unknownByProvider.set(row.providerId, Number(row._sum?.apiCalls || 0));
+          continue;
+        }
+        const byProvider = row.costBasis === 'estimated' ? estimatedByProvider : pricedByProvider;
+        byProvider.set(row.providerId, (byProvider.get(row.providerId) ?? 0) + Number(row._sum?.costMicros || 0));
+      }
       unknownTotal = [...unknownByProvider.values()].reduce((sum, calls) => sum + calls, 0);
 
       // Group by provider for breakdown (can fail if no records, so handle separately)
@@ -182,7 +196,6 @@ export async function GET(
             apiCalls: true,
             tokensUsed: true,
             cost: true,
-            costMicros: true,
             durationSeconds: true,
           },
         });
@@ -195,7 +208,7 @@ export async function GET(
       // If aggregation fails, use defaults (only _sum is used below)
       console.error('Error in usage aggregation:', aggError);
       usageStats = {
-        _sum: { apiCalls: null, tokensUsed: null, cost: null, costMicros: null, durationSeconds: null },
+        _sum: { apiCalls: null, tokensUsed: null, cost: null, durationSeconds: null },
         _count: { _all: 0 },
         _avg: { apiCalls: null, tokensUsed: null, cost: null, durationSeconds: null, latency: null },
         _min: { apiCalls: null, tokensUsed: null, cost: null, durationSeconds: null, latency: null },
@@ -210,8 +223,9 @@ export async function GET(
     const stats = {
       totalCalls: Number(usageStats._sum?.apiCalls || 0),
       totalTokens: Number(usageStats._sum?.tokensUsed || 0),
-      // Real prices only. A row has either a price or an old estimate, never both, so the two sums never overlap (game #1173)
-      totalCost: Number(usageStats._sum?.costMicros || 0) / 1e6,
+      // Real prices only: estimates are shown apart. A row has either a price or an old estimate, never both (game #1173)
+      totalCost: [...pricedByProvider.values()].reduce((sum, micros) => sum + micros, 0) / 1e6,
+      estimateCost: [...estimatedByProvider.values()].reduce((sum, micros) => sum + micros, 0) / 1e6,
       oldEstimateCost: usageStats._sum?.cost ? Number(usageStats._sum.cost) : 0,
       unknownCalls: unknownTotal,
       totalDuration: Number(usageStats._sum?.durationSeconds || 0),
@@ -242,7 +256,8 @@ export async function GET(
             providerType: provider?.type || 'unknown',
             calls: Number(providerStat._sum?.apiCalls || 0),
             tokens: Number(providerStat._sum?.tokensUsed || 0),
-            cost: Number(providerStat._sum?.costMicros || 0) / 1e6,
+            cost: (pricedByProvider.get(providerStat.providerId) ?? 0) / 1e6,
+            estimateCost: (estimatedByProvider.get(providerStat.providerId) ?? 0) / 1e6,
             oldEstimateCost: providerStat._sum?.cost ? Number(providerStat._sum.cost) : 0,
             unknownCalls: unknownByProvider.get(providerStat.providerId) ?? 0,
             duration: Number(providerStat._sum?.durationSeconds || 0),
@@ -287,6 +302,7 @@ export async function GET(
         totalCalls: 0,
         totalTokens: 0,
         totalCost: 0,
+        estimateCost: 0,
         oldEstimateCost: 0,
         unknownCalls: 0,
         totalDuration: 0,

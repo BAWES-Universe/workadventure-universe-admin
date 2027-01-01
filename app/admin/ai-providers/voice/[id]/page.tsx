@@ -176,9 +176,9 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
   const jobs: VoiceJob[] = [...(provider.recognition ? (['recognition'] as const) : []), ...(provider.speech ? (['speech'] as const) : [])];
 
   const used = [
-    provider.defaultRecognition && `Universe AI’s default for listening: bots that turn voice on start with ${modelName(startingModel(provider, 'recognition') ?? { id: 'no model', kind: 'recognition' })}. ${bots(provider.bots.recognition)} listen with it.`,
+    provider.defaultRecognition && `Universe AI’s default for listening: Bricks that turn voice on start with ${modelName(startingModel(provider, 'recognition') ?? { id: 'no model', kind: 'recognition' })}. ${bots(provider.bots.recognition)} listen with it.`,
     provider.defaultSpeech &&
-      `Universe AI’s default for speaking: bots that turn voice on start with ${provider.defaultVoiceName ?? 'the first voice it lists'} on ${modelName(startingModel(provider, 'speech') ?? { id: 'no model', kind: 'speech' })}. ${bots(provider.bots.speech)} speak with it.`,
+      `Universe AI’s default for speaking: Bricks that turn voice on start with ${provider.defaultVoiceName ?? 'the first voice it lists'} on ${modelName(startingModel(provider, 'speech') ?? { id: 'no model', kind: 'speech' })}. ${bots(provider.bots.speech)} speak with it.`,
   ].filter(Boolean) as string[];
 
   /** A model list change: the default for a job always keeps a model to start from. */
@@ -277,7 +277,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
           <SettingSwitch
             id="enabled"
             label="On"
-            hint="Bots and people’s own keys can use it. Off, its bots borrow Universe AI’s current default until it’s on again."
+            hint="Bricks and people’s own keys can use it. Off, its Bricks borrow Universe AI’s current default until it’s on again."
             checked={provider.enabled}
             disabled={busy}
             // A provider that bots use says what happens to them first, as on the list
@@ -295,7 +295,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
         {isDefault ? (
           <p className="text-[15px]">It stays on while it’s the default.</p>
         ) : (
-          <p className="text-[15px]">{botsOn(provider) > 0 ? `${bots(botsOn(provider))} ${verbFor(provider)} with it because their maker picked it.` : 'No bots use it yet.'}</p>
+          <p className="text-[15px]">{botsOn(provider) > 0 ? `${bots(botsOn(provider))} ${verbFor(provider)} with it because their maker picked it.` : 'No Bricks use it yet.'}</p>
         )}
       </section>
       <section className="grid gap-2">
@@ -325,7 +325,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
         <Caption>Models</Caption>
         <p className="-mt-1 text-[13px] text-muted-foreground">
           {listedModelJobs(provider).length > 0 && provider.hasKey ? `${company} lists these for this key, and new ones show up by themselves. A model you take off stays off. ` : ''}
-          Bots on Universe AI, and people’s own {company} keys, can use only these.
+          Bricks on Universe AI, and people’s own {company} keys, can use only these.
         </p>
         <ModelRows models={provider.models} jobs={jobs} onChange={changeModels} disabled={busy} />
       </section>
@@ -395,7 +395,7 @@ export default function VoiceProviderPage({ params }: { params: Promise<{ id: st
             It’s the default for {[provider.defaultRecognition && 'listening', provider.defaultSpeech && 'speaking'].filter(Boolean).join(' and ')}. Make another provider the default first.
           </p>
         ) : (
-          <p className="text-[13px] text-muted-foreground">{botsOn(provider) > 0 ? `Its ${bots(botsOn(provider))} answer in text until their maker picks another voice.` : 'No bot uses it.'}</p>
+          <p className="text-[13px] text-muted-foreground">{botsOn(provider) > 0 ? `Its ${bots(botsOn(provider))} answer in text until their maker picks another voice.` : 'No Brick uses it.'}</p>
         )}
       </section>
       <FormSheet open={turningOff} onOpenChange={(open) => !open && !busy && setTurningOff(false)} title={`Disable ${provider.name}?`}>

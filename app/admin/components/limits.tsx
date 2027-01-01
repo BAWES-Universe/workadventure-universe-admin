@@ -1,13 +1,17 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useAdminLanguage } from '../use-admin-language';
+
+import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
+import { PeopleLimits } from './people-limits';
 import { ComputersAndMoney } from './computers-money';
+import { SpendingLimits, type MeterSettings } from './spending-limits';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
 import {
   ARTIFACT_LIMITS_RECOMMENDED,
@@ -67,36 +71,45 @@ export interface ModelCap {
   short: string;
 }
 
-export function shown(limit: Limit, value = limit.value): string {
-  if (limit.unset && value === limit.value) return 'Not set';
+const translatedUnit = (unit: string, ar: boolean) => {
+  const units: Record<string, string> = { dollars: 'دولار', minutes: 'دقيقة', jobs: 'مهمة', seconds: 'ثانية', days: 'يوم', calls: 'مكالمة' };
+  return ar ? units[unit] ?? unit : unit;
+};
+
+export function shown(limit: Limit, value = limit.value, ar = false): string {
+  if (limit.unset && value === limit.value) return ar ? 'غير محدد' : 'Not set';
   const option = limit.options.find((entry) => entry.value === value);
   if (option) return option.label;
   // Money reads as dollars and a share as a percent, not as "0.5 dollars"
   if (limit.unit === 'dollars') return `$${value.toLocaleString('en', { maximumFractionDigits: 6 })}`;
   if (limit.unit === 'percent') return `${value.toLocaleString('en', { maximumFractionDigits: 2 })}%`;
-  return `${value.toLocaleString('en')} ${limit.unit}`;
+  return `${value.toLocaleString('en')} ${translatedUnit(limit.unit, ar)}`;
 }
 
 /** The neutral pill that marks the recommended value: a fact, so it is neither violet nor gradient. */
 export function RecommendedPill() {
+  const { ar } = useAdminLanguage();
   return (
     <span className="inline-flex h-[22px] items-center whitespace-nowrap rounded-full border border-foreground/15 px-2.5 text-[11px] font-semibold text-foreground/85">
-      Recommended
+      {ar ? 'موصى به' : 'Recommended'}
     </span>
   );
 }
 
 /** One row: what it is, what it does, and its value; the whole row opens the choices. */
 export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }) {
+  const { ar } = useAdminLanguage();
   const isRecommended = limit.value === limit.recommended;
   // A limit with no recommended value (a negative one) shows its value alone, and "Not set" while nothing is set
-  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill /> : <span className="text-[11px] text-muted-foreground">Recommended: {shown(limit, limit.recommended)}</span>;
+  const mark = limit.unset || limit.recommended < 0 ? null : isRecommended ? <RecommendedPill /> : <span className="text-[11px] text-muted-foreground">{ar ? 'الموصى به' : 'Recommended'}: {shown(limit, limit.recommended, ar)}</span>;
   return (
     <button
       type="button"
       onClick={onOpen}
+      // The Budget page links straight to a row
+      id={`limit-${limit.id}`}
       data-testid={`limit-${limit.id}`}
-      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-foreground/20"
+      className="flex min-h-16 w-full items-center gap-4 rounded-[14px] border border-border bg-card px-3.5 py-3 text-start transition-colors hover:border-foreground/20"
     >
       <span className="grid min-w-0 flex-1 gap-0.5">
         <strong className="text-sm font-semibold">{limit.label}</strong>
@@ -114,12 +127,12 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
           </span>
         )}
         <span className="mt-1.5 flex flex-wrap items-center gap-2 sm:hidden">
-          <span className="text-sm font-bold">{shown(limit)}</span>
+          <span className="text-sm font-bold">{shown(limit, limit.value, ar)}</span>
           {mark}
         </span>
       </span>
       <span className="hidden shrink-0 justify-items-end gap-1 sm:grid">
-        <span className="text-sm font-bold">{shown(limit)}</span>
+        <span className="text-sm font-bold">{shown(limit, limit.value, ar)}</span>
         {mark}
       </span>
       <ChevronRight size={18} aria-hidden="true" className="shrink-0 text-muted-foreground" />
@@ -129,6 +142,8 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
 
 /** The choices for one limit: radio cards with what each means, the recommended one marked, and Other. */
 export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone: (value: number) => Promise<void> | void; onCancel: () => void }) {
+  const { ar, dir } = useAdminLanguage();
+  const unit = translatedUnit(limit.unit, ar);
   const known = !limit.unset && limit.options.some((option) => option.value === limit.value);
   const [picked, setPicked] = useState<number | 'other' | 'clear'>(limit.unset && limit.clearable ? 'clear' : known ? limit.value : 'other');
   const [other, setOther] = useState(known || limit.unset ? '' : String(limit.value));
@@ -139,14 +154,14 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
   const range = limit.range;
   // A row that can't go above another says the lower of the two as its most
   const most = range ? Math.min(range.max, limit.atMost?.value ?? range.max) : 0;
-  const rangeLine = range ? `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
+  const rangeLine = range ? ar ? `بين ${range.min} و${most} ${unit}.` : `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
   const outOfRange = picked === 'other' && other.trim() !== '' && !!range && (Number.isNaN(value) || value < range.min || value > range.max || (!!range.whole && !Number.isInteger(value)));
   const aboveOther = !!limit.atMost && value > limit.atMost.value;
   // "Never" (0) is a choice of its own; an empty "Other" is never a choice, and a typed 0 is one only on a row whose range starts at 0
   const zeroAllowed = !!range && range.min <= 0;
   const ready = (picked === 'other' ? typed !== '' && !Number.isNaN(value) && (value > 0 || (zeroAllowed && value === 0)) : true) && !outOfRange && !aboveOther;
   return (
-    <div className="grid gap-4">
+    <div dir={dir} className="grid gap-4">
       {limit.cap?.line && (
         <p className="flex items-start gap-2 rounded-xl bg-foreground/[.04] px-3.5 py-2.5 text-sm">
           <Info size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
@@ -175,7 +190,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
         )}
         {!limit.fixedSteps && (
           <>
-            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title="Other" />
+            <PickCard role="radio" picked={picked === 'other'} onClick={() => setPicked('other')} indicator={<Radio checked={picked === 'other'} />} title={ar ? 'قيمة أخرى' : 'Other'} />
             {picked === 'other' && (
               <span className="grid gap-1.5 px-3.5">
                 <span className="flex items-center gap-2">
@@ -184,11 +199,11 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
                     value={other}
                     onChange={(event) => setOther(event.target.value)}
                     className="h-11 w-36"
-                    aria-label={`${limit.label}, in ${limit.unit}`}
+                    aria-label={ar ? `${limit.label}، ${unit}` : `${limit.label}, in ${limit.unit}`}
                     aria-invalid={outOfRange || undefined}
                     aria-describedby={rangeLine ? `limit-${limit.id}-range` : undefined}
                   />
-                  <span className="text-sm text-muted-foreground">{limit.unit}</span>
+                  <span className="text-sm text-muted-foreground">{unit}</span>
                 </span>
                 {rangeLine && (
                   <span id={`limit-${limit.id}-range`} role={outOfRange ? 'alert' : undefined} className={outOfRange ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'} data-testid={`limit-${limit.id}-range`}>
@@ -208,7 +223,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
       {limit.note && <p className="text-sm text-muted-foreground">{limit.note}</p>}
       <div className="flex justify-end gap-2">
         <Button variant="outline" className="h-11 px-5" onClick={onCancel} disabled={saving}>
-          Cancel
+          {ar ? 'إلغاء' : 'Cancel'}
         </Button>
         <Button
           className="h-11 px-5"
@@ -223,7 +238,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
           }}
         >
           {saving && <Loader2 size={16} className="animate-spin" aria-hidden="true" />}
-          Save
+          {ar ? 'حفظ' : 'Save'}
         </Button>
       </div>
     </div>
@@ -236,21 +251,32 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
  */
 export function LimitGroup({ title, note, limits, onChange }: { title: string; note?: string; limits: Limit[]; onChange: (id: string, value: number) => Promise<boolean> }) {
   const [open, setOpen] = useState<Limit | null>(null);
+  // Which sheet is on screen, counted: a save that finishes after its sheet was dismissed must not close the one opened since
+  const [opening, setOpening] = useState(0);
+  const onScreen = useRef(0);
   return (
     <section className="grid gap-2" aria-label={title}>
       <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">{title}</h3>
       {note && <p className="-mt-1 text-sm text-muted-foreground">{note}</p>}
       {limits.map((limit) => (
-        <LimitRow key={limit.id} limit={limit} onOpen={() => setOpen(limit)} />
+        <LimitRow
+          key={limit.id}
+          limit={limit}
+          onOpen={() => {
+            onScreen.current += 1;
+            setOpening(onScreen.current);
+            setOpen(limit);
+          }}
+        />
       ))}
       <FormSheet open={open !== null} onOpenChange={(value) => !value && setOpen(null)} title={open?.label ?? ''} description={open?.hint}>
         {open && (
           <LimitChoices
-            key={open.id}
+            key={opening}
             limit={open}
             onCancel={() => setOpen(null)}
             onDone={async (value) => {
-              if (await onChange(open.id, value)) setOpen(null);
+              if ((await onChange(open.id, value)) && onScreen.current === opening) setOpen(null);
             }}
           />
         )}
@@ -274,7 +300,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'reply',
       label: 'Longest reply',
-      hint: 'How much a bot can write in one go, an artifact included.',
+      hint: 'How much a Brick can write in one go, an artifact included.',
       unit: TOKENS,
       value: values.reply,
       recommended: recommended.reply,
@@ -285,12 +311,12 @@ export function replyLimits(values: ReplyLimits): Limit[] {
         { value: 32000, label: '32,000 tokens', meaning: 'A full app, with room for the model to think first.' },
         { value: 64000, label: '64,000 tokens', meaning: 'Very large apps. Only some models allow this much.' },
       ],
-      note: 'Chats stay short either way: this only sets how far a bot may go. You pay for what it writes, not for the limit.',
+      note: 'Chats stay short either way: this only sets how far a Brick may go. You pay for what it writes, not for the limit.',
     },
     {
       id: 'steps',
       label: 'Steps in one reply',
-      hint: 'How many times a bot may use an app before it answers: searching, reading, building.',
+      hint: 'How many times a Brick may use an app before it answers: searching, reading, building.',
       unit: 'steps',
       value: values.steps,
       recommended: recommended.steps,
@@ -304,7 +330,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'room',
       label: 'Room to work in one reply',
-      hint: 'What a bot keeps of its searches, reads and makes while it answers. Past this, the oldest shrink to one line.',
+      hint: 'What a Brick keeps of its searches, reads and makes while it answers. Past this, the oldest shrink to one line.',
       unit: 'characters',
       value: values.room,
       recommended: recommended.room,
@@ -333,7 +359,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'memory',
       label: 'Messages it remembers',
-      hint: 'Earlier messages in the chat a bot reads before each reply.',
+      hint: 'Earlier messages in the chat a Brick reads before each reply.',
       unit: 'messages',
       value: values.memory,
       recommended: recommended.memory,
@@ -346,7 +372,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'read',
       label: 'Reads from a page or file',
-      hint: 'How much of a web page or file a bot takes in at once.',
+      hint: 'How much of a web page or file a Brick takes in at once.',
       unit: 'characters',
       value: values.read,
       recommended: recommended.read,
@@ -359,7 +385,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'recentFiles',
       label: 'Newest files it sees',
-      hint: 'This person’s newest files a bot sees before each reply, so it can reuse them without searching.',
+      hint: 'This person’s newest files a Brick sees before each reply, so it can reuse them without searching.',
       unit: 'files',
       value: values.recentFiles,
       recommended: recommended.recentFiles,
@@ -373,7 +399,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'results',
       label: 'Files found in one search',
-      hint: 'How many files and artifacts a bot gets back each time it searches for one.',
+      hint: 'How many files and artifacts a Brick gets back each time it searches for one.',
       unit: 'files',
       value: values.results,
       recommended: recommended.results,
@@ -386,7 +412,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'part',
       label: 'Reads from an earlier file',
-      hint: 'How much of a file from an earlier message a bot opens at once. It reads on part by part.',
+      hint: 'How much of a file from an earlier message a Brick opens at once. It reads on part by part.',
       unit: 'characters',
       value: values.part,
       recommended: recommended.part,
@@ -400,7 +426,7 @@ export function replyLimits(values: ReplyLimits): Limit[] {
     {
       id: 'wait',
       label: 'Wait for the AI',
-      hint: 'How long a bot waits when its AI goes quiet before it gives up.',
+      hint: 'How long a Brick waits when its AI goes quiet before it gives up.',
       unit: 'seconds',
       value: values.wait,
       recommended: recommended.wait,
@@ -448,7 +474,7 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
     {
       id: 'save',
       label: 'Time to save',
-      hint: 'How long saving a version may take before the bot is told it failed.',
+      hint: 'How long saving a version may take before the Brick is told it failed.',
       unit: 'seconds',
       value: values.save,
       recommended: recommended.save,
@@ -461,7 +487,7 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
     {
       id: 'media',
       label: 'Media added in one save',
-      hint: 'The most songs, images and videos a bot can add to a page in one save. Files already on the page don’t count. If a bot goes over, nothing is saved and it is told the file doesn’t fit.',
+      hint: 'The most songs, images and videos a Brick can add to a page in one save. Files already on the page don’t count. If a Brick goes over, nothing is saved and it is told the file doesn’t fit.',
       unit: 'MB',
       value: values.media,
       recommended: recommended.media,
@@ -475,7 +501,7 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
     {
       id: 'mediaFiles',
       label: 'Files in one artifact',
-      hint: 'The most songs, images and videos one artifact can hold. If a save would leave more, nothing is saved and the bot is told the limit.',
+      hint: 'The most songs, images and videos one artifact can hold. If a save would leave more, nothing is saved and the Brick is told the limit.',
       unit: 'files',
       value: values.mediaFiles,
       recommended: recommended.mediaFiles,
@@ -491,12 +517,12 @@ export function artifactLimits(values: ArtifactLimits): Limit[] {
 /** What bots keep of the files in their chats (#1508): for all bots, set by a super admin. */
 export function fileLimits(values: FileLimits): Limit[] {
   const recommended = FILE_LIMITS_RECOMMENDED;
-  const notFound = 'Then the bot can’t find it, though it stays in the chat.';
+  const notFound = 'Then the Brick can’t find it, though it stays in the chat.';
   return withRanges([
     {
       id: 'text',
       label: 'Text kept from a file',
-      hint: 'How much of a document bots keep, to find and read again later. The prompt a bot made a file with is kept the same way.',
+      hint: 'How much of a document Bricks keep, to find and read again later. The prompt a Brick made a file with is kept the same way.',
       unit: 'characters',
       value: values.text,
       recommended: recommended.text,
@@ -508,16 +534,25 @@ export function fileLimits(values: FileLimits): Limit[] {
     },
     {
       id: 'findable',
-      label: 'Files bots can find again',
-      hint: 'How long a file from a chat stays in the bot’s list. Asking a bot to forget you removes yours at once.',
+      label: 'Files Bricks can find again',
+      hint: 'How long a file from a chat stays in the Brick’s list. Asking a Brick to forget you removes yours at once.',
       unit: 'days',
       value: values.findable,
       recommended: recommended.findable,
       options: [
         { value: 30, label: '30 days', meaning: notFound },
         { value: 365, label: '1 year', meaning: notFound },
-        { value: 0, label: 'Always', meaning: 'Until the person asks the bot to forget them.' },
+        { value: 0, label: 'Always', meaning: 'Until the person asks the Brick to forget them.' },
       ],
+    },
+    {
+      id: 'drive',
+      label: 'Drive space per person',
+      hint: 'The most each person’s Drive holds. When it is full nothing is deleted and everything stays readable; only new uploads stop. Nobody sees a limit until one is set here. One person can be given more on their page.',
+      unit: 'GB',
+      value: values.drive,
+      recommended: recommended.drive,
+      options: [{ value: 0, label: 'No limit', meaning: 'Nobody sees an amount, and nothing is refused.' }],
     },
     {
       id: 'guestDays',
@@ -532,6 +567,32 @@ export function fileLimits(values: FileLimits): Limit[] {
         { value: 30, label: '30 days', meaning: 'Uses more storage.' },
       ],
     },
+    {
+      id: 'zipTotalMb',
+      label: 'Opened ZIP, all files together',
+      hint: 'The most a ZIP may unpack to when a Brick reads it, PDFs included. Files past it are skipped, and the Brick says which.',
+      unit: 'MB',
+      value: values.zipTotalMb,
+      recommended: recommended.zipTotalMb,
+      options: [
+        { value: 50, label: '50 MB', meaning: 'Everyday folders of documents.' },
+        { value: 100, label: '100 MB', meaning: 'Many or long PDFs.' },
+        { value: 200, label: '200 MB', meaning: 'Very large folders. The server works harder.' },
+      ],
+    },
+    {
+      id: 'zipFileMb',
+      label: 'One file inside a ZIP',
+      hint: 'The largest file inside a ZIP a Brick reads. A bigger one is skipped, and the Brick says which.',
+      unit: 'MB',
+      value: values.zipFileMb,
+      recommended: recommended.zipFileMb,
+      options: [
+        { value: 5, label: '5 MB', meaning: 'Most documents.' },
+        { value: 10, label: '10 MB', meaning: 'Long reports with pictures.' },
+        { value: 25, label: '25 MB', meaning: 'Scanned or picture-heavy files.' },
+      ],
+    },
   ], LIMIT_RANGES.files);
 }
 
@@ -542,7 +603,7 @@ export function fairUsageLimits(values: FairUsage): Limit[] {
     {
       id: 'signedIn',
       label: 'Replies for a signed-in person',
-      hint: `Across all Universe AI bots, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
+      hint: `Across all Universe AI Bricks, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
       unit: 'replies',
       value: values.signedIn,
       recommended: recommended.signedIn,
@@ -566,8 +627,8 @@ export function fairUsageLimits(values: FairUsage): Limit[] {
     },
     {
       id: 'guestPool',
-      label: 'Replies for all guests on one bot',
-      hint: `Shared by every guest who talks to that bot, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
+      label: 'Replies for all guests on one Brick',
+      hint: `Shared by every guest who talks to that Brick, every ${FAIR_USAGE_WINDOW_HOURS} hours.`,
       unit: 'replies',
       value: values.guestPool,
       recommended: recommended.guestPool,
@@ -617,7 +678,7 @@ export function brickLimits(values: BrickLimits): Limit[] {
     {
       id: 'guestReplies',
       label: 'Replies for a guest from the Brick for guests',
-      hint: `Its own allowance, every ${FAIR_USAGE_WINDOW_HOURS} hours. Replies from a host’s bots don’t use it.`,
+      hint: `Its own allowance, every ${FAIR_USAGE_WINDOW_HOURS} hours. Replies from a host’s Bricks don’t use it.`,
       unit: 'replies',
       value: values.guestReplies,
       recommended: recommended.guestReplies,
@@ -998,15 +1059,15 @@ export function brickLimits(values: BrickLimits): Limit[] {
     },
     {
       id: 'appsPerBot',
-      label: 'Apps one bot or Brick can use',
-      hint: 'Apps added by hand and Apps lent to a universe count together. A bot that is full says so and asks for one to be taken off first.',
+      label: 'Apps one Brick can use',
+      hint: 'Apps added by hand and Apps lent to a universe count together. A Brick that is full says so and asks for one to be taken off first.',
       unit: 'apps',
       value: values.appsPerBot,
       recommended: recommended.appsPerBot,
       options: [
-        { value: 5, label: '5 apps', meaning: 'Plenty for most bots.' },
-        { value: 10, label: '10 apps', meaning: 'For bots that do a lot.' },
-        { value: 20, label: '20 apps', meaning: 'For the busiest bots.' },
+        { value: 5, label: '5 apps', meaning: 'Plenty for most Bricks.' },
+        { value: 10, label: '10 apps', meaning: 'For Bricks that do a lot.' },
+        { value: 20, label: '20 apps', meaning: 'For the busiest Bricks.' },
       ],
     },
     {
@@ -1381,7 +1442,7 @@ export function modelCapOf(bots: CapBot[], reply: number): ModelCap | null {
     : 'Each gets what its model allows';
   return {
     at: soonest.output,
-    line: groups.length > 0 ? `${said.join(' ')} ${gets}${others ? '; your other bots get the full limit.' : '.'}` : null,
+    line: groups.length > 0 ? `${said.join(' ')} ${gets}${others ? '; your other Bricks get the full limit.' : '.'}` : null,
     short: `${soonest.model} stops at ${soonest.output.toLocaleString('en')} (${listOf(soonest.names)}).`,
   };
 }
@@ -1417,7 +1478,7 @@ export function voiceKeyLimits(values: VoiceKeyLimitValues): Limit[] {
     {
       id: 'turnSeconds',
       label: 'Longest turn',
-      hint: 'How long a person can speak to a bot in one go.',
+      hint: 'How long a person can speak to a Brick in one go.',
       unit: 'seconds',
       name: secondsLabel,
       steps: [
@@ -1430,7 +1491,7 @@ export function voiceKeyLimits(values: VoiceKeyLimitValues): Limit[] {
     {
       id: 'replyCharacters',
       label: 'Longest spoken reply',
-      hint: 'How much a bot says out loud in one reply.',
+      hint: 'How much a Brick says out loud in one reply.',
       unit: 'characters',
       name: charactersLabel,
       steps: [
@@ -1454,11 +1515,11 @@ export function voiceKeyLimits(values: VoiceKeyLimitValues): Limit[] {
     {
       id: 'listenMinutesPerDay',
       label: 'Listening a day',
-      hint: 'Minutes a day one bot listens for its name, all the people near it together.',
+      hint: 'Minutes a day one Brick listens for its name, all the people near it together.',
       unit: 'minutes',
       name: minutesLabel,
       steps: [
-        { value: 0, label: 'Never', meaning: 'The bot doesn’t listen, so nobody can speak to it.' },
+        { value: 0, label: 'Never', meaning: 'The Brick doesn’t listen, so nobody can speak to it.' },
         { value: 15, label: '15 minutes', meaning: 'Now and then.' },
         { value: 30, label: '30 minutes', meaning: 'A quiet room.' },
         { value: 120, label: '2 hours', meaning: 'A busy room.' },
@@ -1509,19 +1570,19 @@ export function voiceServerLimits(values: VoiceLimits, fair: { signedIn: number;
     own('followUpSeconds', {
       id: 'followUpSeconds',
       label: 'Keep talking without its name',
-      hint: 'After a bot answers, how long the person can carry on without saying its name.',
+      hint: 'After a Brick answers, how long the person can carry on without saying its name.',
       unit: 'seconds',
       name: secondsLabel,
       steps: [
         { value: 15, label: '15 seconds', meaning: 'Quick back and forth.' },
         { value: 30, label: '30 seconds', meaning: 'A natural pace.' },
-        { value: 60, label: '1 minute', meaning: 'A relaxed chat. The bot listens longer.' },
+        { value: 60, label: '1 minute', meaning: 'A relaxed chat. The Brick listens longer.' },
       ],
     }),
     own('voicesShownFirst', {
       id: 'voicesShownFirst',
       label: 'Voices shown first',
-      hint: 'How many voices a maker hears first when they give a bot a voice. The rest are behind “All voices”.',
+      hint: 'How many voices a maker hears first when they give a Brick a voice. The rest are behind “All voices”.',
       unit: 'voices',
       name: (value) => `${value} ${value === 1 ? 'voice' : 'voices'}`,
       steps: [
@@ -1556,7 +1617,7 @@ export function voiceServerLimits(values: VoiceLimits, fair: { signedIn: number;
     own('longestNoteSeconds', {
       id: 'longestNoteSeconds',
       label: 'Longest voice note',
-      hint: 'The longest voice note a bot listens to. A longer one is refused before anything is paid, with “Send a shorter one.”',
+      hint: 'The longest voice note a Brick listens to. A longer one is refused before anything is paid, with “Send a shorter one.”',
       unit: 'seconds',
       name: secondsLabel,
       steps: [
@@ -1568,7 +1629,7 @@ export function voiceServerLimits(values: VoiceLimits, fair: { signedIn: number;
     own('noteMinutesPerPerson', {
       id: 'noteMinutesPerPerson',
       label: 'Voice notes heard for a person',
-      hint: 'Minutes of voice notes Universe AI hears for one person in a day, from every bot together. A bot on its maker’s own listening key doesn’t count.',
+      hint: 'Minutes of voice notes Universe AI hears for one person in a day, from every Brick together. A Brick on its maker’s own listening key doesn’t count.',
       unit: 'minutes',
       name: (value) => (value === 0 ? 'None' : minutesLabel(value)),
       steps: [
@@ -1692,6 +1753,9 @@ export function UniverseAiLimits() {
   const [money, setMoney] = useState<MoneyLimitSettings>({});
   const [rollout, setRollout] = useState<RolloutStanding | null>(null);
   const [allowanceFailed, setAllowanceFailed] = useState(false);
+  // All of the meter's settings, for the limits on Apps, computers and speech; the count makes what is read from them read again
+  const [meter, setMeter] = useState<MeterSettings | null>(null);
+  const [meterSaves, setMeterSaves] = useState(0);
   // Instant Apps' own limits come from their own route; when it is not there (or not readable) the group is simply not shown
   const [instant, setInstant] = useState<InstantLimitViews | null>(null);
   const [instantUsed, setInstantUsed] = useState<number | null>(null);
@@ -1733,6 +1797,7 @@ export function UniverseAiLimits() {
       setAllowance({ micros: settings.memberAllowanceMicros });
       setMoney(settings);
       setRollout(standing ?? null);
+      setMeter(settings as unknown as MeterSettings);
     } catch {
       setAllowanceFailed(true);
     }
@@ -1772,28 +1837,68 @@ export function UniverseAiLimits() {
     loadCodeJobs();
   }, []);
 
+  // A link to one limit (the Budget page's rows) lands on it once it has been read
+  const landed = useRef(false);
+  useEffect(() => {
+    const id = window.location.hash.slice(1);
+    if (landed.current || !id.startsWith('limit-')) return;
+    const row = document.getElementById(id);
+    if (!row) return;
+    landed.current = true;
+    row.scrollIntoView?.({ block: 'center' });
+    row.focus({ preventScroll: true });
+  });
+
+  // One save of the meter settings at a time, in the order they were made: each answers with all of them, so an older answer arriving
+  // last would put old figures back on screen
+  const meterQueue = useRef<Promise<unknown>>(Promise.resolve());
+  function sendMeter(change: unknown): ReturnType<typeof sendLimits> {
+    const next = meterQueue.current.then(() => sendLimits('/api/admin/meter-settings', change));
+    meterQueue.current = next.catch(() => undefined);
+    return next;
+  }
+
   async function saveAllowance(dollars: number): Promise<boolean> {
-    const result = await sendLimits('/api/admin/meter-settings', { memberAllowanceMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ memberAllowanceMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
     }
     setAllowance({ micros: (result.data as { settings: { memberAllowanceMicros: number | null } }).settings.memberAllowanceMicros });
+    setMeter((result.data as { settings: MeterSettings }).settings);
+    setMeterSaves((n) => n + 1);
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
 
   async function saveMoney(id: string, dollars: number): Promise<boolean> {
     if (id !== ROLLOUT_BUDGET_ID) return false;
-    const result = await sendLimits('/api/admin/meter-settings', { rolloutBudgetMicros: dollarsToMicros(dollars) });
+    const result = await sendMeter({ rolloutBudgetMicros: dollarsToMicros(dollars) });
     if (!result.ok) {
       addToast({ description: result.error, variant: 'error' });
       return false;
     }
     const saved = result.data as { settings: MoneyLimitSettings; rollout?: RolloutStanding | null };
     setMoney(saved.settings);
+    setMeter(saved.settings as unknown as MeterSettings);
+    setMeterSaves((n) => n + 1);
     // An answer with no standing (it could not be read) clears the old one, so the row never pairs the new budget with old figures
     if (saved.rollout !== undefined) setRollout(saved.rollout);
+    addToast({ description: 'Saved', variant: 'success', duration: 2000 });
+    return true;
+  }
+
+  async function saveMeter(change: MeterSettings): Promise<boolean> {
+    const result = await sendMeter(change);
+    if (!result.ok) {
+      addToast({ description: result.error, variant: 'error' });
+      return false;
+    }
+    const saved = result.data as { settings: MeterSettings & MoneyLimitSettings; rollout?: RolloutStanding | null };
+    setMeter(saved.settings);
+    setMoney(saved.settings);
+    if (saved.rollout !== undefined) setRollout(saved.rollout);
+    setMeterSaves((n) => n + 1);
     addToast({ description: 'Saved', variant: 'success', duration: 2000 });
     return true;
   }
@@ -1854,24 +1959,27 @@ export function UniverseAiLimits() {
   return (
     <section className="grid min-w-0 gap-5" aria-labelledby="limits" data-testid="universe-ai-limits">
       <SectionHeader id="limits" title="Limits" />
+      {/* First, because running out is what people come here about; read on its own, so a failure below never hides it */}
+      <SpendingLimits part="apps" settings={meter} onSave={saveMeter} saves={meterSaves} />
       {failed ? (
         <LoadError label="the limits" retry={load} />
       ) : !limits ? (
         <LoadingRows label="the limits" rows={3} />
       ) : (
         <>
+          <PeopleLimits key={limits.bricks.goalsShare} share={limits.bricks.goalsShare} />
           <LimitGroup
             title="Replies on Universe AI"
-            note="People with their own key set these on their key. A bot’s editors can lower them for one bot."
+            note="People with their own key set these on their key. A Brick’s editors can lower them for one Brick."
             limits={replyLimits(limits.universeAi)}
             onChange={(id, value) => save({ universeAi: { [id]: value } })}
           />
-          <LimitGroup title="Artifacts, for all bots" limits={artifactLimits(limits.artifacts)} onChange={(id, value) => save({ artifacts: { [id]: value } })} />
+          <LimitGroup title="Artifacts, for all Bricks" limits={artifactLimits(limits.artifacts)} onChange={(id, value) => save({ artifacts: { [id]: value } })} />
           <Settings label="Saving artifacts">
             <SettingSwitch
               id="guard"
               label="Say when nothing was saved"
-              hint="If a bot says it made or changed an artifact but nothing was saved, the chat shows “No new version was saved” and the bot tries once more."
+              hint="If a Brick says it made or changed an artifact but nothing was saved, the chat shows “No new version was saved” and the Brick tries once more."
               checked={limits.guard}
               disabled={savingGuard}
               onChange={async (checked) => {
@@ -1881,11 +1989,12 @@ export function UniverseAiLimits() {
               }}
             />
           </Settings>
-          <LimitGroup title="Files in chats, for all bots" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
+          <LimitGroup title="Files in chats, for all Bricks" limits={fileLimits(limits.files)} onChange={(id, value) => save({ files: { [id]: value } })} />
           <LimitGroup title="Fair usage" limits={fairUsageLimits(limits.fairUsage)} onChange={(id, value) => save({ fairUsage: { [id]: value } })} />
           {allowanceFailed && <LoadError label="the computer allowance" retry={loadAllowance} />}
-          {/* Read only, and only where the server has it switched on (404 otherwise: nothing renders) */}
-          <ComputersAndMoney />
+          {/* Read only */}
+          <ComputersAndMoney saves={meterSaves} />
+          <SpendingLimits part="computers" settings={meter} onSave={saveMeter} />
           <LimitGroup
             title="Bricks"
             note="Every member starts with these, so nothing is switched on per person. The starting values come from our own test on the dev server."
@@ -1896,13 +2005,14 @@ export function UniverseAiLimits() {
           {instant && <LimitGroup title="Instant Apps" note="Apps that work without connecting anything. Universe pays for each run, so each limit is yours to set. Instant Apps do not run until the required ones have a number." limits={instantLimits(instant, instantUsed)} onChange={saveInstant} />}
           {codeJobs && <LimitGroup title="Apps: code jobs" note="Short pieces of code an App's Brick may run in a separate, temporary workspace with no access to anyone's accounts. They are on by default, with these starting values; change any of them here. A job stops at its time and size limits, whatever it was doing." limits={codeJobLimits(codeJobs)} onChange={saveCodeJobs} />}
           {allowance && <LimitGroup title="Credit and give-backs" note="What Universe funds and returns. None of these has a built-in value: set each one yourself." limits={moneyLimits(money, rollout)} onChange={saveMoney} />}
+          <SpendingLimits part="speech" settings={meter} onSave={saveMeter} saves={meterSaves} />
           {voiceFailed ? (
             <LoadError label="the voice limits" retry={loadVoice} />
           ) : !voice ? (
             <LoadingRows label="the voice limits" rows={2} />
           ) : (
             <LimitGroup
-              title="Voice, for all bots"
+              title="Voice, for all Bricks"
               note="People with their own voice key can change the first four on their key."
               limits={voiceServerLimits(voice, limits.fairUsage)}
               onChange={(id, value) => saveVoice({ [id]: value })}

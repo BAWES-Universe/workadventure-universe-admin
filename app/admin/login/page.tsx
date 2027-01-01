@@ -26,6 +26,8 @@ const SLOW_AFTER_MS = 4_000;
 /** Orbit's own sign-in call can fail for a dropped connection too: it asks the game again, this many times. */
 const EXCHANGE_NETWORK_RETRIES = 5;
 const EXCHANGE_RETRY_DELAY_MS = 2_000;
+/** A sign-in call with no answer after this long is given up and handled like a dropped connection. */
+const EXCHANGE_TIMEOUT_MS = 30_000;
 
 /** Who the freshly exchanged session belongs to; null when it cannot be confirmed. */
 async function fetchSessionUserUuid(sessionId: string): Promise<string | null> {
@@ -46,7 +48,12 @@ function browserIsOffline(): boolean {
 
 /** fetch() rejects with a TypeError when the request never got an answer (no connection). */
 function isNetworkFailure(cause: unknown): boolean {
-  return cause instanceof TypeError;
+  return cause instanceof TypeError || isTimeout(cause);
+}
+
+/** What fetch(), or reading its answer, rejects with once we have given up waiting. */
+function isTimeout(cause: unknown): boolean {
+  return (cause as { name?: unknown } | null)?.name === 'AbortError';
 }
 
 function getSafeRedirect(): string {
@@ -80,21 +87,35 @@ export default function LoginPage() {
   const exchangeToken = useCallback(async (accessToken: string) => {
     setLoading(true);
     setError(null);
-    const response = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'omit',
-      body: JSON.stringify({ accessToken }),
-    });
-    const data = await response.json();
-    if (!response.ok || data.version !== 2 || !isOpaqueSessionId(data.sessionId) || !Number.isFinite(data.expiresAt)) {
-      throw new Error(data.error || 'Invalid login response');
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), EXCHANGE_TIMEOUT_MS);
+    let response: Response;
+    let data: { version?: unknown; sessionId?: unknown; expiresAt?: unknown; error?: unknown } | null;
+    try {
+      response = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'omit',
+        body: JSON.stringify({ accessToken }),
+        signal: controller.signal,
+      });
+      // An answer that isn't JSON (a proxy's error page) is an invalid answer, not a parse error to show people.
+      // Anything else (a connection dropped or given up while the answer was read) is retried like a failed call.
+      data = await response.json().catch((cause: unknown) => {
+        if (cause instanceof SyntaxError) return null;
+        throw cause;
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (!response.ok || !data || data.version !== 2 || !isOpaqueSessionId(data.sessionId) || !Number.isFinite(data.expiresAt)) {
+      throw new Error(typeof data?.error === 'string' && data.error ? data.error : 'Invalid login response');
     }
     // Signing in again (a session that ran out, a sign-out) comes back here without the room; it is still this frame's.
     const keptPlayUri = getRememberedPlayUri();
     // The stored session is never reused: the game's handshake decides who is
     // signed in, and caches from a different (or unknown) account are dropped.
-    adoptHandshakeSession({ sessionId: data.sessionId, expiresAt: data.expiresAt, userUuid: await fetchSessionUserUuid(data.sessionId) });
+    adoptHandshakeSession({ sessionId: data.sessionId, expiresAt: data.expiresAt as number, userUuid: await fetchSessionUserUuid(data.sessionId) });
     sessionStorage.removeItem(LOGOUT_SUPPRESSION_KEY);
     // The game opens Orbit with the room the player is in; it decides which outfit people are drawn in.
     rememberPlayUri(new URL(window.location.href).searchParams.get('playUri') ?? keptPlayUri, isInsideFrame());
@@ -169,7 +190,7 @@ export default function LoginPage() {
           if (browserIsOffline()) window.addEventListener('online', again);
           return;
         }
-        const reason = cause instanceof Error ? cause.message : 'Login failed';
+        const reason = cause instanceof Error && !isTimeout(cause) ? cause.message : 'Login failed';
         // Refused with an expired token: ask the game for a renewed one, once.
         if (/expired/i.test(reason) && !renewalTried.current) {
           renewalTried.current = true;

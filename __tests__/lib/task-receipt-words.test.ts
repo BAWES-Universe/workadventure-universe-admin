@@ -2,7 +2,7 @@ import { actionWords, appLabel, dollars, HOLD_BEING_RELEASED, HOLD_RELEASED, NOT
 
 describe('the words for how a task came to end (mock M2)', () => {
   it('names the outcomes as the mock does, and the two it did not have: a task that did not finish but took something, and one nobody could confirm', () => {
-    expect(OUTCOME_WORDS).toEqual({ done: 'Done', partial: 'Partly done', refunded: 'Refunded, nothing taken', failed: 'Didn’t finish', unconfirmed: 'Couldn’t confirm', stopped: 'Stopped', deciding: 'Still checking', refund_pending: 'Refund pending' });
+    expect(OUTCOME_WORDS).toEqual({ done: 'Done', partial: 'Partly done', refunded: 'Refunded, nothing taken', failed: 'Didn’t finish', unconfirmed: 'Couldn’t confirm', stopped: 'Stopped', deciding: 'Still checking', refund_pending: 'Refund pending', paused: 'Paused' });
     expect(NOTHING_TAKEN).toBe('Nothing taken');
     expect(HOLD_BEING_RELEASED).toBe('Hold being released');
   });

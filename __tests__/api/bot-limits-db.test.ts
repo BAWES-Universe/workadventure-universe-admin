@@ -6,7 +6,7 @@
 jest.mock('@sentry/nextjs', () => ({ captureMessage: jest.fn(), captureException: jest.fn(), addBreadcrumb: jest.fn() }));
 
 import { prisma } from '@/lib/db';
-import { getServerLimits } from '@/lib/bot-limits';
+import { getServerLimits, saveServerLimits } from '@/lib/bot-limits';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 
@@ -37,6 +37,21 @@ run('the saved limits read inside a transaction', () => {
       expect(after).toEqual([{ one: 1 }]);
     } finally {
       quiet.mockRestore();
+    }
+  });
+
+  it('preserves the current Brick limits across an unrelated save without introducing a check step setting', async () => {
+    const key = 'bot-limits';
+    const before = await prisma.appSetting.findUnique({ where: { key } });
+    try {
+      const current = await getServerLimits();
+      const stored = await saveServerLimits({ guard: current.guard }, 'admin');
+      expect(stored.bricks).toEqual(current.bricks);
+      expect(stored.bricks).not.toHaveProperty('checkRounds');
+      expect((await getServerLimits()).fairUsage).toEqual(current.fairUsage);
+    } finally {
+      if (before) await prisma.appSetting.update({ where: { key }, data: { value: before.value as object, updatedById: before.updatedById } });
+      else await prisma.appSetting.deleteMany({ where: { key } });
     }
   });
 

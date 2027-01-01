@@ -59,7 +59,8 @@ button.artifactRow:hover, a.artifactRow:hover { background: hsl(var(--foreground
 .artifactTile { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 10px; color: #fff; font-size: 10px; font-weight: 700; letter-spacing: .04em; }
 .artifactText { display: grid; flex: 1; min-width: 0; }
 .artifactText b { font-size: 14px; font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.artifactText span { font-size: 12px; color: hsl(var(--muted-foreground)); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* Says whose it is: it goes onto more lines rather than being cut */
+.artifactText span { font-size: 12px; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
 
 /* Your artifacts with none yet: what they are, what you can do, what to ask. */
 .artifactEmpty { display: grid; gap: 16px; padding: 18px; border: 1px dashed hsl(var(--foreground) / 0.18); border-radius: 18px; }

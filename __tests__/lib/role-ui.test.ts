@@ -90,9 +90,9 @@ describe('which switches are locked, and why', () => {
 });
 
 describe('counting and summaries', () => {
-  it('counts the 19 everyday permissions, Administrator standing for all of them', () => {
+  it('counts the 20 everyday permissions, Administrator standing for all of them', () => {
     expect(countOn(fromKeys(['GO_LIVE']))).toBe(1);
-    expect(countOn(fromKeys(['ADMINISTRATOR']))).toBe(19);
+    expect(countOn(fromKeys(['ADMINISTRATOR']))).toBe(20);
     expect(changedCount(fromKeys(['GO_LIVE']), fromKeys(['GO_LIVE', 'EDIT_MAPS']))).toBe(1);
   });
 
@@ -107,7 +107,7 @@ describe('counting and summaries', () => {
     // A new universe's Everyone: the three bot permissions
     const bots = toWire(fromKeys(['CHAT_BOTS_NEARBY', 'DM_BOTS', 'SUMMON_BOTS']));
     expect(roleLine(role({ key: 'everyone', builtIn: true, people: null, permissions: bots }))).toBe(
-      'Every visitor · Chat with bots nearby, DM bots, summon bots',
+      'Every visitor · Chat with Bricks nearby, DM Bricks, summon Bricks',
     );
   });
 });

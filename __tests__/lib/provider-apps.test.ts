@@ -22,7 +22,7 @@ const rows = (sample as unknown[]).map((item, index) => rowFrom(item, index)).fi
 const row = (key: string) => rows.find((entry) => entry.key === key)!;
 
 describe('groups', () => {
-  it('has the 14 groups with plain names', () => {
+  it('has the 15 groups with plain names', () => {
     expect(GROUPS).toHaveLength(15);
     expect(GROUPS.map((group) => group.name)).toEqual(['Email & chat', 'Social media', 'Docs & files', 'Calendar', 'Sales & CRM', 'Marketing', 'Design & media', 'Projects', 'Money', 'Support', 'Data', 'Search', 'AI', 'Developer', 'Other']);
   });
@@ -38,6 +38,7 @@ describe('groups', () => {
     expect(groupsOf(['artificial intelligence'])).toEqual(['ai']);
     expect(groupsOf(['AI'])).toEqual(['ai']);
     expect(groupsOf(['web search', 'search engines'])).toEqual(['search']);
+    expect(groupsOf(['web search', 'payment processing', 'social media'])).toEqual(['social', 'money', 'search']);
     expect(groupsOf(['aim trainers'])).toEqual(['other']);
     expect(groupsOf(['model context protocol'])).toEqual(['developer']);
     expect(groupsOf(['ads & conversion'])).toEqual(['marketing']);
@@ -411,6 +412,13 @@ describe('keys are kept out of error reports', () => {
   it('takes the body, cookies and headers out of a report about connecting an App, and about a super admin’s setup', () => {
     for (const url of ['https://orbit.example/api/me/apps/ready-made', 'https://orbit.example/api/me/apps/ready-made?x=1', 'https://orbit.example/api/admin/provider-apps/buffer/setup']) {
       const scrubbed = scrubKeyRequest({ request: { ...event().request, url } });
+      expect(JSON.stringify(scrubbed)).not.toMatch(/sk-secret|authorization/);
+    }
+  });
+
+  it('takes them out of a report about a person’s own GitHub key too', () => {
+    for (const url of ['https://orbit.example/api/me/apps/github/key', 'https://orbit.example/api/me/apps/github/repo-key?x=1']) {
+      const scrubbed = scrubKeyRequest({ request: { url, data: '{"key":"sk-secret"}', headers: { authorization: 'x' } } });
       expect(JSON.stringify(scrubbed)).not.toMatch(/sk-secret|authorization/);
     }
   });
