@@ -2146,6 +2146,23 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(fake.commands.some((entry) => entry.command === removeOneCommand(jobId, back.name))).toBe(false);
     });
 
+    it('a file another ask takes off while a later one is copied is not given as a path', async () => {
+      const sara = await owner('takenwhilecopy');
+      const first = await fileOf(sara, { name: 'old.mp3' });
+      const jobId = (await post(sara, { files: [{ ref: first.number }] })).job.id as string;
+      const a = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      await bringJobFiles(jobId, { links: { [a.id]: LINK } });
+      const second = await fileOf(sara, { name: 'new.mp3' });
+      expect(await tell(sara, jobId, [{ ref: second.number }])).toMatchObject({ ok: true });
+      const b = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'new.mp3' } });
+      fake.execAnswer = async (command) => {
+        if (command.includes('--max-filesize')) await prisma.computerJobInput.update({ where: { id: a.id }, data: { state: 'dropped' } });
+        return {};
+      };
+      expect(await bringJobFiles(jobId, { links: { [b.id]: LINK } })).toEqual({ ok: false, reason: 'not_running' });
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'new.mp3' }], skipped: ['old.mp3'] });
+    });
+
     /** The server stopped after the file was marked as taken back and before the computer answered the removal. */
     async function stoppedMidRemoval(name: string) {
       const { jobId, old } = await carriedOn(name);

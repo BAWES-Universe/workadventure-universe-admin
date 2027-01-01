@@ -972,6 +972,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   }
   const readyOf = (row: { name: string; added: boolean }) => ({ name: row.name, path: copiedPath(jobId, row.name), ...(row.added ? { added: true as const } : {}) });
   const ready = copiedRows.map(readyOf);
+  const readyIds = copiedRows.map((row) => row.id);
   const copying: string[] = [];
   const copyingAdded: string[] = [];
   const underWay = (row: { name: string; added: boolean }) => {
@@ -1012,6 +1013,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
         const changed = await copiesStillGood([row.id]);
         if (changed) return changed;
         ready.push(readyOf(row));
+        readyIds.push(row.id);
       } else if (now_?.state === 'failed') {
         const why = (now_.failWhy as CopyFailure | null) ?? 'machine';
         // Taken back after its copy: the folder went with it, so this is no file the job can go on without
@@ -1163,6 +1165,12 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const lastLook = judgeSnapshotFile(current, job.botId, job.personId, new Date(), finalLimits);
     if (!lastLook.ok) return takeBack(row, lastLook.reason === 'file_gone' ? 'gone' : 'not_yours');
     ready.push(readyOf(row));
+    readyIds.push(row.id);
+  }
+  // Copies take time, and another ask may take an earlier file off meanwhile: every path given is looked at once more together. One that is gone is not given; the runner looks again, and the next ask says so
+  if (readyIds.length > 0 && rows.some((row) => row.state === 'pending')) {
+    const changed = await copiesStillGood(readyIds);
+    if (changed) return changed;
   }
   const skipped = rows.filter((row) => row.state === 'dropped' || (row.state === 'failed' && row.added && row.copiedAt === null)).map((row) => row.name);
   return { ok: true, ready, pending, copying, ...(copyingAdded.length ? { copyingAdded } : {}), ...(skipped.length ? { skipped } : {}), ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
