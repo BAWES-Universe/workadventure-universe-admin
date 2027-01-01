@@ -1,5 +1,5 @@
 import { MAX_TEXT_CHARS } from '@/lib/decisions/engine';
-import { htmlBringsUnreadWords, markdownBringsUnreadWords } from '@/lib/decisions/page-words';
+import { htmlBringsUnreadWords, htmlUnreadCause, markdownBringsUnreadWords } from '@/lib/decisions/page-words';
 
 it.each([
   ['a script with an address', '<script src="https://example.com/x.js"></script>'],
@@ -113,3 +113,12 @@ it.each([
   expect(Date.now() - started).toBeLessThan(1_000);
 });
 
+
+it.each([
+  ['beside the page', '<style>@import url(a.css);</style>', 'other'],
+  ['beside the page, quoted', '<style>@import "css/a.css";</style>', 'other'],
+  ['on another website', '<style>@import url("https://example.com/a.css");</style>', 'code'],
+  ['on another website, after one beside the page', '<style>@import "a.css"; @import url(//example.com/b.css);</style>', 'code'],
+])('says where an imported stylesheet %s comes from', (_name, html, cause) => {
+  expect(htmlUnreadCause(html)).toBe(cause);
+});

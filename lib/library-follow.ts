@@ -52,25 +52,28 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   const taking = { itemId: item.id, artifactId: source.id, person, timeZone };
-  await takeShared(taking, ctx);
-  // Written only while the maker is still the member who asked, in the one statement: after leaving and joining again
-  // meanwhile, `follows` would refuse a mark from before
+  // The yes is written down first, so that a choice made after it (taken out, added back without following) takes it away again.
+  // Only onto the item as it was when the maker said yes, and only while they are still the member who asked, in the one
+  // statement: after leaving and joining again meanwhile, `follows` would refuse a mark from before
   const marked = await prisma.libraryItem.updateMany({
-    where: { id: item.id, withdrawnAt: null, universe: { OR: [{ ownerId: who.id }, { members: { some: { userId: who.id, joinedAt: { lte: now } } } }] } },
+    where: { id: item.id, withdrawnAt: null, updatedAt: item.updatedAt, universe: { OR: [{ ownerId: who.id }, { members: { some: { userId: who.id, joinedAt: { lte: now } } } }] } },
     data: { followsSince: now },
   });
   if (marked.count !== 1) {
-    // Still here to them, so it is their membership that changed: asking again starts from the new one
-    await loadForMember(item.id, person, now).then(({ item: left }) => {
-      if (!left.withdrawnAt) throw new ArtifactError('stale_version', 409, 'Your place in this team changed at the same moment; try again.');
-    });
-    // Taken out or deleted while the version was on its way, or they left: nothing follows, and the answer does not say it does
+    // Still here to them, so it changed at that moment: asking again starts from what is there now
+    const left = await loadForMember(item.id, person, now);
+    if (!left.item.withdrawnAt) throw new ArtifactError('stale_version', 409, 'This changed at the same moment; try again.');
     throw notFound();
   }
-  // A publish that landed in between did not see this item as following: take it here. The yes stands whatever comes of it
-  await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: now }, who.id, now)).catch((error) => {
-    if (!(error instanceof ArtifactError)) Sentry.captureException(error, { tags: { area: 'library', route: 'followTeamCopy' } });
-  });
+  try {
+    await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: now }, who.id, now));
+  } catch (error) {
+    // Refused: nothing follows. Only this yes is taken back, never a later one
+    await prisma.libraryItem.updateMany({ where: { id: item.id, followsSince: now }, data: { followsSince: null } });
+    throw error;
+  }
+  // Taken out, or chosen again, while the version was on its way: the answer does not say it follows
+  if (!(await prisma.libraryItem.findFirst({ where: { id: item.id, withdrawnAt: null, followsSince: now }, select: { id: true } }))) throw notFound();
   return { follows: true };
 }
 

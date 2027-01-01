@@ -500,6 +500,23 @@ export interface AddInput {
 }
 
 /**
+ * A version published while a following item was on its way in found no item to follow it: it is taken now, as that publish
+ * would have. The add has happened, whatever becomes of this.
+ */
+async function takePublishedMeanwhile(before: { id: string; publishedVersion: number | null }, input: AddInput, ctx: Context): Promise<void> {
+  if (!input.follow) return;
+  try {
+    const after = await prisma.artifact.findUnique({ where: { id: before.id }, select: { publishedVersion: true } });
+    if (!after || after.publishedVersion === null || after.publishedVersion === before.publishedVersion) return;
+    // Loaded here: lib/library-follow is built on this file
+    const { followPublish } = await import('@/lib/library-follow');
+    await followPublish({ artifactId: before.id, version: after.publishedVersion, person: input.person, timeZone: input.timeZone }, ctx);
+  } catch (error) {
+    Sentry.captureException(error, { tags: { area: 'library', route: 'addTeamCopy' } });
+  }
+}
+
+/**
  * "Add team copy": an independent copy of one exact version of the person's own artifact, owned by the Universe. Nothing but that
  * version's page and its media is carried: not the other versions, no draft, no later version, no secret, no payment or
  * dependency grant, and nothing about how the artifact is shared (their personal shares stay theirs, revocable, and separate).
@@ -533,7 +550,9 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   // What this person added and took out themselves is added again: the same item, with its history, at the version they chose
   if (existing && takenOutByMaker(existing) && existing.addedById === who.id) {
     try {
-      return await updateTeamCopy({ itemId: existing.id, person: input.person, version: row.number, timeZone: input.timeZone }, ctx, { bringBack: true, follow: input.follow, shelfId: input.shelfId });
+      const back = await updateTeamCopy({ itemId: existing.id, person: input.person, version: row.number, timeZone: input.timeZone }, ctx, { bringBack: true, follow: input.follow, shelfId: input.shelfId });
+      await takePublishedMeanwhile(source, input, ctx);
+      return back;
     } catch (error) {
       // The shelf was deleted while this was being added
       if (input.shelfId && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
@@ -621,6 +640,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     }
     throw error;
   }
+  await takePublishedMeanwhile(source, input, ctx);
   return { item: viewOf(created), version: versionViewOf(created.versions[0]), you: rightsOf(access) };
 }
 

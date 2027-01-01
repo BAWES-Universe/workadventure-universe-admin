@@ -569,6 +569,45 @@ run('the team Library (real database)', () => {
       expect(await versions(item.id)).toEqual([1, 3]);
     });
 
+    test('“Keep it updated” never undoes a later add back without following, however late it lands', async () => {
+      const source = await makeArtifact('maker', { versions: 2, openScope: 'link' });
+      const item = await add('maker', source.id, 1, false);
+      await published(source.id, 2);
+      const put = fakeFiles.put.bind(fakeFiles);
+      // While version 2 is on its way in, the maker takes the item out and adds version 1 back without following
+      const slow = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+        await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx());
+      });
+      expect(await refused(followTeamCopy(item.id, personOf('maker'), undefined, ctx()))).toBe('stale_version');
+      slow.mockRestore();
+      expect((await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { followsSince: true } }))?.followsSince).toBeNull();
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    test('a version published while a following item is on its way in is taken all the same, also on an add back', async () => {
+      const source = await makeArtifact('maker', { versions: 3, openScope: 'link' });
+      await published(source.id, 1);
+      const put = fakeFiles.put.bind(fakeFiles);
+      // The publish finds no item yet: the add has not been written
+      const during = (version: number) =>
+        jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+          await put(...args);
+          expect(await publish(source.id, version)).toEqual([]);
+        });
+      const slow = during(2);
+      const item = await add('maker', source.id, 1);
+      slow.mockRestore();
+      expect(await versions(item.id)).toEqual([1, 2]);
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      await published(source.id, 2);
+      const again = during(3);
+      await add('maker', source.id, 1);
+      again.mockRestore();
+      expect(await versions(item.id)).toEqual([1, 2, 1, 3]);
+    });
+
     test('adding back a newer version at the version limit is not offered; the version it holds still is', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       const item = await add('maker', source.id, 1, false);
