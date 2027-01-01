@@ -29,12 +29,13 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 }
 
-const switchSchema = z.object({ enabled: z.boolean() }).strict();
+const switchSchema = z.object({ enabled: z.boolean(), revision: z.number().int().positive().optional() }).strict();
 
 /**
- * PUT /api/bots/:id/voice { enabled }
+ * PUT /api/bots/:id/voice { enabled, revision? }
  * Voice on or off for this bot. On needs the universe to allow voice bots and a published profile whose providers work now
- * (409 with the line that says which); off always works. Response: the same as GET.
+ * (409 with the line that says which); off always works. With `revision`, on only while that is the Brick's voice (409).
+ * Response: the same as GET.
  *
  * Auth: Manage bots for this bot.
  */
@@ -45,7 +46,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (auth.response) return auth.response;
     const parsed = switchSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return json(request, { error: 'enabled must be true or false' }, 400);
-    return json(request, await setBotVoiceEnabled(id, parsed.data.enabled));
+    return json(request, await setBotVoiceEnabled(id, parsed.data.enabled, parsed.data.revision));
   } catch (error) {
     return toolsFailure(request, error, 'changing the voice settings');
   }

@@ -103,7 +103,7 @@ export function scrubPrivateAddress<E extends object>(event: E): E {
  * /api/admin/provider-apps/:key/setup. The key is only ever the
  * body of those requests, so an error report about it is sent without the body, the cookies and the headers, whatever the SDK captured.
  */
-const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/github\/(?:repo-)?key(?:[/?#]|$)|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup/;
+const KEY_ROUTE = /\/api\/me\/apps\/key-forms\/[^/?#]+\/key|\/api\/me\/apps\/github\/(?:repo-)?key(?:[/?#]|$)|\/api\/me\/apps\/ready-made(?:[/?#]|$)|\/api\/admin\/provider-apps\/[^/?#]+\/setup|\/api\/bots\/[^/?#]+\/self(?:[/?#]|$)/;
 
 /** What a trace's spans keep of a request: its headers, cookies and body, under the SDK's own names. */
 const REQUEST_ATTRIBUTE = /^http\.request\.(?:header|body)(?:\.|$)/;
