@@ -2,13 +2,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { reserveRoomAddress, RoomAddressError } from '@/lib/room-wam';
+import { isWalkThroughAddress, WALK_THROUGH_ADDRESS } from '@/lib/walk-through-address';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { andNotSystemOwnedSql, hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 
 const createRoomSchema = z.object({
   worldId: z.string().uuid(),
-  slug: z.string().min(1).max(100),
+  slug: z.string().min(1).max(100).refine((slug) => !isWalkThroughAddress(slug), WALK_THROUGH_ADDRESS),
   name: z.string().min(1).max(200),
   description: z.string().nullable().optional(),
   mapUrl: z.string().url().optional(), // Required if templateMapId not provided

@@ -18,7 +18,13 @@ export const ORBIT_BRIDGE_VERSION = 1 as const;
 export const ORBIT_BRIDGE_CAPABILITIES = ['navigate', 'event', 'view'] as const;
 
 /** Pages the game may ask for. Anything else lands on Orbit's home. */
-export const ORBIT_NAVIGATE_INTENTS = ['new-universe', 'world-members', 'visit-card', 'user-profile'] as const;
+export const ORBIT_NAVIGATE_INTENTS = [
+  'new-universe',
+  'world-members',
+  'room-members',
+  'visit-card',
+  'user-profile',
+] as const;
 
 /**
  * The two sizes of Orbit's window inside the game: the compact companion panel (the default) and the full-screen
@@ -32,6 +38,8 @@ export type OrbitNavigateIntent = (typeof ORBIT_NAVIGATE_INTENTS)[number];
 export const ORBIT_EVENT_TOPICS = ['all', 'universes', 'worlds', 'rooms', 'profile', 'memberships'] as const;
 export type OrbitEventTopic = (typeof ORBIT_EVENT_TOPICS)[number];
 
+/** The longest value of a page request's parameter: a room's address is the long one. */
+export const MAX_PARAM = 2048;
 export const ORBIT_HOME_PATH = '/admin';
 
 const roomRevision = z.string().min(16).max(128);
@@ -74,7 +82,7 @@ export const orbitNavigateSchema = z.object({
   roomRevision,
   // Kept as a string here so an intent this Orbit does not know still gets an answer (home), not silence.
   intent: z.string().min(1).max(64),
-  params: z.record(z.string().max(64), z.string().max(256)).optional(),
+  params: z.record(z.string().max(64), z.string().max(MAX_PARAM)).optional(),
 });
 
 export const orbitEventSchema = z.object({

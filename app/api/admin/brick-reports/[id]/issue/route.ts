@@ -5,7 +5,8 @@ import { isSuperAdmin } from '@/lib/super-admin';
 import { prisma } from '@/lib/db';
 import { issuePreview } from '@/lib/report-codes';
 import { createReportIssue } from '@/lib/report-issue';
-import { reportProblem, setReportState } from '@/lib/brick-reports';
+import { moveProblem, reportProblem } from '@/lib/brick-reports';
+import { publicIssueAllowed } from '@/lib/report-level';
 
 export const runtime = 'nodejs';
 
@@ -40,17 +41,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         if (!locked) return no('busy');
         const problem = await reportProblem(id);
         if (!problem) return no('Not found', 404);
-        if (problem.code === null || problem.state !== 'new') return no('moved');
+        if (problem.code === null || problem.state !== 'new' || !publicIssueAllowed(problem.facts)) return no('moved');
         const draft = issuePreview(problem);
         if (draft.title !== reviewed.data.title || draft.body !== reviewed.data.body) return no('changed');
         // The case's own start: the page's "first seen" is the oldest report still kept, which may be later than an issue already opened
-        const { firstSeenAt } = await tx.brickReportProblem.findUniqueOrThrow({ where: { id }, select: { firstSeenAt: true } });
+        const { firstSeenAt } = await tx.brickReportProblem.findUniqueOrThrow({ where: { id: problem.id }, select: { firstSeenAt: true } });
         const made = await createReportIssue(user.id, draft, problem.issue, { since: firstSeenAt.toISOString(), until });
         if (made === 'no_github') return no(made);
         if (made === 'unavailable') return no(made, 503);
         // Moved meanwhile (closed as not a problem, or its notes taken back): say where the issue is, so it can be closed
         // The issue is public by now: whatever stops the link, the answer carries its address
-        const linked = await setReportState(id, 'working', new Date(), { issue: made.issue }).catch(() => false);
+        // A grouped report's page is its problem's: the link goes there
+        const linked = await moveProblem(problem.id, { to: 'working', issue: made.issue }, user.id).catch(() => false);
         if (!linked) return no('moved', 409, made.issue);
         return NextResponse.json({ issue: made.issue });
       },

@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useEffect, useRef, Suspense, useMemo, useCallback } from 'react';
+import { useState, useEffect, Suspense, useMemo, useCallback, useContext, type ReactNode } from 'react';
 import { DraftNotice } from '../../components/draft-notice';
 import { useDraft } from '../../hooks/use-draft';
-import { EmptyCard, InContext, KindIcon, LoadError, LoadingRows, PageHeader, Place, SectionHeader, SettingSwitch, Settings } from '../../components/ds';
+import { InContext, LoadError, LoadingRows, PageHeader } from '../../components/ds';
 import { FORM_DRAFT_VERSION, addressFromName, scopedDraftKey, upgradeFormDraft } from '@/lib/drafts';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
@@ -11,11 +11,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { Card, CardContent } from '@/components/ui/card';
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { AlertCircle, Loader2, ArrowLeft } from 'lucide-react';
-import { TemplateLibrary } from '@/components/templates/TemplateLibrary';
-import { TemplateDetail } from '@/components/templates/TemplateDetail';
+import { AlertCircle, ChevronDown, Loader2 } from 'lucide-react';
+import { useWalkThrough, WALKED_FROM_KEY } from '@/components/templates/use-walk-through';
+import { MapGrid, type GalleryMap } from '@/components/templates/MapGallery';
+import { WorkAdventureContext } from '@/app/admin/workadventure-context';
 import { useReplacePage } from '@/app/admin/orbit-frame-context';
 
 interface World {
@@ -40,7 +41,9 @@ const BASE_ROOM_DRAFT = {
   name: '',
   description: '',
   mapUrl: '',
-  isPublic: true,
+  // A new place starts with members only. Opening it up is the person's own choice.
+  isPublic: false,
+  privateFirst: true,
   addressEdited: false,
   mapMode: 'template' as MapMode,
   templateMapId: null as string | null,
@@ -57,6 +60,9 @@ function upgradeRoomDraft(saved: unknown, empty: RoomDraft): RoomDraft | null {
     draft.mapMode = typeof old.mapUrl === 'string' && old.mapUrl.trim() !== '' ? 'custom' : 'template';
   }
   if (draft.mapMode !== 'custom') draft.mapMode = 'template';
+  // A draft kept from when new rooms started public never held a choice to open it up.
+  if (old.privateFirst !== true) draft.isPublic = false;
+  draft.privateFirst = true;
   return draft;
 }
 
@@ -72,16 +78,15 @@ function NewRoomPageContent() {
   const [worlds, setWorlds] = useState<World[]>([]);
   const [worldsStatus, setWorldsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [worldDetails, setWorldDetails] = useState<World | null>(null);
-  const [addressOpen, setAddressOpen] = useState(false);
-  const slugInput = useRef<HTMLInputElement>(null);
-
-  // Template selection state
-  const [selectedTemplateSlug, setSelectedTemplateSlug] = useState<string | null>(null);
-  const [selectedMapId, setSelectedMapId] = useState<string | null>(templateMapIdParam);
-  const [, setSelectedMapUrl] = useState<string | null>(null);
-  const [selectedMapPreviewImageUrl, setSelectedMapPreviewImageUrl] = useState<string | null>(null);
-  const [selectedTemplateName, setSelectedTemplateName] = useState<string | null>(null);
-  const [selectedMapName, setSelectedMapName] = useState<string | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [maps, setMaps] = useState<GalleryMap[] | null>(null);
+  const [mapsFailed, setMapsFailed] = useState(false);
+  // A map picked elsewhere (the template pages) that the public list does not carry.
+  const [extraMap, setExtraMap] = useState<GalleryMap | null>(null);
+  // Until the name is typed it is the map's own.
+  const [nameEdited, setNameEdited] = useState(false);
+  const walk = useWalkThrough();
+  const game = useContext(WorkAdventureContext);
 
   const [formData, setFormData] = useState({
     worldId: worldIdParam || '',
@@ -90,29 +95,27 @@ function NewRoomPageContent() {
     description: '',
     mapUrl: '',
     templateMapId: templateMapIdParam || null as string | null,
-    isPublic: true,
+    isPublic: false,
     addressEdited: false,
     mapMode: 'template' as MapMode,
   });
 
   const useTemplate = formData.mapMode === 'template';
-  function setUseTemplate(value: boolean) {
-    setFormData((prev) => ({ ...prev, mapMode: value ? 'template' : 'custom' }));
-  }
 
   // A template map in the address is where the form starts, so it isn't a draft on its own.
   const emptyDraft = useMemo(() => ({ ...BASE_ROOM_DRAFT, templateMapId: templateMapIdParam }), [templateMapIdParam]);
-  // A world picked here from several is part of the draft; one from the address, or the only one, isn't.
-  const keepsWorld = !worldIdParam && worlds.length !== 1;
+  // A world picked here from several is part of the draft; the one from the address, or the only one, isn't.
+  const keepsWorld = formData.worldId !== worldIdParam && worlds.length !== 1;
   const draftFields = useMemo(
     () => ({
       v: FORM_DRAFT_VERSION,
-      slug: formData.slug,
+      slug: formData.addressEdited ? formData.slug : '',
       name: formData.name,
       description: formData.description,
       // A template's map URL comes from the template, so only a custom one is kept.
       mapUrl: formData.mapMode === 'custom' ? formData.mapUrl : '',
       isPublic: formData.isPublic,
+      privateFirst: true,
       addressEdited: formData.addressEdited,
       mapMode: formData.mapMode,
       templateMapId: formData.mapMode === 'template' ? formData.templateMapId : null,
@@ -124,7 +127,7 @@ function NewRoomPageContent() {
     scopedDraftKey('room.new', worldIdParam),
     draftFields,
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    ({ v, worldId, mapMode, templateMapId, mapUrl, ...draft }) =>
+    ({ v, privateFirst, worldId, mapMode, templateMapId, mapUrl, ...draft }) =>
       setFormData((prev) => {
         // A template map in the address wins over the draft's map choice.
         const custom = !templateMapIdParam && mapMode === 'custom';
@@ -132,11 +135,10 @@ function NewRoomPageContent() {
         return {
           ...prev,
           ...draft,
-          worldId: worldIdParam || worldId || prev.worldId,
+          worldId: worldId || worldIdParam || prev.worldId,
           mapMode: custom ? 'custom' : 'template',
           templateMapId: mapId,
-          // A template map's URL is loaded with the map (below); keep it when the map is the one already loaded.
-          mapUrl: custom ? mapUrl : mapId && mapId === prev.templateMapId ? prev.mapUrl : '',
+          mapUrl: custom ? mapUrl : '',
         };
       }),
     emptyDraft,
@@ -144,16 +146,23 @@ function NewRoomPageContent() {
     (saved) => upgradeRoomDraft(saved, emptyDraft),
   );
 
+  const fetchMaps = useCallback(async () => {
+    setMapsFailed(false);
+    try {
+      const response = await fetch('/api/templates/gallery');
+      if (!response.ok) throw new Error('Failed to load the maps');
+      setMaps((await response.json()).maps || []);
+    } catch {
+      setMapsFailed(true);
+    }
+  }, []);
+
   useEffect(() => {
     checkAuth();
-    if (!worldIdParam) {
-      fetchWorlds();
-    }
-    if (templateMapIdParam) {
-      fetchTemplateMap(templateMapIdParam);
-    }
+    void fetchWorlds();
+    void fetchMaps();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [templateMapIdParam]);
+  }, []);
 
   // The world in the address: loading, then ready or failed (with Try again), never silently missing.
   const [worldDetailsStatus, setWorldDetailsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -166,7 +175,8 @@ function NewRoomPageContent() {
       if (!response.ok) throw new Error('Failed to load the world');
       const data = await response.json();
       setWorldDetails(data);
-      setFormData(prev => ({ ...prev, worldId: data.id }));
+      // A world already picked over the one in the address stays picked.
+      setFormData(prev => (prev.worldId && prev.worldId !== worldIdParam ? prev : { ...prev, worldId: data.id }));
       setWorldDetailsStatus('ready');
     } catch {
       setWorldDetailsStatus('error');
@@ -177,28 +187,53 @@ function NewRoomPageContent() {
     void fetchWorldDetails();
   }, [fetchWorldDetails]);
 
+  // The only world is chosen for you; a choice you can't use any more goes back to the address's world, or to none.
   useEffect(() => {
-    if (addressOpen) slugInput.current?.focus();
-  }, [addressOpen]);
-
-  // Without a world in the address: the only one is chosen for you; a choice you can't use any more is cleared.
-  useEffect(() => {
-    if (worldIdParam || worldsStatus !== 'ready') return;
+    if (worldsStatus !== 'ready') return;
     setFormData((prev) => {
-      if (worlds.some((world) => world.id === prev.worldId)) return prev;
-      const worldId = worlds.length === 1 ? worlds[0].id : '';
+      if (prev.worldId === worldIdParam || worlds.some((world) => world.id === prev.worldId)) return prev;
+      const worldId = worldIdParam || (worlds.length === 1 ? worlds[0].id : '');
       return prev.worldId === worldId ? prev : { ...prev, worldId };
     });
   }, [worlds, worldsStatus, worldIdParam]);
 
-  // A restored draft's template map: load it, so its card shows and its map URL is set.
-  const requestedMapId = useRef<string | null>(templateMapIdParam);
+  // The map asked for, else the first on the list, so a name is all a room still needs.
+  const listed = maps && extraMap && !maps.some((map) => map.id === extraMap.id) ? [extraMap, ...maps] : maps;
+  const wantedId = useTemplate ? formData.templateMapId : null;
+  const chosen = useTemplate ? ((wantedId ? listed?.find((map) => map.id === wantedId) : listed?.[0]) ?? null) : null;
+
+  // A map that is not on the public list is asked for by itself; one that is gone is forgotten.
   useEffect(() => {
-    const mapId = formData.templateMapId;
-    if (formData.mapMode !== 'template' || !mapId || mapId === selectedMapId || mapId === requestedMapId.current) return;
-    requestedMapId.current = mapId;
-    fetchTemplateMap(mapId);
-  }, [formData.mapMode, formData.templateMapId, selectedMapId]);
+    if (!maps || !wantedId || maps.some((map) => map.id === wantedId) || extraMap?.id === wantedId) return;
+    let dropped = false;
+    void (async () => {
+      try {
+        const { authenticatedFetch } = await import('@/lib/client-auth');
+        const response = await authenticatedFetch(`/api/admin/templates/maps/${wantedId}`);
+        const map = response.ok ? (await response.json()).map : null;
+        if (!map) throw new Error('That map is no longer listed');
+        if (!dropped) {
+          setExtraMap({
+            id: map.id,
+            name: map.name,
+            tagline: map.tagline ?? null,
+            description: map.description ?? null,
+            mapUrl: map.mapUrl,
+            previewImageUrl: map.previewImageUrl ?? null,
+            sizeLabel: map.sizeLabel ?? null,
+            category: { slug: map.template?.category?.slug ?? 'other', name: map.template?.category?.name ?? 'Other' },
+          });
+        }
+      } catch (err) {
+        console.error('Failed to load template map:', err);
+        if (!dropped) setFormData((prev) => (prev.templateMapId === wantedId ? { ...prev, templateMapId: null } : prev));
+      }
+    })();
+    // Another map picked meanwhile stays.
+    return () => {
+      dropped = true;
+    };
+  }, [maps, wantedId, extraMap]);
 
   async function checkAuth() {
     try {
@@ -228,110 +263,54 @@ function NewRoomPageContent() {
     }
   }
 
-  async function fetchTemplateMap(mapId: string) {
+  function chooseMap(map: GalleryMap) {
+    setError(null);
+    setFormData((prev) => ({ ...prev, mapMode: 'template', templateMapId: map.id }));
+  }
+
+  function chooseOwnMap() {
+    setError(null);
+    setFormData((prev) => ({ ...prev, mapMode: 'custom', templateMapId: null }));
+  }
+
+  function walkThrough(map: GalleryMap) {
+    // Coming back lands on this form, with this map picked.
+    chooseMap(map);
     try {
-      const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch(`/api/admin/templates/maps/${mapId}`);
-      if (response.ok) {
-        const data = await response.json();
-        const map = data.map;
-        if (map && map.template) {
-          // Don't set selectedTemplateSlug - we want to show the selection card, not the full detail view
-          // Only set the map info so it shows "Selected Template Map" card
-          setSelectedMapId(map.id);
-          setSelectedMapUrl(map.mapUrl);
-          setSelectedMapPreviewImageUrl(map.previewImageUrl || null);
-          setSelectedMapName(map.name);
-          setSelectedTemplateName(map.template.name);
-          setFormData(prev => ({
-            ...prev,
-            templateMapId: map.id,
-            mapUrl: map.mapUrl,
-            // Don't pre-fill name and description - let user enter them
-          }));
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load template map:', err);
-      // Don't set error, just continue without pre-selection
+      sessionStorage.setItem(WALKED_FROM_KEY, worldIdParam ?? '');
+    } catch {
+      // Without tab storage, coming back asks for the world again.
     }
+    walk?.(map.id, { worldId: formData.worldId || undefined }).catch((cause) => {
+      setError(cause instanceof Error ? cause.message : 'That map could not be opened. Try again.');
+    });
   }
 
-  function handleSelectTemplate(templateSlug: string) {
-    setSelectedTemplateSlug(templateSlug);
-  }
-
-  async function handleSelectMap(mapId: string, mapUrl: string) {
-    setSelectedMapId(mapId);
-    setSelectedMapUrl(mapUrl);
-    setFormData(prev => ({
-      ...prev,
-      templateMapId: mapId,
-      mapUrl: mapUrl,
-    }));
-
-    // Fetch template name and map preview image for display
-    if (selectedTemplateSlug) {
-      try {
-        const response = await fetch(`/api/templates/${selectedTemplateSlug}`);
-        const data = await response.json();
-        if (data.template) {
-          setSelectedTemplateName(data.template.name);
-          const map = data.template.maps.find((m: { id: string }) => m.id === mapId);
-          if (map) {
-            setSelectedMapName(map.name);
-            setSelectedMapPreviewImageUrl(map.previewImageUrl || null);
-          }
-        }
-      } catch (err) {
-        console.error('Failed to fetch template details:', err);
-      }
-    }
-
-    // Close template selection after map is selected
-    setSelectedTemplateSlug(null);
-  }
-
-  function handleBackToTemplates() {
-    setSelectedTemplateSlug(null);
-    // Clear map selection when going back
-    setSelectedMapId(null);
-    setSelectedMapUrl(null);
-    setSelectedMapPreviewImageUrl(null);
-    setSelectedTemplateName(null);
-    setSelectedMapName(null);
-    setFormData(prev => ({
-      ...prev,
-      templateMapId: null,
-      mapUrl: '',
-    }));
-  }
-
-  function handleClearTemplate() {
-    setUseTemplate(false);
-    setSelectedTemplateSlug(null);
-    setSelectedMapId(null);
-    setSelectedMapUrl(null);
-    setSelectedMapPreviewImageUrl(null);
-    setSelectedTemplateName(null);
-    setSelectedMapName(null);
-    setFormData(prev => ({
-      ...prev,
-      templateMapId: null,
-      mapUrl: '',
-    }));
-  }
+  const name = nameEdited || formData.name ? formData.name : (chosen?.name ?? '');
+  // The address follows the name until it's edited by hand. A name with no letters an address can hold borrows the map's.
+  const slug = formData.addressEdited ? formData.slug : addressFromName(name) || addressFromName(chosen?.name ?? '') || 'room';
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
 
-    if (!formData.worldId) {
+    if (!formData.worldId && worlds.length > 0) {
       setError('Choose the world this room belongs to.');
       return;
     }
-
-    if (!formData.mapUrl || formData.mapUrl.trim() === '') {
-      setError('Map URL is required');
+    if (useTemplate && !chosen) {
+      setError('Pick a map.');
+      return;
+    }
+    if (!useTemplate && !formData.mapUrl.trim()) {
+      setError('Paste the link to your map.');
+      return;
+    }
+    if (!name.trim()) {
+      setError('Give the room a name.');
+      return;
+    }
+    if (!slug) {
+      setError('Give the room an address, under More options.');
       return;
     }
 
@@ -341,46 +320,50 @@ function NewRoomPageContent() {
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
 
-      // Build request body
-      const requestBody: Record<string, unknown> = {
-        worldId: formData.worldId,
-        slug: formData.slug,
-        name: formData.name,
-        description: formData.description || null,
-        isPublic: formData.isPublic,
-      };
-
-      // Handle mapUrl and templateMapId
-      // If using template (templateMapId exists and is valid UUID), use it and let API set mapUrl
-      // Otherwise, use the manually entered mapUrl
-      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      const templateMapIdValue = formData.templateMapId ? String(formData.templateMapId).trim() : '';
-
-      if (templateMapIdValue && uuidRegex.test(templateMapIdValue)) {
-        // Valid templateMapId - API will fetch and use the mapUrl from template
-        requestBody.templateMapId = templateMapIdValue;
-        // Don't send mapUrl when using template - API will set it
-      } else {
-        // No valid templateMapId - use manually entered mapUrl
-        requestBody.mapUrl = formData.mapUrl.trim();
+      // Nowhere to build yet: a universe and a world of their own are made with the room.
+      let worldId = formData.worldId;
+      if (!worldId) {
+        const response = await authenticatedFetch('/api/admin/worlds/own', { method: 'POST' });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Your place could not be made. Try again.');
+        worldId = data.world.id;
+        setWorlds([data.world]);
+        setFormData((prev) => ({ ...prev, worldId }));
       }
 
-      const response = await authenticatedFetch('/api/admin/rooms', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(requestBody),
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.message || data.error || 'Failed to create room');
+      let room: { id: string; slug: string; world?: { slug: string; universe: { slug: string } } } | null = null;
+      // An address nobody typed steps aside for one that is taken: lantern-souk, then lantern-souk-2.
+      for (let n = 1; !room; n += 1) {
+        const response = await authenticatedFetch('/api/admin/rooms', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            worldId,
+            slug: n === 1 ? slug : `${slug.slice(0, 96)}-${n}`,
+            name: name.trim(),
+            description: formData.description || null,
+            isPublic: formData.isPublic,
+            // A listed map's address comes from the list.
+            ...(chosen ? { templateMapId: chosen.id } : { mapUrl: formData.mapUrl.trim() }),
+          }),
+        });
+        if (response.ok) {
+          room = await response.json();
+          break;
+        }
+        const data = await response.json().catch(() => ({}));
+        if (response.status !== 409 || formData.addressEdited || n >= 9) {
+          throw new Error(data.message || data.error || 'Failed to create room');
+        }
       }
 
-      const room = await response.json();
       discardDraft();
-      replacePage(`/admin/rooms/${room.id}`);
+      replacePage(`/admin/rooms/${room!.id}`);
+      // In the game, walk straight in. Outside it there is nowhere to walk, and the room's page shows.
+      if (game?.wa && room!.world) {
+        const path = [room!.world.universe.slug, room!.world.slug, room!.slug].map(encodeURIComponent).join('/');
+        game.navigateToRoom(`/@/${path}`).catch((cause) => console.error('[NewRoom] Could not walk in:', cause));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create room');
     } finally {
@@ -388,357 +371,222 @@ function NewRoomPageContent() {
     }
   }
 
-  const selectedWorld = worlds.find(w => w.id === formData.worldId);
-  const displayWorld = worldDetails || selectedWorld;
-  const noWorld = !worldIdParam && worldsStatus === 'ready' && worlds.length === 0;
-  // The map and the form only once there is a world to add the room to: not while loading, and not after a failure.
-  const worldKnown = worldIdParam ? worldDetailsStatus === 'ready' : worldsStatus === 'ready' && worlds.length > 0;
-  const picking = !worldIdParam && worlds.length > 1;
-  const showAddressInput = addressOpen || formData.addressEdited || (formData.name.trim() !== '' && formData.slug === '');
+  // Where it can go: the worlds you run, and the one the page came from even if it is not on that list.
+  const choices = worldDetails && !worlds.some((world) => world.id === worldDetails.id) ? [worldDetails, ...worlds] : worlds;
+  const selectedWorld = choices.find((world) => world.id === formData.worldId);
+  // The map and the form only once it is known where the room can go: not while loading, and not after a failure.
+  const worldKnown = worldIdParam ? worldDetailsStatus === 'ready' : worldsStatus === 'ready';
+  const pill =
+    'h-11 w-full min-w-0 appearance-none truncate rounded-full border border-input bg-background pl-4 pr-10 text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <PageHeader
         kind="room"
         title="New room"
         context={
-          displayWorld ? (
+          selectedWorld ? (
             <InContext
               parts={[
-                { label: displayWorld.universe.name, href: `/admin/universes/${displayWorld.universe.id}`, kind: 'universe' },
-                { label: displayWorld.name, href: `/admin/worlds/${displayWorld.id}`, kind: 'world' },
+                { label: selectedWorld.universe.name, href: `/admin/universes/${selectedWorld.universe.id}`, kind: 'universe' },
+                { label: selectedWorld.name, href: `/admin/worlds/${selectedWorld.id}`, kind: 'world' },
               ]}
             />
           ) : (
-            <span>A room belongs to a world, and opens on its own map.</span>
+            <span>Pick a map, name it, walk in.</span>
           )
         }
       />
-
-      {error && (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Error</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
 
       {!worldIdParam && worldsStatus === 'loading' && <LoadingRows label="your worlds" />}
       {!worldIdParam && worldsStatus === 'error' && <LoadError label="your worlds" retry={fetchWorlds} />}
       {worldIdParam && worldDetailsStatus === 'loading' && <LoadingRows label="the world" rows={1} />}
       {worldIdParam && worldDetailsStatus === 'error' && <LoadError label="the world" retry={() => void fetchWorldDetails()} />}
-      {noWorld && (
-        <EmptyCard
-          kind="world"
-          title="A room lives in a world."
-          text="You don’t run a world yet. Create one, then add this room to it."
-          href="/admin/worlds/new"
-          action="Create a world"
-          testId="room-needs-world"
-        />
-      )}
-      {picking && (
-        <WorldChoice
-          worlds={worlds}
-          value={formData.worldId}
-          onChange={(worldId) => setFormData((prev) => ({ ...prev, worldId }))}
-        />
-      )}
 
       {worldKnown && (
-        <section aria-labelledby="room-map" className="space-y-4">
-          <SectionHeader id="room-map" title="Map" />
-          {/* Template/Manual Toggle */}
-          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Map source">
-            <Button
-              type="button"
-              variant={useTemplate ? 'secondary' : 'outline'}
-              aria-pressed={useTemplate}
-              className="h-11"
-              onClick={() => setUseTemplate(true)}
-            >
-              Use a template
-            </Button>
-            <Button
-              type="button"
-              variant={useTemplate ? 'outline' : 'secondary'}
-              aria-pressed={!useTemplate}
-              className="h-11"
-              onClick={() => {
-                // Already custom: keep the map URL typed so far.
-                if (!useTemplate) return;
-                setUseTemplate(false);
-                handleClearTemplate();
-              }}
-            >
-              Custom map (advanced)
-            </Button>
-          </div>
-
-          {/* Template Selection Flow */}
-          {useTemplate && (
-            <Card className="p-4 shadow-none sm:p-5">
-              {selectedTemplateSlug ? (
-                <>
-                  <div className="pb-0">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={handleBackToTemplates}
-                      className="-ml-2 h-11 gap-2"
-                    >
-                      <ArrowLeft className="h-4 w-4" />
-                      Back
-                    </Button>
-                  </div>
-                  <CardContent className="px-0 pt-4">
-                    <TemplateDetail
-                      templateSlug={selectedTemplateSlug}
-                      onSelectMap={handleSelectMap}
-                      onBack={handleBackToTemplates}
-                      selectedMapId={selectedMapId || undefined}
-                      hideBackButton={true}
-                    />
-                  </CardContent>
-                </>
-              ) : (
-                <CardContent className="p-0">
-                  {selectedMapId && selectedTemplateName && selectedMapName ? (
-                    <div className="rounded-lg bg-muted/50 border border-border/70 overflow-hidden">
-                      {selectedMapPreviewImageUrl ? (
-                        <div className="relative w-full h-48 overflow-hidden bg-muted">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={selectedMapPreviewImageUrl}
-                            alt={selectedMapName}
-                            className="w-full h-full object-cover"
-                            onError={(e) => {
-                              const container = (e.target as HTMLImageElement).parentElement;
-                              if (container) {
-                                container.style.display = 'none';
-                              }
-                            }}
-                          />
-                        </div>
-                      ) : null}
-                      <div className="p-4">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="flex-1 min-w-0">
-                            <div className="text-sm font-medium mb-1">Selected Template Map</div>
-                            <div className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-                              <div><strong>Template:</strong> {selectedTemplateName}</div>
-                              <div><strong>Map:</strong> {selectedMapName}</div>
-                            </div>
-                          </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className="h-11"
-                            onClick={() => {
-                              // Clear map selection but keep template info for display
-                              setSelectedMapId(null);
-                              setSelectedMapUrl(null);
-                              setSelectedMapPreviewImageUrl(null);
-                              setSelectedMapName(null);
-                              setFormData(prev => ({
-                                ...prev,
-                                templateMapId: null,
-                                mapUrl: '',
-                              }));
-                              // Show template library
-                              setSelectedTemplateSlug(null);
-                            }}
-                          >
-                            Change Template
-                          </Button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <TemplateLibrary
-                      onSelectTemplate={handleSelectTemplate}
-                    />
-                  )}
-                </CardContent>
-              )}
-            </Card>
+        <form onSubmit={handleSubmit} className="space-y-5" noValidate>
+          {mapsFailed ? (
+            <LoadError label="the maps" retry={() => void fetchMaps()} />
+          ) : !listed ? (
+            <LoadingRows label="the maps" rows={3} />
+          ) : (
+            <MapGrid
+              maps={listed}
+              chosen={useTemplate ? (chosen?.id ?? wantedId ?? '') : null}
+              onChoose={chooseMap}
+              onOwnMap={chooseOwnMap}
+              onTry={walk && formData.worldId ? walkThrough : undefined}
+            />
           )}
-        </section>
-      )}
 
-      {/* Room Form - Only show when not using template, or when template map is selected */}
-      {worldKnown && (useTemplate ? (selectedMapId !== null && selectedMapId !== '') : true) && (
-        <Card>
-          <CardContent className="p-4 sm:p-6">
-            <form onSubmit={handleSubmit} className="space-y-6">
-            {draftRestored && <DraftNotice onDiscard={revertDraft} />}
-            <div className="space-y-2">
-              <Label htmlFor="name">
-                Name <span className="text-destructive">*</span>
-              </Label>
+          <div className="sticky bottom-0 z-20 -mx-1 space-y-3 rounded-t-3xl border bg-card/95 p-4 shadow-lg backdrop-blur sm:bottom-4 sm:mx-0 sm:rounded-3xl sm:p-3">
+            {draftRestored && (
+              <DraftNotice
+                onDiscard={() => {
+                  setNameEdited(false);
+                  revertDraft();
+                }}
+              />
+            )}
+            {error && (
+              <Alert variant="destructive">
+                <AlertCircle className="h-4 w-4" />
+                <AlertTitle>Error</AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            )}
+            {!useTemplate && (
+              <Input
+                id="mapUrl"
+                type="url"
+                aria-label="Map link"
+                className="h-11"
+                value={formData.mapUrl}
+                onChange={(e) => setFormData((prev) => ({ ...prev, mapUrl: e.target.value }))}
+                placeholder="Paste a map link, like https://example.com/map.tmj"
+              />
+            )}
+            <div className="flex flex-wrap items-center gap-2">
               <Input
                 id="name"
-                required
-                className="h-11"
-                value={formData.name}
+                aria-label="Room name"
+                maxLength={200}
+                className="h-11 min-w-0 basis-full sm:flex-1 sm:basis-48"
+                value={name}
                 onChange={(e) => {
-                  const newName = e.target.value;
-                  setFormData((prev) => ({
-                    ...prev,
-                    name: newName,
-                    // The address follows the name until it's edited by hand.
-                    slug: prev.addressEdited ? prev.slug : addressFromName(newName),
-                  }));
+                  setNameEdited(true);
+                  setFormData((prev) => ({ ...prev, name: e.target.value }));
                 }}
-                placeholder="Lobby"
+                placeholder="Room name"
               />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor={showAddressInput ? 'slug' : undefined}>
-                Address <span className="text-destructive">*</span>
-              </Label>
-              <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-                Opens at{' '}
-                <code className="rounded bg-muted px-1 text-foreground">
-                  /@/{displayWorld?.universe.slug || 'universe'}/{displayWorld?.slug || 'world'}/{formData.slug || 'lobby'}
-                </code>
-              </p>
-              {showAddressInput ? (
-                <>
-                  <Input
-                    id="slug"
-                    ref={slugInput}
-                    required
-                    className="h-11"
-                    value={formData.slug}
-                    onChange={(e) => {
-                      const slug = e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '');
-                      setFormData((prev) => ({ ...prev, slug, addressEdited: true }));
-                    }}
-                    placeholder="lobby"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    Lowercase letters, numbers and dashes. Must be unique within the world.
-                  </p>
-                </>
-              ) : (
-                <Button type="button" variant="outline" className="h-11" onClick={() => setAddressOpen(true)}>
-                  Change address
-                </Button>
+              {choices.length > 1 && (
+                <span className="relative block min-w-0 basis-full sm:basis-56">
+                  <select
+                    aria-label="Where it goes"
+                    className={pill}
+                    value={formData.worldId}
+                    onChange={(e) => setFormData((prev) => ({ ...prev, worldId: e.target.value }))}
+                  >
+                    <option value="" disabled>
+                      Choose a world
+                    </option>
+                    {choices.map((world) => (
+                      <option key={world.id} value={world.id}>
+                        {world.universe.name} › {world.name}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-4 top-1/2 h-4 w-4 -translate-y-1/2" aria-hidden="true" />
+                </span>
               )}
+              <span className="relative block min-w-0 flex-1 sm:w-48 sm:flex-none">
+                <select
+                  aria-label="Who can enter"
+                  className={pill}
+                  value={formData.isPublic ? 'anyone' : 'members'}
+                  onChange={(e) => setFormData((prev) => ({ ...prev, isPublic: e.target.value === 'anyone' }))}
+                >
+                  <option value="members">Members only</option>
+                  <option value="anyone">Anyone can enter</option>
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-4 top-1/2 h-4 w-4 -translate-y-1/2" aria-hidden="true" />
+              </span>
+              <Button type="button" variant="ghost" className="h-11" onClick={() => setMoreOpen(true)}>
+                More options
+              </Button>
+              <Button
+                type="submit"
+                className="h-12 w-full rounded-full px-6 sm:ml-auto sm:h-11 sm:w-auto"
+                disabled={loading || (useTemplate && !chosen)}
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    Creating...
+                  </>
+                ) : game?.wa ? (
+                  'Create and walk in'
+                ) : (
+                  'Create room'
+                )}
+              </Button>
             </div>
+            {formData.isPublic && (
+              <p className="text-xs text-muted-foreground">Anyone can enter, if its world and universe are public too.</p>
+            )}
+          </div>
+        </form>
+      )}
 
+      <Sheet open={moreOpen} onOpenChange={setMoreOpen}>
+        <SheetContent side="bottom" className="max-h-[88dvh] overflow-y-auto rounded-t-3xl sm:mx-auto sm:max-w-lg" aria-describedby={undefined}>
+          <SheetHeader>
+            <SheetTitle>More options</SheetTitle>
+          </SheetHeader>
+          <div className="space-y-4 p-4">
             <div className="space-y-2">
               <Label htmlFor="description">Description</Label>
               <Textarea
                 id="description"
                 rows={3}
                 value={formData.description}
-                onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                onChange={(e) => setFormData((prev) => ({ ...prev, description: e.target.value }))}
                 placeholder="A brief description of this room"
               />
             </div>
-
-            {/* Map URL - Hidden when using template (set automatically) */}
-            {!useTemplate || !selectedMapId ? (
-              <div className="space-y-2">
-                <Label htmlFor="mapUrl">
-                  Map URL <span className="text-destructive">*</span>
-                </Label>
-                <p className="text-sm text-muted-foreground">
-                  External TMJ map URL for this room (e.g., https://example.com/map.tmj). Each room must have its own map.
-                </p>
-                <Input
-                  id="mapUrl"
-                  type="url"
-                  required
-                  className="h-11"
-                  value={formData.mapUrl}
-                  onChange={(e) => {
-                    setFormData({ ...formData, mapUrl: e.target.value });
-                  }}
-                  placeholder="https://example.com/room-map.tmj"
-                />
-              </div>
-            ) : null}
-
-            <Settings label="Visibility">
-              <SettingSwitch
-                id="isPublic"
-                label="Public"
-                hint="Anyone can enter, if its world and universe are public too. Off: members only."
-                checked={formData.isPublic}
-                onChange={(checked) => setFormData({ ...formData, isPublic: checked })}
+            <div className="space-y-2">
+              <Label htmlFor="slug">Address</Label>
+              <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                Opens at{' '}
+                <code className="rounded bg-muted px-1 text-foreground">
+                  /@/{selectedWorld?.universe.slug || 'universe'}/{selectedWorld?.slug || 'world'}/{slug}
+                </code>
+              </p>
+              <Input
+                id="slug"
+                className="h-11"
+                value={formData.addressEdited ? formData.slug : slug}
+                onChange={(e) => {
+                  const typed = e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '');
+                  setFormData((prev) => ({ ...prev, slug: typed, addressEdited: true }));
+                }}
               />
-            </Settings>
-
-            <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row sm:justify-end">
-              <Button type="button" variant="outline" className="h-11" asChild>
-                <Link href={formData.worldId ? `/admin/worlds/${formData.worldId}` : '/admin'} onClick={discardDraft}>
-                  Cancel
-                </Link>
-              </Button>
-              <Button type="submit" className="h-11" disabled={loading || !formData.worldId}>
-                {loading ? (
-                  <>
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                    Creating...
-                  </>
-                ) : (
-                  'Create room'
-                )}
-              </Button>
+              <p className="text-xs text-muted-foreground">Lowercase letters, numbers and dashes. Must be unique within the world.</p>
             </div>
-          </form>
-        </CardContent>
-      </Card>
-      )}
+            <Button type="button" className="h-11 w-full rounded-full" onClick={() => setMoreOpen(false)}>
+              Done
+            </Button>
+            <Button type="button" variant="ghost" className="h-11 w-full" asChild>
+              <Link href={formData.worldId ? `/admin/worlds/${formData.worldId}` : '/admin'} onClick={discardDraft}>
+                Cancel this room
+              </Link>
+            </Button>
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }
 
-/** Which of your worlds the room goes in: every one visible at once, a card each, nothing to drop down. */
-function WorldChoice({
-  worlds,
-  value,
-  onChange,
-}: {
-  worlds: World[];
-  value: string;
-  onChange: (worldId: string) => void;
-}) {
-  return (
-    <fieldset className="min-w-0 space-y-2">
-      <legend className="mb-2 text-sm font-medium">
-        World <span className="text-destructive">*</span>
-      </legend>
-      <div className="grid gap-2 sm:grid-cols-2">
-        {worlds.map((world) => (
-          <label
-            key={world.id}
-            className="flex min-h-11 min-w-0 cursor-pointer items-center gap-3 rounded-xl border border-border/70 px-3 py-2 transition-colors hover:bg-muted/50 has-[:checked]:border-foreground/40 has-[:checked]:bg-accent/60 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring"
-          >
-            <input
-              type="radio"
-              name="world"
-              value={world.id}
-              checked={value === world.id}
-              onChange={() => onChange(world.id)}
-              className="sr-only"
-            />
-            <KindIcon kind="world" size="sm" />
-            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-              <span className="block text-sm font-medium">{world.name}</span>
-              <span className="block text-xs text-muted-foreground">
-                In <Place kind="universe" label={world.universe.name} />
-              </span>
-            </span>
-          </label>
-        ))}
-      </div>
-    </fieldset>
-  );
+/** Coming back from a walk-through: the same form as before, in the world its address named. */
+function AfterWalking({ children }: { children: ReactNode }) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const walked = searchParams.get('walked') !== null && !searchParams.get('worldId');
+  useEffect(() => {
+    if (!walked) return;
+    let worldId = '';
+    try {
+      worldId = sessionStorage.getItem(WALKED_FROM_KEY) ?? '';
+    } catch {
+      // Nothing kept: the page asks for the world.
+    }
+    const params = new URLSearchParams(searchParams.toString());
+    if (worldId) params.set('worldId', worldId);
+    else params.delete('walked');
+    router.replace(`/admin/rooms/new?${params}`);
+  }, [walked, router, searchParams]);
+  return walked ? null : <>{children}</>;
 }
 
 export default function NewRoomPage() {
@@ -750,7 +598,9 @@ export default function NewRoomPage() {
         </div>
       </div>
     }>
-      <NewRoomPageContent />
+      <AfterWalking>
+        <NewRoomPageContent />
+      </AfterWalking>
     </Suspense>
   );
 }

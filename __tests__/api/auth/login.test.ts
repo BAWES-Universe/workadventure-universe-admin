@@ -40,7 +40,7 @@ describe('/api/auth/login', () => {
       method: 'POST', body: JSON.stringify({ accessToken: 'valid-token' }),
     }));
     expect(response.status).toBe(200);
-    expect(prisma.user.create).toHaveBeenCalledWith({ data: { uuid: user.uuid, email: user.email, name: user.name, isGuest: false } });
+    expect(prisma.user.create).toHaveBeenCalledWith({ data: { uuid: user.uuid, email: user.email, name: user.name, isGuest: false, placeDue: true } });
   });
 
   it('fails closed when validated identity has no subject', async () => {
