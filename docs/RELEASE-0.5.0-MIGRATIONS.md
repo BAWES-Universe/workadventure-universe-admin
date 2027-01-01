@@ -9,6 +9,20 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.15: in this order
+
+No server has to stop first and there is no new server setting. Only Orbit is deployed: the game has no change in this release. The 5 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261231102000_discover_reason_causes`, `20261231103000_library_follows`, `20261231110000_discover_maker_pages_always_on`, `20261231132000_profile_pin_order` and `20270101080000_picture_heavy_games_again`.
+
+1. Take a database backup.
+2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
+3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
+4. Only if the new Orbit was not up within 15 minutes of `20270101080000_picture_heavy_games_again` running: at least three minutes after the last old Orbit stopped, run that migration's `UPDATE` once more (see its note under "The list").
+
+Going back to the Orbit before this one, after this one has served:
+
+- `20261231110000_discover_maker_pages_always_on` turns off a saved maker name that is the account's own. The older Orbit reads that as "page off", so those maker pages do not show until this Orbit serves again. Nothing is deleted.
+- It does not fill the new Library and pin columns; they stay empty for what it writes.
+
 ## Cutover for 0.5.14: in this order
 
 No server has to stop first. There is no new migration and no new server setting.
