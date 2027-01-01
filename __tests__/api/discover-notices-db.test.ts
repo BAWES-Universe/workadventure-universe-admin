@@ -5,6 +5,7 @@ import { POST } from '@/app/api/bricks/discover/notices/route';
 import { prisma } from '@/lib/db';
 import { acceptCheckResult, setOnDiscover } from '@/lib/discover';
 import { claimDiscoverNotice, discoverNoticeDone, NOTICE_LEASE_MS } from '@/lib/discover-notices';
+import { askForReview } from '@/lib/discover-cases';
 import { createBrick } from '@/lib/brick-create';
 
 const db = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -56,6 +57,7 @@ db('the Brick message about a page a check said no to', () => {
   });
   afterAll(async () => {
     await prisma.discoverEvent.deleteMany({ where: { itemId: { in: items } } });
+    await prisma.discoverCase.deleteMany({ where: { itemId: { in: items } } });
     await prisma.artifact.deleteMany({ where: { id: { in: artifacts } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: artifacts } } });
     await prisma.user.deleteMany({ where: { id: sara } });
@@ -91,6 +93,27 @@ db('the Brick message about a page a check said no to', () => {
     await prisma.artifact.update({ where: { id: unpublished.artifactId }, data: { publishedVersion: null } });
     await page(scam, { makerBotId: 'gone-' + id });
     expect(await mine()).toEqual([]);
+  });
+
+  it('says nothing once the maker has asked a person to look', async () => {
+    const asked = await page(scam);
+    await askForReview(asked.itemId, sara);
+    expect(await mine(new Date(Date.now() + 100 * NOTICE_LEASE_MS))).toEqual([]);
+  });
+
+  it('offers a new one before one that was offered and could not be said', async () => {
+    const stuck = await page(scam);
+    expect((await mine()).map((notice) => notice.artifactId)).toEqual([stuck.artifactId]);
+    const later = new Date(Date.now() + NOTICE_LEASE_MS + 1000);
+    const fresh = await page(secret);
+    // Both are waiting by now; the newer one, never offered, goes first
+    const first = [];
+    for (let notice = await claimDiscoverNotice(later); notice; notice = await claimDiscoverNotice(later)) {
+      if (notice.address !== address) continue;
+      first.push(notice.artifactId);
+      await discoverNoticeDone(notice.key);
+    }
+    expect(first).toEqual([fresh.artifactId, stuck.artifactId]);
   });
 
   it('is for the bot server only', async () => {

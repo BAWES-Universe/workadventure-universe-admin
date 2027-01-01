@@ -37,7 +37,7 @@ export async function claimDiscoverNotice(now: Date = new Date()): Promise<Disco
              a."id" AS "artifactId", l."version_number" AS "version", l."reason_code" AS "reason", l."shown_title" AS "title",
              e."created_at" AS "since"
       FROM "discover_events" e
-      JOIN "discover_listings" l ON l."id" = e."listing_id"
+      JOIN "discover_listings" l ON l."id" = e."listing_id" AND l."item_id" = e."item_id"
         AND ((l."state" = 'needs_changes' AND l."held_reason" = l."reason_code") OR (l."state" = 'cant_verify' AND l."reason_code" = 'secret_found'))
       JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover" AND i."universe_hold" IS NULL
       JOIN "artifacts" a ON a."id" = i."artifact_id" AND a."published_version" = l."version_number"
@@ -48,10 +48,14 @@ export async function claimDiscoverNotice(now: Date = new Date()): Promise<Disco
         AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
         -- A person already looked at it and kept it off: the maker has their answer
         AND NOT EXISTS (SELECT 1 FROM "discover_events" r WHERE r."item_id" = l."item_id" AND r."listing_id" = l."id" AND r."kind" = 'review')
+        -- The maker already asked a person about this answer (same words as lib/discover refusalRevision)
+        AND NOT EXISTS (SELECT 1 FROM "discover_cases" c WHERE c."item_id" = l."item_id" AND c."closed_at" IS NULL
+          AND c."review_at" IS NOT NULL AND c."held_rev" = 'check:' || l."id" || ':' || l."epoch")
     ), candidate AS (
       SELECT e.* FROM eligible e LEFT JOIN "brick_report_notices" h ON h."key" = e."key"
       WHERE h."key" IS NULL OR (h."sent_at" IS NULL AND h."lease" <= ${now})
-      ORDER BY e."since" LIMIT 1
+      -- Never offered first, then the longest waiting: ones that cannot be said just now never hold up the rest
+      ORDER BY h."lease" NULLS FIRST, e."since" LIMIT 1
     ), claimed AS (
       INSERT INTO "brick_report_notices" ("key", "lease") SELECT "key", ${lease} FROM candidate
       ON CONFLICT ("key") DO UPDATE SET "lease" = EXCLUDED."lease"
