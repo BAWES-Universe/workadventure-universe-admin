@@ -9,6 +9,16 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.14: in this order
+
+No server has to stop first. There is no new migration and no new server setting.
+
+1. Take a database backup.
+2. Deploy Orbit. Check that the site answers and that no old Orbit container is still running.
+3. Then deploy the game.
+
+Going back to the Orbit before this one is safe: nothing in the database changed.
+
 ## Cutover for 0.5.12: in this order
 
 No server has to stop first. The 9 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261226170000_universe_emojis`, `20261230190000_artifact_name_off_carried_over`, `20261230210000_version_previews`, `20261230211000_file_previews`, `20261230212000_bot_files_owner_index`, `20261230213000_file_origin_copies`, `20261231100000_brick_device_longer_keys`, `20261231101000_file_origin_deleted_files` and `20261231105000_own_cover_moves_with_page`. Read each one's note under "The list" for what it locks and what to do after a lock timeout.
