@@ -10,6 +10,7 @@ jest.mock('@/lib/db', () => ({
     user: { findFirst: jest.fn() },
     worldMember: { findMany: jest.fn() },
     room: { findMany: jest.fn() },
+    roomAccess: { groupBy: jest.fn() },
     ban: { findMany: jest.fn() },
   },
 }));
@@ -36,6 +37,7 @@ function room(name: string, over: { isPublic?: boolean; world?: string; picture?
   const world = over.world ?? 'office';
   const universe = over.universe ?? 'acme';
   return {
+    id: `room-${world}-${name}`,
     name,
     slug: name.toLowerCase(),
     description: null,
@@ -61,6 +63,7 @@ beforeEach(() => {
   db.user.findFirst.mockResolvedValue(null);
   db.worldMember.findMany.mockResolvedValue([]);
   db.ban.findMany.mockResolvedValue([]);
+  db.roomAccess.groupBy.mockResolvedValue([]);
   db.room.findMany.mockResolvedValue([
     room('Lounge', { picture: 'https://cdn.example.test/lounge.png' }),
     room('Vault', { isPublic: false }),
