@@ -185,6 +185,8 @@ export async function sweepPlaces(now: Date = new Date()): Promise<void> {
   await prisma.replyPlace.deleteMany({ where: { renewedAt: { lt: new Date(now.getTime() - PLACE_KEPT_MS) } } });
 }
 
-/** The key a reply's row is written under, so the same report sent twice is one row. */
-export const replyReportKey = (botId: string, replyId: string, timestamp: unknown, tokensUsed: unknown): string =>
-  `r-${createHash('sha256').update(JSON.stringify([botId, replyId, String(timestamp), String(tokensUsed)])).digest('base64url')}`.slice(0, 36);
+/** The id the bot server made for a report it sends until it is saved. Anything else is no id. */
+export const readReportId = (value: unknown): string | null => (typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : null);
+
+/** The key such a report's row is written under, so it is one row however often it is sent. */
+export const sentReportKey = (botId: string, reportId: string): string => `u-${createHash('sha256').update(JSON.stringify([botId, reportId])).digest('base64url')}`.slice(0, 36);

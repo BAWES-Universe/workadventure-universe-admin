@@ -11,9 +11,19 @@ jest.mock('@sentry/nextjs', () => ({ captureException: jest.fn(), captureMessage
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
-// A report is answered before its row is written; the books are told once it is, which is what the tests wait for
+// A report with no id of its own is answered before its row is written; the books are told once it is, which is what the tests wait for
 let written: (() => void) | null = null;
-jest.mock('@/lib/meter', () => ({ ...jest.requireActual('@/lib/meter'), recordModelCall: jest.fn(async () => written?.()) }));
+jest.mock('@/lib/meter', () => {
+  const actual = jest.requireActual('@/lib/meter');
+  return {
+    ...actual,
+    recordModelCall: jest.fn(async (...args: unknown[]) => {
+      const receipt = await actual.recordModelCall(...args);
+      written?.();
+      return receipt;
+    }),
+  };
+});
 
 import { prisma } from '@/lib/db';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
@@ -56,11 +66,14 @@ async function used(who: Person, count: number, channel: 'dm' | 'task' = 'dm', w
 const ask = (who: Person, replyId: string | undefined, now = at(2 * MIN)) => checkReplyAllowance(who.brickId, { userId: who.uuid, isGuest: false, source: 'universe-ai', replyId }, now);
 const allowed = async (who: Person, replyId: string | undefined, now?: Date) => (await ask(who, replyId, now)).allowed;
 
-async function report(who: Person, body: Record<string, unknown>) {
-  const saved = new Promise<void>((resolve) => (written = resolve));
-  const response = await trackUsage(
+const send = (who: Person, body: Record<string, unknown>) =>
+  trackUsage(
     new NextRequest('http://orbit/api/bots/ai-usage', { method: 'POST', body: JSON.stringify({ botId: who.brickId, providerId: 'universe-ai', userId: who.uuid, isGuest: false, channel: 'dm', tokensUsed: 10, apiCalls: 1, latency: 5, timestamp: at(3 * MIN).toISOString(), ...body }) }),
   );
+
+async function report(who: Person, body: Record<string, unknown>) {
+  const saved = new Promise<void>((resolve) => (written = resolve));
+  const response = await send(who, body);
   expect(response.status).toBeLessThan(300);
   await saved;
 }
@@ -138,11 +151,12 @@ run('a reply holds its place while it is being made', () => {
     expect(await livePlacesOf(who)).toBe(1);
     expect(await allowed(who, '$other')).toBe(true);
     expect(await allowed(who, '$third')).toBe(false);
-    await report(who, { replyId: '$same' });
-    await report(who, { replyId: '$same' });
+    const first = randomUUID();
+    await report(who, { replyId: '$same', reportId: first });
+    await report(who, { replyId: '$same', reportId: first });
     expect(await counted(who)).toBe(29);
     // A further model call of the same reply is kept for its cost and is not a second reply
-    await report(who, { replyId: '$same', tokensUsed: 20, timestamp: at(4 * MIN).toISOString() });
+    await report(who, { replyId: '$same', reportId: randomUUID(), tokensUsed: 20, timestamp: at(4 * MIN).toISOString() });
     expect(await counted(who)).toBe(29);
     expect(await prisma.botsAiUsage.count({ where: { talkedPersonId: who.id, replyId: '$same' } })).toBe(2);
     expect(await livePlacesOf(who)).toBe(1);
@@ -232,8 +246,9 @@ run('a reply holds its place while it is being made', () => {
     await givePlacesBack([{ botId: who.brickId, replyId: '$slow' }]);
     expect(await allowed(who, '$quick', at(3 * MIN))).toBe(true);
     await report(who, { replyId: '$quick' });
-    await report(who, { replyId: '$slow' });
-    await report(who, { replyId: '$slow' });
+    const slow = randomUUID();
+    await report(who, { replyId: '$slow', reportId: slow });
+    await report(who, { replyId: '$slow', reportId: slow });
     expect(await counted(who)).toBe(31);
   });
 
@@ -283,6 +298,115 @@ run('a reply holds its place while it is being made', () => {
     await report(who, { replyId: '$fell', tokensUsed: 11 });
     const rows = await prisma.botsAiUsage.findMany({ where: { botId: who.brickId, replyId: '$fell' }, orderBy: { id: 'asc' }, select: { countedAt: true, again: true } });
     expect(rows).toEqual([{ countedAt: at(2 * MIN), again: false }, { countedAt: at(2 * MIN), again: true }]);
+  });
+
+  describe('a report with an id of its own, sent until it is saved', () => {
+    const rowsOf = (who: Person) => prisma.botsAiUsage.findMany({ where: { botId: who.brickId }, orderBy: { id: 'asc' }, select: { id: true } });
+    const booksOf = async (who: Person) => prisma.meterEvent.count({ where: { sourceRef: { in: (await rowsOf(who)).map((row) => `bots_ai_usage:${row.id}`) } } });
+    const answerOf = async (response: Promise<Response>) => {
+      const one = await response;
+      return { status: one.status, said: ((await one.json()) as { status?: string }).status };
+    };
+    const TRACKED = { status: 200, said: 'tracked' };
+    const quietly = () => jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    it.each([
+      ['a reply', { replyId: '$once' }],
+      ['a try that failed', { replyId: '$once', error: true }],
+      ['a greeting', { greeting: true }],
+      ['a look at an image', { imageRead: true, greeting: true }],
+    ])('is one row and one line in the books, however often and however close together: %s', async (kind, body) => {
+      const who = await person(`rpid${kind.replace(/\W/g, '')}`);
+      const sent = { ...body, reportId: randomUUID() };
+      expect(await Promise.all([answerOf(send(who, sent)), answerOf(send(who, sent))])).toEqual([TRACKED, TRACKED]);
+      // Saved by the time it says so: nothing is waited for here
+      expect(await rowsOf(who)).toHaveLength(1);
+      expect(await booksOf(who)).toBe(1);
+      expect(await answerOf(send(who, sent))).toEqual(TRACKED);
+      expect(await rowsOf(who)).toHaveLength(1);
+      expect(await booksOf(who)).toBe(1);
+      expect(await counted(who)).toBe(kind === 'a reply' ? 1 : 0);
+    });
+
+    it('is not called tracked when it could not be saved, and is saved once when sent again', async () => {
+      const who = await person('rpunsaved');
+      const sent = { replyId: '$unsaved', reportId: randomUUID() };
+      expect(await allowed(who, '$unsaved')).toBe(true);
+      const down = [
+        jest.spyOn(prisma, '$transaction').mockRejectedValue(new Error('away') as never),
+        jest.spyOn(prisma.botsAiUsage, 'createMany').mockRejectedValue(new Error('away') as never),
+        quietly(),
+      ];
+      const answer = await answerOf(send(who, sent));
+      down.forEach((one) => one.mockRestore());
+      expect(answer).toEqual({ status: 503, said: undefined });
+      expect(await rowsOf(who)).toHaveLength(0);
+      expect(await livePlacesOf(who)).toBe(1);
+
+      expect(await answerOf(send(who, sent))).toEqual(TRACKED);
+      expect(await rowsOf(who)).toHaveLength(1);
+      expect(await livePlacesOf(who)).toBe(0);
+      expect(await counted(who)).toBe(1);
+    });
+
+    it('is not called tracked while the books lack it, and reaches them when sent again with no second row', async () => {
+      const who = await person('rpnobooks');
+      const sent = { replyId: '$nobooks', reportId: randomUUID() };
+      const down = [jest.spyOn(prisma.meterEvent, 'createMany').mockRejectedValue(new Error('away') as never), quietly()];
+      const answer = await answerOf(send(who, sent));
+      down.forEach((one) => one.mockRestore());
+      expect(answer).toEqual({ status: 503, said: undefined });
+      expect(await rowsOf(who)).toHaveLength(1);
+      expect(await booksOf(who)).toBe(0);
+
+      expect(await answerOf(send(who, sent))).toEqual(TRACKED);
+      expect(await rowsOf(who)).toHaveLength(1);
+      expect(await booksOf(who)).toBe(1);
+      expect(await counted(who)).toBe(1);
+    });
+
+    it('is not called tracked when the provider could not be read', async () => {
+      const who = await person('rpnoprovider');
+      const down = [jest.spyOn(prisma.botsAiProvider, 'findUnique').mockRejectedValue(new Error('away') as never), quietly()];
+      const answer = await answerOf(send(who, { providerId: 'some-provider', reportId: randomUUID() }));
+      down.forEach((one) => one.mockRestore());
+      expect(answer).toEqual({ status: 503, said: undefined });
+    });
+
+    it('counts once, in the window the reply was asked in, when it comes long after the window turned', async () => {
+      const who = await person('rpverylate');
+      expect(await allowed(who, '$verylate', at(5 * HOUR - MIN))).toBe(true);
+      expect(await allowed(who, '$nextwindow', at(5 * HOUR + 9 * MIN))).toBe(true);
+      const window = await windowOf(who);
+      const sent = { replyId: '$verylate', reportId: randomUUID(), timestamp: at(5 * HOUR - 30 * SEC).toISOString() };
+      expect(await answerOf(send(who, sent))).toEqual(TRACKED);
+      expect(await answerOf(send(who, sent))).toEqual(TRACKED);
+      expect(await counted(who)).toBe(1);
+      expect(await counted(who, window)).toBe(0);
+    });
+
+    it('keeps the cost of each call of one reply and counts the reply once, even when two calls look alike', async () => {
+      const who = await person('rptwocalls');
+      expect(await allowed(who, '$two')).toBe(true);
+      expect(await answerOf(send(who, { replyId: '$two', reportId: randomUUID() }))).toEqual(TRACKED);
+      expect(await answerOf(send(who, { replyId: '$two', reportId: randomUUID() }))).toEqual(TRACKED);
+      expect(await rowsOf(who)).toHaveLength(2);
+      expect(await booksOf(who)).toBe(2);
+      expect(await counted(who)).toBe(1);
+    });
+
+    it('answers as before for a bot server that sends no id', async () => {
+      const who = await person('rpnoid');
+      const down = [
+        jest.spyOn(prisma, '$transaction').mockRejectedValue(new Error('away') as never),
+        jest.spyOn(prisma.botsAiUsage, 'create').mockRejectedValue(new Error('away') as never),
+        quietly(),
+      ];
+      const answer = await answerOf(send(who, { greeting: true }));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      down.forEach((one) => one.mockRestore());
+      expect(answer).toEqual(TRACKED);
+    });
   });
 
   it('works as before for a bot server that names no reply', async () => {

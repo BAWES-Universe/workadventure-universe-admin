@@ -10,17 +10,20 @@ import { recordModelCall, runCallEventId } from '@/lib/meter';
 import { runOfBrick } from '@/lib/brick-items';
 import { taskReportKey, workUsage } from '@/lib/brick-work-usage';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
-import { lockReplies, readReplyId, replyReportKey } from '@/lib/reply-places';
+import { lockReplies, readReplyId, readReportId, sentReportKey } from '@/lib/reply-places';
 
 /**
  * POST /api/bots/ai-usage
  * Track AI usage (tokens, API calls, costs)
  * 
  * Auth: Service token only
- * Work cards wait for a receipt. Other replies stay non-blocking.
+ * A report with a `reportId` of its own, and work between Bricks, is "tracked" only once its row and its copy in the books are saved (else
+ * 503, and the bot server sends it again). A report with neither, from an older bot server, stays non-blocking.
  */
 export async function POST(request: NextRequest) {
   let workCall = false;
+  // Whether the answer waits until the report is saved
+  let saveFirst = false;
   try {
     // Require service token
     requireServiceToken(request);
@@ -44,8 +47,11 @@ export async function POST(request: NextRequest) {
       eventId: clientEventId = null,
       runId: sentRunId = null,
       replyId: sentReplyId = null,
+      reportId: sentReportId = null,
     } = body;
     workCall = typeof sentRunId === 'string' && sentRunId.startsWith('work:');
+    const reportId = readReportId(sentReportId);
+    saveFirst = workCall || reportId !== null;
 
     // A bot on Universe AI is paid for by the provider that is the Default, so that is the row the usage belongs to
     let providerId = sentProviderId;
@@ -101,8 +107,8 @@ export async function POST(request: NextRequest) {
       : null;
     // The bot server's id for the reply, the same one it asked the limits with: its place becomes this row, and the reply counts once
     const replyId = !task && !work && !image && greeting !== true ? readReplyId(sentReplyId) : null;
-    const replyKey = replyId && error !== true ? replyReportKey(botId, replyId, timestamp, tokensUsed) : null;
-    const onceKey = work?.reportKey ?? namedCall ?? replyKey;
+    // The bot server's id for this report: sent again until it is saved, it is the same row. Goal steps and work keep their own keys
+    const onceKey = work?.reportKey ?? namedCall ?? (reportId ? sentReportKey(botId, reportId) : null);
     const reportKey = onceKey ?? randomUUID();
     const saving = (async () => {
       // A model call a goal or task made is the usage of whoever's goal or task it is (the Brick may have been handed on since it began), whoever the bot server names (it may name nobody), so it is
@@ -284,11 +290,11 @@ export async function POST(request: NextRequest) {
           runId: work?.id ?? await runOfBrick(botId, row.brickRunId),
         }),
       );
-    if (work) {
-      // The card still holds its place until this returns. A replay can also repair a failed
+    if (saveFirst) {
+      // The card, or the reply's place in the limits, is still held until this returns. A replay can also repair a failed
       // meter copy from the same usage row, without adding to either count.
       const receipt = await saving;
-      if (!receipt || receipt.conflict) throw new Error('Work usage was not recorded');
+      if (!receipt || receipt.conflict) throw new Error('Usage was not recorded');
     } else {
       void saving.catch((err) => console.error('Error tracking AI usage:', err));
     }
@@ -304,8 +310,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (workCall) {
-      console.error('Could not record work usage');
+    if (saveFirst) {
+      console.error(workCall ? 'Could not record work usage' : 'Could not record usage; the bot server sends it again:', ...(workCall ? [] : [error]));
       return NextResponse.json({ error: 'Could not save usage' }, { status: 503 });
     }
     // For other errors, still return success (fire-and-forget)
