@@ -11,6 +11,8 @@ type Row = Record<string, any>;
 export const db = {
   users: [] as Row[],
   bots: [] as Row[],
+  /** user_preferences rows. */
+  preferences: [] as Row[],
   artifacts: [] as Row[],
   versions: [] as Row[],
   /** The bucket: key to text (or bytes, for media). */
@@ -19,6 +21,10 @@ export const db = {
   passes: [] as Row[],
   /** Files listed to be removed from the bucket. */
   retired: [] as Row[],
+  /** The daily record (lib/daily-publishing): one row for each thing an owner did. */
+  publications: [] as Row[],
+  /** Profile pins of published versions. */
+  pins: [] as Row[],
   /** Make the next version insert fail, to see that its file does not stay behind. */
   failNextVersionCreate: false,
   /** Make a copy inside the bucket fail when the file it copies from has this in its key. */
@@ -36,12 +42,15 @@ export const db = {
   reset() {
     this.settings.clear();
     this.users.length = 0;
+    this.preferences.length = 0;
     this.bots.length = 0;
     this.artifacts.length = 0;
     this.versions.length = 0;
     this.files.clear();
     this.passes.length = 0;
     this.retired.length = 0;
+    this.publications.length = 0;
+    this.pins.length = 0;
     this.failNextVersionCreate = false;
     this.failCopyOf = null;
     this.failRemove = false;
@@ -58,7 +67,7 @@ export function addUser(id: string, extra: Row = {}) {
   return user;
 }
 
-export function addBot(id: string, name = 'Scout') {
+export function addBot(id: string, name = 'Brick') {
   db.bots.push({ id, name });
 }
 
@@ -70,6 +79,11 @@ export const fakeFiles: ArtifactFiles = {
     const body = db.files.get(key);
     if (body === undefined) throw new Error(`no file ${key}`);
     return typeof body === 'string' ? body : Buffer.from(body).toString('utf8');
+  },
+  async etag(key) {
+    const body = db.files.get(key);
+    if (body === undefined) throw new Error(`no file ${key}`);
+    return typeof body === 'string' ? body : Buffer.from(body).toString('base64');
   },
   async read(key, range) {
     const body = db.files.get(key);
@@ -95,6 +109,7 @@ function matches(row: Row, where: Row): boolean {
     if (key === 'OR') return (expected as Row[]).some((cond) => matches(row, cond));
     if (key === 'AND') return (expected as Row[]).every((cond) => matches(row, cond));
     if (expected !== null && typeof expected === 'object' && !(expected instanceof Date)) {
+      if ('equals' in expected) return JSON.stringify(row[key]) === JSON.stringify(expected.equals);
       if ('lte' in expected) return row[key] !== null && row[key] <= expected.lte;
       if ('gt' in expected) return row[key] !== null && row[key] > expected.gt;
       if ('not' in expected) return row[key] !== expected.not;
@@ -124,7 +139,12 @@ function createVersion(data: Row) {
 }
 
 const client: Row = {
+  discoverMaker: { findMany: async () => [] },
+  userPreference: {
+    findMany: async ({ where }: Row) => db.preferences.filter((row) => where.userId.in.includes(row.userId) && row.key === where.key),
+  },
   user: {
+    findMany: async ({ where }: Row) => db.users.filter((user) => where.id.in.includes(user.id) && user.isGuest === where.isGuest),
     findFirst: async ({ where }: Row) => db.users.find((user) => where.OR.some((cond: Row) => cond.uuid === user.uuid || cond.email === user.email)) ?? null,
   },
   bot: { findUnique: async ({ where }: Row) => db.bots.find((bot) => bot.id === where.id) ?? null },
@@ -198,6 +218,7 @@ const client: Row = {
     },
   },
   artifactVersion: {
+    count: async ({ where }: Row) => db.versions.filter((v) => matches(v, where)).length,
     findUnique: async ({ where }: Row) => {
       const key = where.artifactId_number;
       return db.versions.find((v) => v.artifactId === key.artifactId && v.number === key.number) ?? null;
@@ -263,8 +284,29 @@ const client: Row = {
   },
   // The Library's own list of files whose write may not land: only the team Library writes it, and its tests use a real database
   libraryPendingFile: { createMany: async () => ({ count: 0 }), findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
-  // Holding a row is all the service asks of a query written out by hand
-  $queryRaw: async () => [],
+  dailyPublication: {
+    findUnique: async ({ where }: Row) => db.publications.find((row) => matches(row, where.userId_requestId)) ?? null,
+    findFirst: async ({ where }: Row) => db.publications.find((row) => matches(row, where)) ?? null,
+    findMany: async ({ where }: Row) => db.publications.filter((row) => matches(row, where)),
+    create: async ({ data }: Row) => {
+      const row = { id: nextId(), ...data };
+      db.publications.push(row);
+      return row;
+    },
+  },
+  dailyPublisher: { update: async () => ({}) },
+  // What a team Library already holds of a page: the artifact tests give a team nothing
+  libraryItemVersion: { findFirst: async () => null, findMany: async () => [] },
+  dailyWorkTie: { findMany: async () => [] },
+  dailyProfilePin: {
+    deleteMany: async ({ where }: Row) => {
+      const before = db.pins.length;
+      db.pins = db.pins.filter((row) => !matches(row, where)) as typeof db.pins;
+      return { count: before - db.pins.length };
+    },
+  },
+  // Holding a row is all the service asks of a query written out by hand, except the daily record, which reads the zone back
+  $queryRaw: async (sql: TemplateStringsArray) => (String(sql?.[0]).includes('daily_publishers') ? [{ timeZone: 'UTC' }] : []),
   // The advisory lock Discover takes before it moves a listing, and "no Discover setting for this artifact": nothing to move
   // (the listing rules have their own tests against a real database: __tests__/api/discover-listing-db.test.ts)
   $executeRaw: async () => 0,
@@ -274,7 +316,10 @@ const client: Row = {
     const how = db.nextSteps.shift();
     if (how === 'down') throw new Error('the database cannot be reached');
     const copyOf = (rows: Row[]) => rows.map((row) => ({ ...row }));
-    const before = { artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired) };
+    const before = {
+      artifacts: copyOf(db.artifacts), versions: copyOf(db.versions), passes: copyOf(db.passes), retired: copyOf(db.retired),
+      publications: copyOf(db.publications), pins: copyOf(db.pins),
+    };
     try {
       const result = await fn(client);
       if (how === 'undone') throw new Error('the step ran out of time as it ended');

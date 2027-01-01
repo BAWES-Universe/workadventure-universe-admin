@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { hiddenSystemOwnerId, notSystemRoom } from '@/lib/system-user';
 import { getSessionUser } from '@/lib/auth-session';
@@ -39,7 +40,7 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const templateId = searchParams.get('templateId');
 
-    const where: any = {};
+    const where: Prisma.RoomTemplateMapWhereInput = {};
     if (templateId) {
       where.templateId = templateId;
     }

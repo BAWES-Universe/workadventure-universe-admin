@@ -1271,6 +1271,86 @@ run('payments for pages, in a real database', () => {
       expect((await read('')).map((page) => page.artifactId).sort()).toEqual([first, second].sort());
       // Stopped already is what was asked for: a second Stop (a lost answer, another tab) is not an error
       expect((await stopPage(request(`/api/me/apps/pages/${one.job.id}`, { method: 'DELETE' }), params({ jobId: one.job.id }))).status).toBe(200);
+      mockUser.current = { id: omar };
+      expect((await stopPage(request(`/api/me/apps/pages/${one.job.id}`, { method: 'DELETE' }), params({ jobId: one.job.id }))).status).toBe(404);
+    });
+
+    it('keeps the hundred-row response bound across tied dates and rejects stale or foreign cursors', async () => {
+      const { id, serverId } = await connectGateway();
+      const first = await makeArtifact();
+      await job(serverId, first);
+      const original = await prisma.appPageJob.findUniqueOrThrow({ where: { artifactId: first } });
+      const ids = Array.from({ length: 201 }, () => randomUUID());
+      artifacts.push(...ids);
+      await prisma.artifact.createMany({ data: ids.map((artifactId) => ({
+        id: artifactId, ownerId: sara, makerBotId: brick, makerName: 'Brick', title: 'Shop', kind: 'app', openScope: 'link', followsLatest: true,
+      })) });
+      await prisma.appPageJob.createMany({ data: ids.map((artifactId, index) => ({
+        ...original, items: original.items ?? undefined, id: randomUUID(), artifactId, status: index < 100 ? 'active' : 'stopped', stoppedAt: index < 100 ? null : original.updatedAt,
+      })) });
+      mockUser.current = { id: sara };
+      const read = (cursor = '') => listPages(request(`/api/me/apps/pages?connectionId=${id}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`));
+      const one = await (await read()).json();
+      expect(one.pages).toHaveLength(100);
+      expect(one.nextCursor).toEqual(expect.any(String));
+      const two = await (await read(one.nextCursor)).json();
+      expect(two.pages).toHaveLength(100);
+      expect(two.nextCursor).toEqual(expect.any(String));
+      const three = await (await read(two.nextCursor)).json();
+      expect(three.pages).toHaveLength(1);
+      expect(three.nextCursor).toBeNull();
+      // A seller can open a page from a later batch directly. Its ID is not a pagination cursor.
+      const jobId = three.pages[0].id;
+      const readSale = () => salesList(request(`/api/me/apps/pages/${jobId}/sales`), params({ jobId }));
+      const sale = await readSale();
+      expect(sale.status).toBe(200);
+      expect((await sale.json()).page.id).toBe(jobId);
+      mockUser.current = { id: omar };
+      expect((await readSale()).status).toBe(404);
+      mockUser.current = { id: sara };
+      const all: { id: string; status: string }[] = [...one.pages, ...two.pages, ...three.pages];
+      expect(new Set(all.map((row) => row.id)).size).toBe(201);
+      expect(all.filter((row) => row.status === 'active')).toHaveLength(101);
+      expect((await readConnection(id, sara))?.pages).toBe(101);
+      expect((await read('not-a-cursor')).status).toBe(400);
+      mockUser.current = { id: omar };
+      expect((await read(one.nextCursor)).status).toBe(400);
+      mockUser.current = { id: sara };
+      await prisma.appPageJob.update({ where: { id: one.pages[99].id }, data: { updatedAt: new Date(original.updatedAt.getTime() + 1000) } });
+      expect((await read(one.nextCursor)).status).toBe(400);
+    });
+
+    it('counts a payment confirmed while the pages are being read as open or as paid, never a mix', async () => {
+      const { id, serverId } = await connectGateway();
+      const artifactId = await makeArtifact();
+      await job(serverId, artifactId);
+      gateway();
+      const { orderId } = await checkout(artifactId, '203.0.113.29');
+      mockUser.current = { id: sara };
+      const since = new Date(Date.now() - 60 * 60_000).toISOString();
+      const read = async () => (await (await listPages(request(`/api/me/apps/pages?connectionId=${id}&since=${since}`))).json()).pages[0];
+      // The confirmation lands after the first count of orders and before the second, from outside the read
+      const original = prisma.$transaction.bind(prisma);
+      let confirmed = false;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: unknown) => Promise<unknown>, options: object) =>
+        original(async (tx) => {
+          const groupBy = async (args: object) => {
+            const rows = await (tx.appPageOrder.groupBy as (a: object) => Promise<unknown>)(args);
+            if (!confirmed) {
+              confirmed = true;
+              await prisma.appPageOrder.update({ where: { id: orderId }, data: { status: 'paid', mode: 'live', paidAt: new Date() } });
+            }
+            return rows;
+          };
+          return work({ appPageJob: tx.appPageJob, appPageOrder: { groupBy } });
+        }, options)) as never);
+      try {
+        expect(await read()).toMatchObject({ open: 1, paid: 0, paidSince: 0 });
+        expect(confirmed).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await read()).toMatchObject({ open: 0, paid: 1, paidSince: 1 });
     });
 
     it('says when a page would refuse a checkout, and counts only what was taken through the app it is on now', async () => {

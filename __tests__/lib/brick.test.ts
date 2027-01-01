@@ -39,6 +39,8 @@ jest.mock('@/lib/db', () => {
     appSetting: { findUnique: jest.fn(async () => null) },
     // Nobody met it either (people who met a Brick keep writing to it after a visit: brick-met-db.test.ts)
     brickMet: { findUnique: jest.fn(async () => null) },
+    // Shared with nobody (lib/brick-members.ts)
+    brickMember: { findUnique: jest.fn(async () => null) },
     room: { findUnique: noRoomReads('a room') },
     aiKeyLend: { findUnique: noRoomReads('a lend') },
     ban: { findFirst: noRoomReads('a ban') },
@@ -131,7 +133,7 @@ describe('making a Brick', () => {
     expect(state.created[0]).toMatchObject({
       aiProviderRef: UNIVERSE_AI_REF,
       behaviorType: 'idle',
-      behaviorConfig: { showToolCalls: true },
+      behaviorConfig: { showToolCalls: true, answerLength: 'match' },
       description: 'Helps Sara',
       characterTextureId: 'woka-1',
       chatInstructions: 'Be brief.',

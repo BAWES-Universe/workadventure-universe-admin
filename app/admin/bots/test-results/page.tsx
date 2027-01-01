@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import type { BotsTestResult } from '@prisma/client';
 import { useRouter } from 'next/navigation';
 import AuthLink from '@/app/admin/auth-link';
 import {
@@ -21,7 +22,7 @@ interface TestResult {
   testId: string;
   botId: string | null;
   testSuite: string | null;
-  results: any;
+  results: BotsTestResult['results'];
   passed: boolean;
   createdAt: Date;
 }

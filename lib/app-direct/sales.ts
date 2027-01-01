@@ -243,7 +243,7 @@ async function numberSales(ownerId: string): Promise<void> {
 
 /** One page's sales, for its owner alone; null when it is not theirs. */
 export async function pageSales(ownerId: string, jobId: string, ask: SalesAsk = {}): Promise<Sales | null> {
-  const [page] = await listPageJobs(ownerId, undefined, undefined, jobId);
+  const page = (await listPageJobs(ownerId, undefined, undefined, undefined, jobId))?.pages[0];
   if (!page) return null;
   await numberSales(ownerId);
   const words = ask.q?.trim().slice(0, BUYER_NAME_CHARS);
