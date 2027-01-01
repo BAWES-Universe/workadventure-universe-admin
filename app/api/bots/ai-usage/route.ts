@@ -18,7 +18,8 @@ import { lockReplies, readReplyId, readReportId, sentReportKey } from '@/lib/rep
  * 
  * Auth: Service token only
  * A report with a `reportId` of its own, and work between Bricks, is "tracked" only once its row and its copy in the books are saved (else
- * 503, and the bot server sends it again). A report with neither, from an older bot server, stays non-blocking.
+ * 503, and the bot server sends it again). With a `reportId`, a look-up that failed is a report that failed too: nothing is written down as a
+ * guess when the same report can come again. A report with neither, from an older bot server, stays non-blocking.
  */
 export async function POST(request: NextRequest) {
   let workCall = false;
@@ -93,6 +94,7 @@ export async function POST(request: NextRequest) {
     // Who talked, matched to their Orbit account so the bot page can name them (#491); a guest is only counted
     const talked = !work && typeof talkedUserId === 'string' && talkedUserId ? talkedUserId.slice(0, 255) : null;
     const named = work ? { personId: work.ownerId, guest: false } : await resolveUsagePerson(talked, isGuest);
+    if (reportId && 'lookupFailed' in named && named.lookupFailed) throw new Error('Could not tell who this was for');
     // A look Universe AI's vision took at an image for this bot (game: the describe call): that person's Universe AI use, never a reply.
     // A bot server also marks it a greeting, so an Orbit from before this still keeps it out of every reply count; this one stores what it is
     const image = imageRead === true;
@@ -110,6 +112,7 @@ export async function POST(request: NextRequest) {
     // The bot server's id for this report: sent again until it is saved, it is the same row. Goal steps and work keep their own keys
     const onceKey = work?.reportKey ?? namedCall ?? (reportId ? sentReportKey(botId, reportId) : null);
     const reportKey = onceKey ?? randomUUID();
+    let runUnread = false;
     const saving = (async () => {
       // A model call a goal or task made is the usage of whoever's goal or task it is (the Brick may have been handed on since it began), whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
@@ -126,6 +129,7 @@ export async function POST(request: NextRequest) {
           const ownerId = run?.item.ownerId ?? (await prisma.bot.findUnique({ where: { id: botId }, select: { ownerId: true } }))?.ownerId;
           if (ownerId) person = { personId: ownerId, guest: false };
         } catch (err) {
+          if (reportId) throw err;
           console.error('Error looking up whose Brick made a task call:', err);
         }
       }
@@ -251,6 +255,8 @@ export async function POST(request: NextRequest) {
           try {
             return await write(prisma as unknown as Prisma.TransactionClient);
           } catch (err) {
+            // The row alone would lose when the reply was asked and whether it was counted already. One that comes again is not written so
+            if (reportId) throw err;
             console.error('Could not write a reply row with when it was asked, writing the row alone:', err);
           }
         }
@@ -263,6 +269,7 @@ export async function POST(request: NextRequest) {
       }
     })()
       // The meter's books (game #1998) copy the call from the row that was just counted.
+      // (`runUnread`: the run a call was for could not be checked, so its line has no run yet. The same report again adds it)
       .then(async (row) =>
         recordModelCall({
           usageRowId: row.id,
@@ -287,14 +294,14 @@ export async function POST(request: NextRequest) {
           occurredAt: row.timestamp,
           // The run the call was made for, in the books only when it is one of this Brick's own (the bot server's word is checked, never trusted)
           runKey: row.brickRunId,
-          runId: work?.id ?? await runOfBrick(botId, row.brickRunId),
+          runId: work?.id ?? await runOfBrick(botId, row.brickRunId, () => (runUnread = true)),
         }),
       );
     if (saveFirst) {
       // The card, or the reply's place in the limits, is still held until this returns. A replay can also repair a failed
       // meter copy from the same usage row, without adding to either count.
       const receipt = await saving;
-      if (!receipt || receipt.conflict) throw new Error('Usage was not recorded');
+      if (!receipt || receipt.conflict || runUnread) throw new Error('Usage was not recorded');
     } else {
       void saving.catch((err) => console.error('Error tracking AI usage:', err));
     }

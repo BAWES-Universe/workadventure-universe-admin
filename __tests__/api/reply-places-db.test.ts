@@ -395,6 +395,51 @@ run('a reply holds its place while it is being made', () => {
       expect(await counted(who)).toBe(1);
     });
 
+    const savedFor = (who: Person) => prisma.botsAiUsage.findMany({ where: { botId: who.brickId }, orderBy: { id: 'asc' }, select: { talkedPersonId: true, countedAt: true, again: true } });
+
+    it('waits to be sent again when who talked could not be looked up, and is then saved under them', async () => {
+      const who = await person('rpnowho');
+      const sent = { replyId: '$nowho', reportId: randomUUID() };
+      expect(await allowed(who, '$nowho')).toBe(true);
+      const down = [jest.spyOn(prisma.user, 'findUnique').mockRejectedValueOnce(new Error('away') as never), quietly()];
+      const answer = await answerOf(send(who, sent));
+      down.forEach((one) => one.mockRestore());
+      expect(answer).toEqual({ status: 503, said: undefined });
+      expect(await rowsOf(who)).toHaveLength(0);
+      expect(await livePlacesOf(who)).toBe(1);
+
+      expect(await answerOf(send(who, sent))).toEqual(TRACKED);
+      expect(await savedFor(who)).toEqual([{ talkedPersonId: who.id, countedAt: at(2 * MIN), again: false }]);
+      expect(await booksOf(who)).toBe(1);
+      expect(await counted(who)).toBe(1);
+    });
+
+    it('waits to be sent again, and never writes the bare row, when a reply could not be written with when it was asked', async () => {
+      const who = await person('rpnobare');
+      expect(await allowed(who, '$bare')).toBe(true);
+      expect(await answerOf(send(who, { replyId: '$bare', reportId: randomUUID() }))).toEqual(TRACKED);
+      // A second call of the same reply, with the place unreadable just when it is written
+      const second = { replyId: '$bare', reportId: randomUUID(), tokensUsed: 20 };
+      const read = prisma.replyPlace.findUnique.bind(prisma.replyPlace);
+      const down = [
+        jest.spyOn(prisma, '$transaction').mockRejectedValue(new Error('busy') as never),
+        jest.spyOn(prisma.replyPlace, 'findUnique').mockImplementationOnce(read as never).mockRejectedValue(new Error('away') as never),
+        quietly(),
+      ];
+      const answer = await answerOf(send(who, second));
+      down.forEach((one) => one.mockRestore());
+      expect(answer).toEqual({ status: 503, said: undefined });
+      expect(await rowsOf(who)).toHaveLength(1);
+
+      expect(await answerOf(send(who, second))).toEqual(TRACKED);
+      expect(await savedFor(who)).toEqual([
+        { talkedPersonId: who.id, countedAt: at(2 * MIN), again: false },
+        { talkedPersonId: who.id, countedAt: at(2 * MIN), again: true },
+      ]);
+      expect(await booksOf(who)).toBe(2);
+      expect(await counted(who)).toBe(1);
+    });
+
     it('answers as before for a bot server that sends no id', async () => {
       const who = await person('rpnoid');
       const down = [
@@ -458,6 +503,39 @@ run('a reply holds its place while it is being made', () => {
     let call = 0;
     const step = (who: Person, runId: string, when: Date) => report(who, { channel: 'task', runId, eventId: `$step-${(call += 1)}`, timestamp: when.toISOString() });
     const done = (work: { runId: string; attempt: number }, when: Date) => finishRun(work.runId, { attempt: work.attempt, state: 'done', outcome: 'quiet' }, when);
+
+    const linesOf = async (who: Person) => {
+      const rows = await prisma.botsAiUsage.findMany({ where: { botId: who.brickId }, select: { id: true, talkedPersonId: true } });
+      const lines = await prisma.meterEvent.findMany({ where: { sourceRef: { in: rows.map((row) => `bots_ai_usage:${row.id}`) } }, select: { detail: true } });
+      return { rows: rows.map((row) => row.talkedPersonId), runs: lines.map((line) => (line.detail as { runId?: string }).runId) };
+    };
+
+    it.each([
+      ['whose goal or task it was', 0],
+      ['which run it was for', 1],
+    ])('waits to be sent again when %s could not be looked up', async (_what, readsBefore) => {
+      const who = await person(`rpnorun${readsBefore}`);
+      const other = await person(`rpnorunother${readsBefore}`);
+      const item = await watch(who, 'Price');
+      const [look] = (await claim(at(HOUR), item)).runs;
+      const reportId = randomUUID();
+      const read = prisma.brickItemRun.findFirst.bind(prisma.brickItemRun);
+      const spy = jest.spyOn(prisma.brickItemRun, 'findFirst');
+      for (let index = 0; index < readsBefore; index += 1) spy.mockImplementationOnce(read as never);
+      spy.mockRejectedValueOnce(new Error('away') as never);
+      const quiet = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const body = { channel: 'task', runId: look.runId, eventId: `$again-${readsBefore}`, reportId, userId: other.uuid, timestamp: at(HOUR + MIN).toISOString() };
+      const answer = await send(who, body);
+      spy.mockRestore();
+      expect(answer.status).toBe(503);
+      // Nothing is written under the wrong name; a run that could not be checked may leave its row, never one without its person
+      expect((await linesOf(who)).rows).toEqual(readsBefore ? [who.id] : []);
+
+      expect((await send(who, body)).status).toBe(200);
+      quiet.mockRestore();
+      expect(await linesOf(who)).toEqual({ rows: [who.id], runs: [look.runId] });
+      expect(await counted(who)).toBe(1);
+    });
 
     it('lets a person’s own message go first when the look has not begun, and then holds the look without saying anything twice', async () => {
       const who = await person('rpfirst');
