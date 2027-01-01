@@ -24,6 +24,7 @@ model User {
   // Relations
   ownedUniverses    Universe[]        @relation("UniverseOwner")
   passedUniverses   Universe[]        @relation("UniversePreviousOwner")
+  addedEmojis       UniverseEmoji[]   @relation("UniverseEmojiAddedBy")
   worldMemberships  WorldMember[]
   bans              Ban[]             @relation("BannedUser")
   bannedBy          Ban[]             @relation("BannedBy")
@@ -294,7 +295,31 @@ model Artifact {
   @@map("artifacts")
 }
 
+model PreviewJob {
+  target String
+  kind String
+  method Int
+  owner String
+  state String @default("waiting")
+  tries Int @default(0)
+  notBefore DateTime @default(now()) @map("not_before")
+  priority Int @default(1)
+  lease String?
+  leaseUntil DateTime? @map("lease_until")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([target, kind, method])
+  @@index([kind, state, priority, createdAt])
+  @@map("preview_jobs")
+}
+
 model ArtifactVersion {
+  line         String?
+  lineEdited   Boolean @default(false) @map("line_edited")
+  play         Json @default("[]")
+  pictures     Json @default("{}")
+  choice       String @default("auto")
+  blank        Boolean @default(false)
   id           String   @id @default(uuid())
   artifactId   String   @map("artifact_id")
   number       Int
@@ -419,6 +444,8 @@ model LibraryItem {
 // One version of a team copy: its own files in the bucket, at addresses that are never handed out (Orbit serves them for a
 // member, lib/library-service.ts), so a member who is removed cannot keep opening an old link.
 model LibraryItemVersion {
+  pictures      Json @default("{}")
+  line          String?
   id            String   @id @default(uuid())
   itemId        String   @map("item_id")
   number        Int
@@ -599,6 +626,7 @@ model Universe {
   libraryItems  LibraryItem[]
   libraryShelves LibraryShelf[]
   ownershipOffer OwnershipOffer?
+  emojis        UniverseEmoji[]
 
   brickTeams BrickTeam[]
   @@map("universes")
@@ -743,6 +771,28 @@ model WorldMember {
   @@index([worldId])
   @@index([userId])
   @@map("world_members")
+}
+
+// A universe's own emojis. Members add them (the ADD_EMOJIS permission); guests use them too. The picture is re-encoded
+// by Orbit before it is stored, in the bucket artifacts live in. When a row goes (removed, or with its universe) the
+// database lists its file in artifact_retired_files, and the sweep takes it out of the bucket. lib/emoji-service.ts
+// keeps every rule.
+model UniverseEmoji {
+  id         String   @id @default(uuid())
+  universeId String   @map("universe_id")
+  name       String   @db.VarChar(32)
+  animated   Boolean  @default(false)
+  fileKey    String   @map("file_key") @db.VarChar(255)
+  sizeBytes  Int      @map("size_bytes")
+  addedById  String?  @map("added_by_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  universe Universe @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation("UniverseEmojiAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@unique([universeId, name])
+  @@index([addedById])
+  @@map("universe_emojis")
 }
 
 // Roles (#314). One list per universe, Discord style. Each role's permissions are one number, its bits fixed in
@@ -3455,6 +3505,8 @@ model BotFile {
   url       String?   @db.VarChar(2048)
   // The stored file is known to be theirs: the bot server uploaded it, or the uploader's receipt names the sender
   uploadProven Boolean @default(false) @map("upload_proven")
+  // Encrypted chat files and their copies stay on-device for previews.
+  fromEncryptedChat Boolean @default(false) @map("from_encrypted_chat")
   // One line about it, for the bot's notes and for search
   line      String?   @db.VarChar(300)
   // For a file a bot made: the tool it used and what it asked that tool for, so it can make one like it again
@@ -3490,6 +3542,7 @@ model BotFile {
   @@index([botId, personRef])
   @@index([expiresAt])
   @@index([fileId])
+  @@index([ownerId])
   @@map("bot_files")
 }
 
@@ -5851,7 +5904,7 @@ model BrickDevice {
   id                 String    @id @default(uuid())
   ownerId            String    @map("owner_id")
   // The device's own public key (SPKI DER, base64url). Its private half never leaves the device
-  publicKey          String    @unique @map("public_key") @db.VarChar(200)
+  publicKey          String    @unique @map("public_key") @db.VarChar(600)
   algorithm          String    @db.VarChar(16)
   // Given by the owner; a name the device gives itself is never shown
   name               String    @db.VarChar(40)
@@ -5901,7 +5954,7 @@ model BrickDevicePairing {
   codeDigest       String   @map("code_digest") @db.VarChar(64)
   deviceCodeDigest String   @unique @map("device_code_digest") @db.VarChar(64)
   // One open pairing per device key
-  publicKey        String   @unique @map("public_key") @db.VarChar(200)
+  publicKey        String   @unique @map("public_key") @db.VarChar(600)
   algorithm        String   @db.VarChar(16)
   model            String   @db.VarChar(80)
   firmwareVersion  String   @map("firmware_version") @db.VarChar(32)
@@ -5988,7 +6041,7 @@ model BrickDeviceEvent {
 // A number a device signs to prove it holds its key now: used once, two minutes.
 model BrickDeviceChallenge {
   digest    String   @id @db.VarChar(64)
-  publicKey String   @map("public_key") @db.VarChar(200)
+  publicKey String   @map("public_key") @db.VarChar(600)
   expiresAt DateTime @map("expires_at")
 
   @@index([expiresAt])

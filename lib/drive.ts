@@ -25,7 +25,7 @@ export const FOUND_MAX = 50;
 export type DriveStore = { bucket: string; fileId: string } | { url: string };
 
 export type DriveItem =
-  | { type: 'file'; id: string; botId: string; name: string; kind: string; sizeBytes: number | null; at: string; from: 'you' | 'brick'; store: DriveStore }
+  | { type: 'file'; id: string; botId: string; name: string; kind: string; sizeBytes: number | null; at: string; from: 'you' | 'brick'; fromEncryptedChat: boolean; store: DriveStore }
   | { type: 'page'; id: string; botId: string; name: string; at: string }
   | { type: 'folder'; botId: string; name: string; files: number; at: string };
 
@@ -62,7 +62,7 @@ async function liveFileWhere(userId: string, botIds: string[], now: Date): Promi
 async function filesNewest(where: Prisma.BotFileWhereInput, take: number): Promise<DriveItem[]> {
   const rows = await prisma.botFile.findMany({
     where,
-    select: { id: true, botId: true, name: true, kind: true, sizeBytes: true, source: true, bucket: true, fileId: true, url: true, createdAt: true },
+    select: { id: true, botId: true, name: true, fromEncryptedChat: true, kind: true, sizeBytes: true, source: true, bucket: true, fileId: true, url: true, createdAt: true },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take,
   });
@@ -75,6 +75,7 @@ async function filesNewest(where: Prisma.BotFileWhereInput, take: number): Promi
     sizeBytes: row.sizeBytes,
     at: row.createdAt.toISOString(),
     from: row.source === 'person' ? 'you' : 'brick',
+    fromEncryptedChat: row.fromEncryptedChat,
     store: row.bucket && row.fileId ? { bucket: row.bucket, fileId: row.fileId } : { url: row.url as string },
   }));
 }
@@ -166,7 +167,7 @@ const copiesOf = (userId: string, since: Date | null) => Prisma.sql`
       -- Only on their own Bricks: what they sent someone else's Brick is not theirs to tidy
       AND bot_id IN (SELECT id FROM bots WHERE owner_id = ${userId} AND room_id IS NULL AND deleted_at IS NULL)
       AND (${since}::timestamp IS NULL OR created_at >= ${since}::timestamp)
-    WINDOW same AS (PARTITION BY bot_id, sha256, source ORDER BY created_at DESC, id DESC)
+    WINDOW same AS (PARTITION BY bot_id, sha256, source, from_encrypted_chat ORDER BY created_at DESC, id DESC)
   ) f
   WHERE f.place > 1
     AND (f.seen_by <@ f.keep_seen
@@ -254,12 +255,18 @@ async function lookAtComputers(userId: string): Promise<{ found: Leftovers; read
   });
   const names = new Map(bricks.map((brick) => [brick.id, brick.name]));
   const found: Leftovers = { bytes: 0, looking: false, bricks: [] };
-  for (const { botId } of computers) {
-    // One saved copy that cannot be read hides only its own leftovers, never the rest of what can be cleared
-    const read = await readCopy(botId, LOOK_MS, userId).catch((error) => {
-      Sentry.captureException(error, { tags: { area: 'drive', step: 'leftovers' } });
-      return null;
-    });
+  // Looked at all together: one after another, every copy still being read held the whole answer LOOK_MS longer
+  const looked = await Promise.all(
+    computers.map(async ({ botId }) => ({
+      botId,
+      // One saved copy that cannot be read hides only its own leftovers, never the rest of what can be cleared
+      read: await readCopy(botId, LOOK_MS, userId).catch((error) => {
+        Sentry.captureException(error, { tags: { area: 'drive', step: 'leftovers' } });
+        return null;
+      }),
+    })),
+  );
+  for (const { botId, read } of looked) {
     if (!read) continue;
     if (read.state === 'preparing') {
       found.looking = true;

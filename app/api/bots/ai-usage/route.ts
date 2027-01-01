@@ -5,9 +5,9 @@ import { requireServiceToken } from '@/lib/service-tokens';
 import { UNIVERSE_AI_REF, resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { readUsagePriceFacts } from '@/lib/ai-usage-cost';
 import { readUsageChannel, resolveUsagePerson } from '@/lib/usage-person';
-import { recordModelCall } from '@/lib/meter';
+import { recordModelCall, runCallEventId } from '@/lib/meter';
 import { runOfBrick } from '@/lib/brick-items';
-import { workUsage } from '@/lib/brick-work-usage';
+import { taskReportKey, workUsage } from '@/lib/brick-work-usage';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
 
 /**
@@ -91,9 +91,16 @@ export async function POST(request: NextRequest) {
     // The check of a message sent mid-reply: its cost on the bot's key, never anyone's reply, so it is kept like a greeting (no limit counts one)
     const check = midReplyCheck === true && !image;
 
-    // This report's own id, made here and never taken from the request: every write of this report carries it, so a write that meets the row an
-    // earlier write of the same report left (its commit went through and only the answer was lost) is told so by the database, exactly
-    const reportKey = work?.reportKey ?? randomUUID();
+    // This report's own id, made here: every write of this report carries it, so a write that meets the row an earlier write of the same report
+    // left (its commit went through and only the answer was lost) is told so by the database, exactly
+    // A goal or task call the bot server names (its run and which call of it) has the same key every time it is reported, as it has one
+    // event in the books: a report sent twice is one row and one reply used
+    const namedCall = task && !work && !image && greeting !== true && typeof sentRunId === 'string' && sentRunId
+      && typeof clientEventId === 'string' && clientEventId
+      ? taskReportKey(botId, sentRunId.slice(0, 36), clientEventId.slice(0, 200))
+      : null;
+    const onceKey = work?.reportKey ?? namedCall;
+    const reportKey = onceKey ?? randomUUID();
     const saving = (async () => {
       // A model call a goal or task made is the usage of whoever's goal or task it is (the Brick may have been handed on since it began), whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
@@ -138,8 +145,34 @@ export async function POST(request: NextRequest) {
         brickRunId: work?.id ?? (typeof sentRunId === 'string' && sentRunId ? sentRunId.slice(0, 36) : null),
         reportKey,
       };
-      const insert = async (db: Pick<typeof prisma, 'botsAiUsage'>) => {
-        if (!work) return db.botsAiUsage.create({ data });
+      // A named call may have been taken by an Orbit from before it had a key of its own, which wrote its row under a random one.
+      // The books know the call by its bot, run and call id. A row the books never got has only the report's figures, which a
+      // report sent again repeats; a row the books hold under another call is that call's, not this one's
+      const firstTaken = async (db: Pick<typeof prisma, 'botsAiUsage' | 'meterEvent'>) => {
+        const eventId = runCallEventId(botId, data.brickRunId!, (clientEventId as string).slice(0, 200));
+        const event = await db.meterEvent.findUnique({ where: { eventId }, select: { sourceRef: true } });
+        const rowId = event?.sourceRef?.match(/^bots_ai_usage:(\d+)$/)?.[1];
+        if (rowId) return db.botsAiUsage.findUnique({ where: { id: Number(rowId) } });
+        if (!timestamp) return null;
+        const alike = await db.botsAiUsage.findMany({
+          where: {
+            botId, channel: 'task', brickRunId: data.brickRunId, timestamp: data.timestamp,
+            tokensUsed: data.tokensUsed, latency: data.latency,
+            inputTokens: facts?.inputTokens ?? null, outputTokens: facts?.outputTokens ?? null, costMicros: facts?.costMicros ?? null,
+          },
+        });
+        for (const row of alike) {
+          if (row.reportKey?.startsWith('t-') || row.reportKey?.startsWith('w')) continue;
+          if (!(await db.meterEvent.findFirst({ where: { sourceRef: `bots_ai_usage:${row.id}` }, select: { id: true } }))) return row;
+        }
+        return null;
+      };
+      const insert = async (db: Pick<typeof prisma, 'botsAiUsage' | 'meterEvent'>) => {
+        if (!onceKey) return db.botsAiUsage.create({ data });
+        if (namedCall) {
+          const first = await firstTaken(db);
+          if (first) return first;
+        }
         // ON CONFLICT avoids aborting the transaction if the same report arrived concurrently.
         // Read back the original figures so a replay always copies that same row to the meter.
         await db.botsAiUsage.createMany({ data: [data], skipDuplicates: true });

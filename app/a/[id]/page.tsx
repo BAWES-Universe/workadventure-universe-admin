@@ -7,7 +7,7 @@ export const runtime = 'nodejs';
 
 /**
  * /a/:id — the page "Anyone with the link" opens (Orbit #650, #711). No sign-in: the latest version filling the window,
- * view only, and a small floating "Made with Universe" pill. Not shared by link, run out, deleted or never there: "This
+ * view only, and the one small floating "Made with Universe" button (components/shared-page-button). Not shared by link, run out, deleted or never there: "This
  * link is not available". A query such as ?v= changes nothing here (a Discover card names its version in the path, see /a/:id/v/:version).
  */
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
