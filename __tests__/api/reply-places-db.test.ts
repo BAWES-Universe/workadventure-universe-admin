@@ -88,6 +88,21 @@ run('a reply holds its place while it is being made', () => {
     expect(await livePlacesOf(who)).toBe(1);
   });
 
+  it('says a reply may wait when only replies being made are in the way, and writes nothing down', async () => {
+    const who = await person('rpwait');
+    await used(who, 29);
+    const ranOut = () => prisma.botReplyLimitHit.count({ where: { botId: who.brickId } });
+    expect(await allowed(who, '$first')).toBe(true);
+    expect(await ask(who, '$second')).toMatchObject({ allowed: false, limit: 'universe-ai', resetsAt: at(5 * HOUR).toISOString(), waiting: true });
+    expect(await ranOut()).toBe(0);
+    // The first one finishes: now it is used up, with nothing to wait for
+    await report(who, { replyId: '$first' });
+    const after = await ask(who, '$second');
+    expect(after).toMatchObject({ allowed: false, limit: 'universe-ai' });
+    expect(after).not.toHaveProperty('waiting');
+    expect(await ranOut()).toBe(1);
+  });
+
   it('gives the last place of what a Brick’s guests share to one of them', async () => {
     const owner = await person('rpguests');
     const guest = (index: number) => ({ userId: `guest-${tag}-${index}`, isGuest: true, source: 'universe-ai' as const });

@@ -54,7 +54,8 @@ export type Asker = 'guest' | 'member' | 'maker';
 
 export type ReplyAllowance =
   | { allowed: true }
-  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean; ownKey?: boolean };
+  // `waiting`: only replies still being made are in the way, so asking again shortly may find room
+  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean; ownKey?: boolean; waiting?: true };
 
 /** Where the reply would run, as the bot's AI credentials said: anything but the maker's own key is Universe AI. */
 export type ReplySource = 'universe-ai' | 'provider' | 'own-key';
@@ -237,8 +238,9 @@ export async function checkReplyAllowance(
   if (replyId && !collect) {
     const full = await holdPlace({ botId: bot.id, replyId, personKey, guest, source, checks }, now);
     if (full) {
-      await turnedAway(full.check, full.resetsAt);
-      return { allowed: false, limit: full.check.kind, resetsAt: full.resetsAt.toISOString(), ...asker };
+      // Someone who may still get this reply has not run out, so nothing is written down
+      if (!full.waiting) await turnedAway(full.check, full.resetsAt);
+      return { allowed: false, limit: full.check.kind, resetsAt: full.resetsAt.toISOString(), ...asker, ...(full.waiting ? { waiting: true as const } : {}) };
     }
     if (source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
     return { allowed: true };
@@ -269,7 +271,7 @@ export async function checkReplyAllowance(
 async function holdPlace(
   reply: { botId: string; replyId: string; personKey: string; guest: boolean; source: ReplySource; checks: Check[] },
   now: Date,
-): Promise<{ check: Check; resetsAt: Date } | null> {
+): Promise<{ check: Check; resetsAt: Date; waiting?: true } | null> {
   const { botId, replyId, personKey, guest, source, checks } = reply;
   // Nothing limits this reply (their own key on a Brick with no number of its own, or no limit at all): it needs no place
   if (checks.length === 0) return null;
@@ -287,14 +289,18 @@ async function holdPlace(
     // A note's reply was asked for when the note was reserved
     const note = await tx.voiceNoteTurn.findFirst({ where: { scope: 'bot', botId, clientTurnId: replyId, personKey, released: false }, select: { createdAt: true } });
     const askedAt = note && note.createdAt.getTime() > now.getTime() - ON_THE_WAY_MS ? note.createdAt : now;
+    let onlyOnTheWay: { check: Check; resetsAt: Date; waiting: true } | null = null;
     for (const check of checks) {
       const since = await windowStart(check.key, check.hours, now, tx);
       const usage = check.where(since);
       // What is on its way is read first, then what is used: one finished in between is counted twice at worst, never missed
       const onTheWay = (await notesOnTheWay(tx, { pending: check.pending, usage }, now, since, name)) + (await placesOnTheWay(tx, check.pending, since, now, name));
       const used = await tx.botsAiUsage.count({ where: usage });
-      if (used + onTheWay >= check.limit) return { check, resetsAt: new Date(since.getTime() + check.hours * HOUR) };
+      const resetsAt = new Date(since.getTime() + check.hours * HOUR);
+      if (used >= check.limit) return { check, resetsAt };
+      if (used + onTheWay >= check.limit) onlyOnTheWay ??= { check, resetsAt, waiting: true };
     }
+    if (onlyOnTheWay) return onlyOnTheWay;
     const held = { personKey, guest, source, askedAt, renewedAt: now, endedAt: null };
     await tx.replyPlace.upsert({ where: { botId_replyId: name }, create: { ...name, ...held }, update: held });
     return null;
