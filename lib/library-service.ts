@@ -718,6 +718,9 @@ export async function updateTeamCopy(
       // The limit as it is now, not as it was before the upload: an administrator may have lowered it in between (read on this
       // transaction's own connection, never through the pool while the Library's lock is held)
       checkVersionRoom(item.latestVersion, (await getServerLimits(tx)).artifacts.versions);
+      // Held until this write lands: a newer publish, or a change to who sees it, waits for it. Otherwise one could come in
+      // between the look below and the write, and this older version would take the place (or the last version slot) of that one
+      if (options.whilePublished || options.stillShared) await tx.$queryRaw`SELECT 1 FROM "artifacts" WHERE "id" = ${source.id} FOR SHARE`;
       if (options.whilePublished) {
         const published = await tx.artifact.findUnique({ where: { id: source.id }, select: { publishedVersion: true } });
         if (published?.publishedVersion !== row.number) throw new ArtifactError('superseded', 409, 'Another version was published meanwhile.');

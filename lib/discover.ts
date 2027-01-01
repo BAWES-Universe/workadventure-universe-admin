@@ -1193,7 +1193,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         assertShelfFits(asked, ref.kind);
         if (asked.retiredAt) autoShelf = null;
       }
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
+      // A later answer that keeps it listed (another shelf, say) keeps the time it went on Discover
+      const listedAt = listing.state === 'on_discover' ? listing.listedAt ?? now : now;
+      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt } });
       // The second category is an extra: one that is gone, retired or does not fit is left out, never a reason to refuse the pass
       let autoSecond = outcome.secondId ?? null;
       if (autoSecond) {
