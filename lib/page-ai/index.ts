@@ -7,6 +7,7 @@ import { findUserByIdentifier } from '@/lib/user-identifier';
 import { getServerLimits, keyReplyLimits, maxReplyTokensSchema } from '@/lib/bot-limits';
 import { resolveUniverseAiProvider } from '@/lib/universe-ai';
 import { PAGE_CHANNEL, universeAiAllowance, universeAiLeft, universeAiRoom } from '@/lib/reply-limits';
+import { keyVersionOf } from '@/lib/ai-key-refusals';
 import { checkAfterRefusal, recheckIfDue, recordReply } from '@/lib/ai-key-health';
 import { isTypedEndpoint, kindInfo } from '@/lib/ai-key-kinds';
 import { recordModelCall } from '@/lib/meter';
@@ -407,12 +408,15 @@ export async function runPageAi(input: UseInput, now: Date = new Date()): Promis
   const answer = await askModel(provider, { ...promptFor(serving, values), maxTokens }, reply.wait * 1000);
   const status = answer.ok ? undefined : answer.status;
   if (onOwnKey && (answer.ok || (status !== undefined && KEY_FAULTS.includes(status)))) {
-    const report = recordReply(provider.providerId, answer.ok ? { ok: true } : { ok: false, status }).catch(() => undefined);
+    const report = recordReply(provider.providerId, answer.ok ? { ok: true } : { ok: false, status }, undefined, undefined, undefined, {
+      sentModel: answer.ok ? answer.answeredModel : provider.model ?? undefined,
+      keyVersion: keyVersionOf(provider),
+    }).catch(() => undefined);
     // Not waited for on a 402: recording it may ask the provider about the key first, and this use has failed either way
     if (status !== 402) await report;
   } else if (onOwnKey && status !== undefined && CHECK_KEY_ON.includes(status)) {
     // Not waited for: this use has failed either way
-    void checkAfterRefusal(provider.providerId, now).catch((error) => console.error('[PageAi] Could not check the key:', error instanceof Error ? error.message : 'unknown'));
+    void checkAfterRefusal(provider.providerId, now, provider.model ?? undefined, keyVersionOf(provider)).catch((error) => console.error('[PageAi] Could not check the key:', error instanceof Error ? error.message : 'unknown'));
   }
   // Whatever was sent is a use, unless the provider clearly refused it
   if (!answer.ok && (!answer.sent || (status !== undefined && REFUSED_UNBILLED.includes(status)))) {

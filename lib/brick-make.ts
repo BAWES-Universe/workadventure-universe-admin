@@ -42,7 +42,7 @@ export const newBrickSchema = z
     /** Its one line on the Bricks page ("Keeps the family recipes"). */
     description: z.string().trim().max(200, 'description must be at most 200 characters').nullish(),
     /** What it is told to be like and to do. */
-    chatInstructions: z.string().nullish(),
+    chatInstructions: z.string().max(4000, 'chatInstructions must be at most 4000 characters').nullish(),
     /** Its look: a Brick look or a WOKA the game offers. None: the next Brick colour its owner has not used. */
     characterTextureId: z.string().trim().min(1).max(100, 'characterTextureId must be at most 100 characters').nullish(),
     /** The first line of its chat while nothing is written there. None: the game's own. */

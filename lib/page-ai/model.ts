@@ -12,7 +12,7 @@ import { checkPublicHttpsUrl, safeRequest } from '@/lib/ai-key-fetch';
 type Spent = { tokens: number; input: number | null; output: number | null };
 
 export type ModelAnswer =
-  | ({ ok: true; text: string } & Spent)
+  | ({ ok: true; text: string; answeredModel?: string } & Spent)
   /** `sent`: the request went out, so the provider may bill it. `status` is the provider's, `spent` what a failed answer says it used, `cut` that it stopped at a length limit. */
   | { ok: false; sent: boolean; status?: number; spent?: Spent; cut?: boolean };
 
@@ -40,6 +40,8 @@ export function chatRequestOf(provider: ModelProvider, info: AiKeyKindInfo | nul
   const fallback = anthropic ? 'https://api.anthropic.com/v1' : provider.type === 'openai' ? 'https://api.openai.com/v1' : null;
   const saved = provider.endpoint || info?.base || fallback;
   if (!saved) return null;
+  // The same transport rule applies to an address configured by the owner or by an admin.
+  if (!URL.canParse(saved) || new URL(saved).protocol !== 'https:') return null;
   const base = trimSlashes(saved);
   if (anthropic) {
     return {
@@ -79,8 +81,8 @@ function spentIn(format: 'openai' | 'anthropic', raw: string): Spent | undefined
 }
 
 /** The words and the token counts of an answer; `cut` when the model stopped at a length limit. Null when it is no answer at all. */
-export function readAnswer(format: 'openai' | 'anthropic', raw: string): ({ text: string; cut: boolean } & Spent) | null {
-  let data: { content?: { type?: unknown; text?: unknown }[]; choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; stop_reason?: unknown; usage?: Usage } | null;
+export function readAnswer(format: 'openai' | 'anthropic', raw: string): ({ text: string; cut: boolean; answeredModel?: string } & Spent) | null {
+  let data: { model?: unknown; content?: { type?: unknown; text?: unknown }[]; choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; stop_reason?: unknown; usage?: Usage } | null;
   try {
     data = JSON.parse(raw);
   } catch {
@@ -99,7 +101,8 @@ export function readAnswer(format: 'openai' | 'anthropic', raw: string): ({ text
   // A model that writes its thinking into the answer: only what comes after it is the answer
   const said = typeof text === 'string' ? text.replace(/<think>[\s\S]*?<\/think>/g, '').trim() : '';
   if (!said && !cut) return null;
-  return { text: said, cut, ...spentOf(format, data?.usage) };
+  const answeredModel = typeof data?.model === 'string' ? data.model.trim() : '';
+  return { text: said, cut, ...(answeredModel ? { answeredModel } : {}), ...spentOf(format, data?.usage) };
 }
 
 export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number): Promise<ModelAnswer> {
@@ -145,7 +148,7 @@ export async function askModel(provider: ModelProvider, ask: Ask, waitMs: number
   if (status < 200 || status >= 300) return { ok: false, sent: true, status };
   const read = readAnswer(request.format, body);
   if (!read) return { ok: false, sent: true, spent: spentIn(request.format, body) };
-  const { text, cut, ...spent } = read;
+  const { text, cut, answeredModel, ...spent } = read;
   // Half an answer is never shown as a whole one
-  return cut ? { ok: false, sent: true, spent, cut: true } : { ok: true, text, ...spent };
+  return cut ? { ok: false, sent: true, spent, cut: true } : { ok: true, text, answeredModel: answeredModel ?? provider.model ?? undefined, ...spent };
 }

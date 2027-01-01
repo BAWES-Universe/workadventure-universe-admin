@@ -1,4 +1,4 @@
-import { artifactKindLabel } from '@/lib/artifact-labels';
+import { artifactCredit, artifactKindLabel, brickCalled } from '@/lib/artifact-labels';
 import { markdownDocument } from '@/lib/artifact-public';
 import { heldPageDocument, sharedPageLeftScript } from '@/lib/shared-page-policy';
 import { ArtifactPageFrame } from '@/components/artifact-frame';
@@ -7,38 +7,18 @@ import { PublicArtifactRender, type PublicOpening } from '@/components/public-ar
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
 import { PageAiBridge } from '@/components/page-ai-bridge';
 import { DocumentFrame } from '@/components/document-frame';
+import { Emblem } from '@/components/emblem';
+import { SharedPageButton } from '@/components/shared-page-button';
 import { DownloadPill } from '@/components/artifact-download';
 import { hasTable } from '@/lib/artifact-download';
 
-/** The BAWES emblem in its colours (the game's favicon), small enough for the corner pill. */
-function Emblem() {
-  return (
-    <svg viewBox="0 0 105 141" width="11" height="15" aria-hidden="true" className="shrink-0">
-      <g transform="translate(-13 -60)">
-        <path fill="#826625" d="M49.06 96.06L13 60H83.15L49.06 96.06Z" />
-        <path fill="#4D3A16" d="M83.16 130.16L48.08 95.08L83.16 60L118.23 95.08L83.16 130.16Z" />
-        <path fill="#F47026" d="M13.03 200.3L50.09 163.24L83.19 200.3H13.03Z" />
-        <path fill="#EE2528" d="M118.23 165.23L83.16 130.16L48.08 95.08L13.01 130.16L48.08 165.24L83.15 200.3L118.23 165.23Z" />
-      </g>
-    </svg>
-  );
-}
-
-/**
- * The one piece of branding: a small quiet pill that opens Universe. On the shared page it floats over the artifact in the
- * bottom right corner and opens Universe in a new tab, so the artifact stays where it was.
- */
-function MadeWithUniverse({ href, floating = false }: { href: string; floating?: boolean }) {
+/** The small quiet pill that opens Universe, under "This link is not available". A shared page has `SharedPageButton`. */
+function MadeWithUniverse({ href }: { href: string }) {
   return (
     <a
       href={href}
-      {...(floating ? { target: '_blank', rel: 'noopener' } : {})}
       data-testid="madeWithUniverse"
-      className={`inline-flex h-7 items-center gap-[7px] rounded-full border border-white/12 pl-[9px] pr-[11px] text-[11.5px] font-semibold leading-none text-[#b3acc7] no-underline hover:text-[#f3f1fa] [font-family:var(--font-inter),system-ui,sans-serif] ${
-        floating
-          ? 'bg-[#0A0814]/72 shadow-[0_4px_14px_rgba(0,0,0,.35)] backdrop-blur-[6px] hover:bg-[#0A0814]/90'
-          : 'bg-white/6 hover:bg-white/10'
-      }`}
+      className="inline-flex h-7 items-center gap-[7px] rounded-full border border-white/12 bg-white/6 pl-[9px] pr-[11px] text-[11.5px] font-semibold leading-none text-[#b3acc7] no-underline hover:bg-white/10 hover:text-[#f3f1fa] [font-family:var(--font-inter),system-ui,sans-serif]"
     >
       <Emblem />
       Made with Universe
@@ -75,7 +55,7 @@ function ArtifactFrame({ view, className, held = false, again }: { view: PublicV
 }
 
 /** The artifact's header and its locked box, the same as the game's window: view only. */
-export function ArtifactBox({ view, again }: { view: PublicView; again?: () => void }) {
+export function ArtifactBox({ view, mine = false, again }: { view: PublicView; mine?: boolean; again?: () => void }) {
   const kind = artifactKindLabel(view.kind);
   return (
     <>
@@ -85,7 +65,7 @@ export function ArtifactBox({ view, again }: { view: PublicView; again?: () => v
         </span>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-[17px] font-semibold leading-snug [font-family:var(--font-space-grotesk),system-ui,sans-serif]">{view.title}</h1>
-          <p className="truncate text-[13px] text-[#b3acc7]">By {view.makerName}</p>
+          <p className="break-words text-[13px] text-[#b3acc7]">By {mine ? `you with ${brickCalled(view.makerName)}` : artifactCredit(view)}</p>
         </div>
       </header>
       {/* On paper the box is just the document: no border, corners, clipping or tint, so nothing of the document can be cut */}
@@ -97,8 +77,8 @@ export function ArtifactBox({ view, again }: { view: PublicView; again?: () => v
 }
 
 /**
- * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with only the small "Made with Universe"
- * badge floating in the bottom right corner. The name, maker and version header stays in the game's window.
+ * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with one small button floating in the
+ * bottom right corner (`SharedPageButton`), whose card says who it is by. The title and version header stays in the game's window.
  */
 export function PublicArtifact({ view, universeUrl, artifactId, opening, ai = false }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening; ai?: boolean }) {
   return (
@@ -110,9 +90,9 @@ export function PublicArtifact({ view, universeUrl, artifactId, opening, ai = fa
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
       {ai && artifactId && view.url !== null ? <PageAiBridge artifactId={artifactId} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
-      <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex items-center gap-2 print:hidden">
+      <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center justify-end gap-2 print:hidden">
         {view.content !== null ? <DownloadPill title={view.title} markdown={view.content} hasTables={hasTable(view.content)} /> : null}
-        <MadeWithUniverse href={universeUrl} floating />
+        <SharedPageButton title={view.title} credit={artifactCredit(view)} universeUrl={universeUrl} artifactId={artifactId} />
       </div>
     </main>
   );

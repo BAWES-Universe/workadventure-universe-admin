@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
-import { REPORT_STATES, reportInbox, type ReportState } from '@/lib/brick-reports';
+import { REPORT_STATES, reportInbox, type ReportTab } from '@/lib/brick-reports';
 
 export const runtime = 'nodejs';
 
@@ -15,7 +15,7 @@ export async function GET(request: NextRequest) {
   const asked = request.nextUrl.searchParams.get('state') ?? 'new';
   if (!(REPORT_STATES as readonly string[]).includes(asked)) return NextResponse.json({ error: `state must be one of ${REPORT_STATES.join(', ')}` }, { status: 400 });
   try {
-    return NextResponse.json(await reportInbox(asked as ReportState), { headers: { 'Cache-Control': 'no-store' } });
+    return NextResponse.json(await reportInbox(asked as ReportTab), { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     console.error('[Brick reports] Could not read the inbox:', error instanceof Error ? error.message : 'unknown');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

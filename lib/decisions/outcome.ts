@@ -57,3 +57,10 @@ export function combineSlotVerdicts(contains: Modality[], verdicts: Partial<Reco
   if (pending) return pending;
   return { kind: 'eligible', reasonCode: 'clean', severity: null, shelf: verdicts['discover-check']?.shelf ?? null, retry: false };
 }
+
+/** The subject changed after the final read. Retrying the handover cannot restore access. */
+export class StaleHandover extends Error {
+  constructor() {
+    super('stale_subject');
+  }
+}

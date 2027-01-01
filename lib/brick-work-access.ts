@@ -25,7 +25,9 @@ export function workOwner(tx: Tx, userId: string): Promise<WorkOwner | null> {
 
 // The room-bot privateBot flag does not control a personal Brick. The default
 // Brick is private until other people can reach it (bot-access.ts). Sharing
-// a template creates independent copies and never opens this Brick's DM.
+// a template creates independent copies and never opens this Brick's DM. A Brick
+// shared with a team (lib/brick-members.ts) is one others can reach: its team
+// writes its instructions, so it never passes work to or from the holder's others.
 //
 // `read` answers for a screen that only shows jobs: it takes no lock, and the
 // caller reads the limits once for the whole list. Never use it to permit work.
@@ -62,8 +64,14 @@ async function eligible(tx: Tx, ownerId: string, fromId: string, target?: Target
       SELECT seen_at FROM brick_visits WHERE bot_id IN (${ids}) ${held(Prisma.sql`FOR SHARE`)}
     ), meetings AS MATERIALIZED (
       SELECT revoked_at, dm_at, last_met_at FROM brick_met WHERE bot_id IN (${ids}) ${held(Prisma.sql`FOR SHARE`)}
+    ), members AS MATERIALIZED (
+      SELECT state FROM brick_members WHERE bot_id IN (${ids}) ${held(Prisma.sql`FOR SHARE`)}
+    ), teams AS MATERIALIZED (
+      SELECT bot_id FROM brick_teams WHERE bot_id IN (${ids}) ${held(Prisma.sql`FOR SHARE`)}
     )
     SELECT EXISTS (SELECT FROM brick_homes WHERE bot_id IN (${ids}))
+        OR EXISTS (SELECT FROM members WHERE state = 'joined')
+        OR EXISTS (SELECT FROM teams)
         OR EXISTS (SELECT FROM visits WHERE seen_at >= ${visiting})
         OR EXISTS (SELECT FROM meetings WHERE revoked_at IS NULL
                     AND (dm_at IS NOT NULL OR last_met_at >= ${met})) AS shared`);

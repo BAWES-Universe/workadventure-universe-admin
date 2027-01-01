@@ -1,7 +1,10 @@
 # Pictures on page cards
 
-A chat card for a page, mini app or drawing shows the top of it. Orbit takes that picture once per version, the first time a
-card asks, and keeps it in the artifact's folder. The reader's device only ever loads an image.
+A version save adds a durable job, including documents, private versions and Library copies. Orbit makes a 740 × 444 WebP card and a 1200 × 630 JPEG for links. Readers receive pictures. The service stays optional. Set its address only at runtime.
+
+Apply `20261230210000_version_previews` before starting the new Orbit. Its triggers cover rolling upgrades and all save paths. The worker claims two stills globally and one job per person. The first timer tick finds up to 200 missing versions, newest first, and every minute it continues. A job has a 90 second lease and at most two attempts. A retry after a nearly blank render is a new job attempt with a six second wait. Raising the method number requires a corresponding update of the insert trigger.
+
+Run `node --import tsx scripts/check-preview-queue.ts` against an in-memory database to check the migration, capacity and recovery. To verify a running rollout, group `preview_jobs` by `kind,state,method` and watch the waiting count fall. Check a new Arabic document before the backlog drains, change a picture, then compare the two link image URLs. A private image is embedded only in an authenticated response. A team member asks for the version through the Library item route. Neither response is cacheable. No service should receive a chat attachment here.
 
 The picture is taken by [Gotenberg](https://gotenberg.dev) (open source), a browser in a container of its own. **It runs
 pages that people and bots wrote, with the browser's own sandbox off.** The walls below are what keeps that safe: the
@@ -57,10 +60,12 @@ iptables -C INPUT -s $PICTURES -m conntrack --ctstate NEW -j DROP 2>/dev/null ||
 ip6tables -C INPUT -i br-pictures -j DROP 2>/dev/null || ip6tables -I INPUT -i br-pictures -j DROP
 ip6tables -C FORWARD -i br-pictures -j DROP 2>/dev/null || ip6tables -I FORWARD -i br-pictures -j DROP
 
+# gVisor cannot use Docker's own name lookup (127.0.0.11), so the service gets a file that names the resolver itself
+printf 'nameserver %s\n' $RESOLVER > /etc/artifact-pictures-resolv.conf
 docker rm -f artifact-pictures >/dev/null 2>&1 || true
 # In the foreground and with no restart policy: systemd brings it back, through this script and its rules
 exec docker run --rm --restart no --runtime=runsc --name artifact-pictures \
-  --network pictures --ip $PICTURES --dns $RESOLVER \
+  --network pictures --ip $PICTURES --dns $RESOLVER -v /etc/artifact-pictures-resolv.conf:/etc/resolv.conf:ro \
   --memory 1g --cpus 1.5 --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges --env-file /etc/artifact-pictures.env \
   gotenberg/gotenberg:8.40.0 \
   gotenberg --api-enable-basic-auth --api-timeout=15s --api-body-limit=25MB --api-disable-download-from --webhook-disable \
@@ -90,8 +95,10 @@ RestartSec=5
 WantedBy=multi-user.target docker.service
 ```
 
-Orbit draws two pictures at once, and one for any one owner, counted in each Orbit process: with several copies of Orbit
-those add up, and the service's own `--chromium-max-concurrency` and `--chromium-max-queue-size` are the real limits.
+Check that `docker exec artifact-pictures getent hosts cdn.jsdelivr.net` prints an address. Without one, a page that
+loads its code from the web is pictured as its own error screen.
+
+The PostgreSQL queue counts active leases across all Orbit processes. Keep the service's own concurrency and queue limits as well.
 
 ## 2. Orbit reaches it without joining its network
 

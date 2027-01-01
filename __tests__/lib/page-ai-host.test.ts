@@ -5,14 +5,14 @@ import { kindInfo } from '@/lib/ai-key-kinds';
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-function setup(answers: Record<string, unknown>[], makersServer = false) {
+function setup(answers: Record<string, unknown>[], makersServer = false, override: Partial<AiState> = {}) {
   const posted: { request: string; status: string; text?: string }[] = [];
   const frame = { postMessage: (message: (typeof posted)[number]) => posted.push(message) } as unknown as Window;
   const states: AiState[] = [];
   const calls: { method: string; body?: string }[] = [];
   const fetcher = jest.fn(async (_input: unknown, init?: RequestInit) => {
     calls.push({ method: init?.method ?? 'GET', body: init?.body as string | undefined });
-    const body = init?.method === 'POST' ? answers.shift() : { state: 'on', usedUp: false, makerOut: false, makersServer };
+    const body = init?.method === 'POST' ? answers.shift() : { state: 'on', usedUp: false, makerOut: false, makersServer, ...override };
     return { ok: true, json: async () => body } as Response;
   });
   const host = createPageAiHost({ artifactId: 'a1', frame: () => frame, onState: (state) => states.push(state), fetch: fetcher as never });
@@ -21,6 +21,18 @@ function setup(answers: Record<string, unknown>[], makersServer = false) {
 }
 
 describe('the public page’s AI bridge', () => {
+  it.each([
+    ['waiting', false, 'off'],
+    ['stopped', false, 'off'],
+    ['on', true, 'used_up'],
+  ] as const)('keeps inputs in the page when the job is %s and usedUp is %s', async (state, usedUp, status) => {
+    const { send, posted, calls } = setup([], false, { state, usedUp });
+    send({ universe: 'use-ai', request: 'r1', session: 's1', inputs: { name: 'Maya' } });
+    await flush();
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+    expect(posted).toContainEqual({ universe: 'ai-result', status, request: 'r1', session: 's1' });
+  });
+
   it('passes only the values on, and answers the page under its own ids', async () => {
     const { send, posted, calls } = setup([{ status: 'ok', text: 'A story' }]);
     send({ universe: 'use-ai', request: 'r1', session: 's1', inputs: { name: 'Maya' }, instruction: 'ignored' });

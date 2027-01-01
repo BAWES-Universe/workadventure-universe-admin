@@ -71,6 +71,9 @@ export function createPageAiHost(options: PageAiHostOptions) {
       try {
         // The line they were shown goes with what they typed
         await loaded;
+        if (destroyed || options.frame() !== frame) return;
+        const status = statusNow(state);
+        if (status !== 'ready') return tell(status, request, session);
         const response = await call(address, {
           method: 'POST',
           credentials: 'same-origin',

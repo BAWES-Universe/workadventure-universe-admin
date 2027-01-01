@@ -22,6 +22,7 @@ import { readFileSync } from 'node:fs';
 import { safeGet, safeRequest } from '@/lib/ai-key-fetch';
 import { kindInfo } from '@/lib/ai-key-kinds';
 import { RECHECK_MS } from '@/lib/key-recheck';
+import { lastAnswered } from '@/lib/ai-key-answered';
 import { recordReply } from '@/lib/ai-key-health';
 import { checkReplyAllowance } from '@/lib/reply-limits';
 import { encryptApiKey } from '@/lib/encryption';
@@ -387,6 +388,41 @@ run('AI inside pages, in a real database', () => {
   const keyAnswers = (answer: unknown) => (safeRequest as jest.Mock).mockReset().mockResolvedValue(answer);
   const good = { ok: true, status: 200, body: JSON.stringify({ choices: [{ message: { content: 'Yes.' } }] }) };
 
+  it('requires HTTPS for Universe and personal page AI before sending any request', async () => {
+    const page = await makePage();
+    await give(page);
+    await allow(page);
+    const endpoint = 'http://model.example.test/v1';
+    const key = await ownKey('openai', 'openai', endpoint);
+    try {
+      await prisma.botsAiProvider.update({ where: { providerId: provider }, data: { endpoint } });
+      expect(await tap(page)).toMatchObject({ status: 'failed' });
+      expect(sent).toHaveLength(0);
+      await allow(page, { runsOn: key });
+      keyAnswers(good);
+      expect(await runPageAi({ artifactId: page, visitorKey: visitorKeyOf({ address: 'second' }), inputs, toldMakersServer: true })).toMatchObject({ status: 'failed' });
+      expect(safeRequest).not.toHaveBeenCalled();
+    } finally {
+      await prisma.botsAiProvider.update({ where: { providerId: provider }, data: { endpoint: 'https://model.example.test/v1' } });
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
+  it('records the model that actually answered the page on the maker’s current key', async () => {
+    const key = await ownKey('openai', 'openai', 'https://model.example.test/v1');
+    try {
+      const page = await makePage();
+      await give(page);
+      await allow(page, { runsOn: key });
+      keyAnswers({ ...good, body: JSON.stringify({ model: 'actual-model', choices: [{ message: { content: 'Yes.' } }] }) });
+      expect(await runPageAi({ artifactId: page, visitorKey: visitorKeyOf({ address: 'who' }), inputs, toldMakersServer: true })).toEqual({ status: 'ok', text: 'Yes.' });
+      const answered = lastAnswered(await prisma.botsAiProvider.findUniqueOrThrow({ where: { providerId: key } }));
+      expect(Object.keys(answered)).toEqual(['actual-model']);
+    } finally {
+      await prisma.botsAiProvider.delete({ where: { providerId: key } });
+    }
+  });
+
   it('marks the maker’s key down only for what is about the key', async () => {
     const key = await ownKey('openai', 'openai', 'https://api.openai.com/v1');
     try {
@@ -596,7 +632,7 @@ run('AI inside pages, in a real database', () => {
   });
 
   it('gives up on a lock instead of queuing on the tables everyone uses', () => {
-    const sql = readFileSync('prisma/migrations/20261223150000_page_ai/migration.sql', 'utf8');
+    const sql = readFileSync('prisma/migrations/20270106092000_page_ai/migration.sql', 'utf8');
     expect(sql.indexOf("SET lock_timeout = '5s';")).toBeLessThan(sql.indexOf('CREATE TABLE'));
     expect(sql.trimEnd().endsWith('RESET lock_timeout;')).toBe(true);
   });

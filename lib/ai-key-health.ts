@@ -749,11 +749,11 @@ async function canBeServed(key: Pick<KeyRow, 'providerId' | 'model' | 'settings'
  * refused reply is (`checkAfterReply`): the check decides, at most one in RECHECK_MS for a key, and a reply that works meanwhile
  * ends it, so a key that just answered is not marked Down. A key that is Down already is `recheckIfDue`'s.
  */
-export async function checkAfterRefusal(providerId: string, now = new Date()): Promise<void> {
+export async function checkAfterRefusal(providerId: string, now: Date, sent: string | undefined, keyVersion: string): Promise<void> {
   const key = await prisma.botsAiProvider.findFirst({ where: { providerId, ownerId: { not: null }, downSince: null }, select: KEY_SELECT });
-  if (!key) return;
+  if (!key || keyVersion !== keyVersionOf(key)) return;
   const run = await nameRefusalRun(key);
-  if (run) await checkAfterReply(key, run, undefined, now);
+  if (run) await checkAfterReply(key, run, sent, now);
 }
 
 /**
