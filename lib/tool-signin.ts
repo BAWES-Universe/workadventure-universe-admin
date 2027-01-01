@@ -1,8 +1,11 @@
+import type { CredentialMatch } from '@/lib/mcp/credential-stamp';
+import { headerStandsIn } from '@/lib/mcp/key-header';
+import { managesTeamApp } from '@/lib/app-team-access';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { canManageBotMcpServers, preloadBotRules, type ManageMemo } from '@/lib/bot-permissions';
-import { describeToolSignIn, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
+import { describeToolSignIn, toolSignInHref, type ToolSignInNoticeData } from '@/lib/tool-signin-words';
 import { KEY_NO_ANSWER_HOLDS_MS } from '@/lib/app-same';
 
 /**
@@ -20,10 +23,20 @@ export type ToolSignInState = 'expired' | 'no-answer' | 'ok';
 
 export interface ToolSignInReport {
   state: ToolSignInState;
+  /** The version captured by the Test or the sign-in report, checked at every state change. */
+  match?: CredentialMatch;
   /** When the bot server saw it. A time in the future is taken as now. */
   at?: Date;
+  /** For a failure: the latest it can have been met with the key, to compare with when the key was last saved. `at` when not given. */
+  keyAt?: Date;
   /** 401 or 403, for "expired". */
   status?: number | null;
+  /** For "expired": seen on a real call, not only when the app was opened. A list that opens later says nothing about it. */
+  onCall?: boolean;
+  /** For "ok": the key or sign-in was used and accepted. Without it, only a list was read, which leaves a pasted key's `onCall` mark. */
+  proven?: boolean;
+  /** Only the local Test path sets this. A routine list or late call cannot reopen a refused key. */
+  acceptedTest?: boolean;
 }
 
 function clampAt(at: Date | undefined, now = new Date()): Date {
@@ -36,19 +49,25 @@ function clampAt(at: Date | undefined, now = new Date()): Date {
  * Every connection's connector is checked, not only those signed out now: this runs before the lock, so a connection that
  * expires while another sync is running must already have its person in the set, or that sync would take their card down.
  */
-async function peopleWhoCanManageTools(botId: string): Promise<Set<string>> {
+async function peopleWhoCanManageTools(botId: string): Promise<{ told: Set<string>; teamAppManagers: Set<string> }> {
   const bot = await prisma.bot.findUnique({
     where: { id: botId },
-    select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, mcpServers: { select: { connectedById: true, connection: { select: { connectedById: true } } } } },
+    select: { id: true, createdById: true, roomId: true, ownerId: true, deletedAt: true, mcpServers: { select: { connectedById: true, connection: { select: { id: true, universeId: true, connectedById: true } } } } },
   });
-  if (!bot) return new Set();
+  if (!bot) return { told: new Set(), teamAppManagers: new Set() };
   const candidates = new Set([bot.createdById, ...bot.mcpServers.map((server) => server.connection?.connectedById ?? server.connectedById)].filter((id): id is string => !!id));
   const told = new Set<string>();
   for (const userId of candidates) {
     const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
     if (await canManageBotMcpServers(userId, user?.email ?? null, bot)) told.add(userId);
   }
-  return told;
+  // Of those, who manages which of the universe's own Apps this bot uses, as `person:connection`
+  const teamAppManagers = new Set<string>();
+  for (const { connection } of bot.mcpServers) {
+    if (!connection?.universeId) continue;
+    for (const userId of told) if (await managesTeamApp(userId, connection)) teamAppManagers.add(`${userId}:${connection.id}`);
+  }
+  return { told, teamAppManagers };
 }
 
 /**
@@ -64,7 +83,7 @@ async function peopleWhoCanManageTools(botId: string): Promise<Set<string>> {
 export async function syncToolSignInNotices(botId: string, fresh?: { serverId: string; at: Date }): Promise<boolean> {
   try {
     // Who may be told is worked out first, outside the lock: it reads roles and rules, not the notices
-    const mayBeTold = await peopleWhoCanManageTools(botId);
+    const { told: mayBeTold, teamAppManagers } = await peopleWhoCanManageTools(botId);
     await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${TOOL_SIGNIN_KIND}:${botId}`}))`;
       const bot = await tx.bot.findUnique({
@@ -75,11 +94,11 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
       const downRows = bot
         ? await tx.botMcpServer.findMany({
             where: { botId, OR: [{ signInLostAt: { not: null }, connectionId: null }, { connection: { signInLostAt: { not: null } } }] },
-            select: { id: true, name: true, authType: true, signInLostAt: true, connectedById: true, connectionId: true, connection: { select: { name: true, authType: true, kind: true, signInLostAt: true, connectedById: true, ownerId: true } } },
+            select: { id: true, name: true, authType: true, serverUrl: true, headers: true, keyHeader: true, signInLostAt: true, connectedById: true, connectionId: true, connection: { select: { name: true, authType: true, serverUrl: true, headers: true, kind: true, signInLostAt: true, connectedById: true, ownerId: true, universeId: true } } },
           })
         : [];
       const lost = downRows
-        .map((row) => (row.connection ? { id: row.id, name: row.connection.name, authType: row.connection.authType, direct: row.connection.kind === 'direct', signInLostAt: row.connection.signInLostAt, connectedById: row.connection.connectedById, keyOwnerId: row.connection.ownerId } : row))
+        .map((row) => (row.connection ? { id: row.id, name: row.connection.name, authType: row.connection.authType, serverUrl: row.connection.serverUrl, headers: row.connection.headers, keyHeader: null, direct: row.connection.kind === 'direct', lent: true, signInLostAt: row.connection.signInLostAt, connectedById: row.connection.connectedById, keyOwnerId: row.connection.ownerId, held: { id: row.connectionId as string, ownerId: row.connection.ownerId, universeId: row.connection.universeId } } : row))
         .filter((row) => row.signInLostAt !== null)
         .sort((a, b) => (a.signInLostAt as Date).getTime() - (b.signInLostAt as Date).getTime());
       const byPerson = new Map<string, typeof lost>();
@@ -107,12 +126,16 @@ export async function syncToolSignInNotices(botId: string, fresh?: { serverId: s
           servers: servers.map((server) => ({
             id: server.id,
             name: server.name,
-            kind: 'direct' in server && server.direct ? 'direct' : server.authType === 'oauth' ? 'oauth' : server.authType === 'none' ? 'open' : 'key',
+            kind: 'direct' in server && server.direct ? 'direct' : headerStandsIn(server) ? 'open' : server.authType === 'oauth' ? 'oauth' : server.authType === 'none' ? 'open' : 'key',
             at: (server.signInLostAt as Date).toISOString(),
+            ...('lent' in server && server.lent ? { shared: true } : {}),
+            // Told to someone who does not manage it: they are asked to ask whoever does
+            ...('held' in server && server.held && !(server.held.ownerId ? server.held.ownerId === userId : teamAppManagers.has(`${userId}:${server.held.id}`)) ? { borrowed: true } : {}),
+            ...(headerStandsIn(server) || (server.authType === 'none' && server.headers && Object.keys(server.headers).length) ? { header: true } : {}),
           })),
         };
         const words = describeToolSignIn(data);
-        const href = data.servers.some((server) => server.kind !== 'oauth' && server.kind !== 'direct') ? `/admin/bots/${botId}/mcp-servers` : null;
+        const href = toolSignInHref(data);
         const existing = open.find((notice) => notice.userId === userId);
         const fields = { title: words.title.slice(0, 200), body: words.body.slice(0, 1000), badge: words.badge, href, data: data as unknown as Prisma.InputJsonValue };
         if (existing) {
@@ -172,6 +195,15 @@ export async function finishConnectionNotices(connectionId: string): Promise<voi
   }
 }
 
+// Keep the temporal checks and the identity check independent. Both must hold at the instant of each write.
+const forServer = (where: Prisma.BotMcpServerWhereInput, match?: CredentialMatch): Prisma.BotMcpServerWhereInput =>
+  match ? { AND: [where, match.server] } : where;
+const forConnection = (where: Prisma.AppConnectionWhereInput, match?: CredentialMatch): Prisma.AppConnectionWhereInput =>
+  match ? { AND: [where, match.connection] } : where;
+
+/** What a list that opened since makes old news: a refusal or silence met before it. Never a refusal met on a real call. */
+const afterLastList = (report: ToolSignInReport, keyAt: Date) => (report.state === 'expired' && report.onCall ? [] : [{ OR: [{ listOpenedAt: null }, { listOpenedAt: { lt: keyAt } }] }]);
+
 /**
  * The bot server's report. "expired" keeps the first time it was seen (the "since"), "no-answer" does too and never
  * replaces an expired sign-in, "ok" clears both. A failure seen before the tool was last connected again is old news (a
@@ -181,16 +213,22 @@ export async function finishConnectionNotices(connectionId: string): Promise<voi
 export async function reportToolSignIn(botId: string, serverId: string, report: ToolSignInReport): Promise<{ changed: boolean } | null> {
   const server = await prisma.botMcpServer.findFirst({ where: { id: serverId, botId }, select: { id: true, connectionId: true } });
   if (!server) return null;
+  if (report.match && server.connectionId !== report.match.connectionId) return { changed: false };
   const at = clampAt(report.at);
+  // What is compared with when the key was last saved: a failure may have been met with the key before it
+  const keyAt = report.keyAt ? clampAt(report.keyAt) : at;
   // A grant on a person's connection reports on the connection, so one Reconnect fixes every Brick that uses it (game #2001)
   if (server.connectionId) return reportConnectionSignIn(server.connectionId, report, at);
-  const afterLastReconnect = { OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: at } }] };
+  // A failure is old news when the tool was connected again, or a call with it worked, after it was seen
+  const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }, ...afterLastList(report, keyAt)] };
 
   if (report.state === 'expired') {
     const result = await prisma.botMcpServer.updateMany({
-      where: { id: serverId, botId, signInLostAt: null, ...afterLastReconnect },
-      data: { signInLostAt: at, signInLostStatus: report.status ?? null, noAnswerAt: null, noticesPendingAt: new Date() },
+      where: forServer({ id: serverId, botId, signInLostAt: null, ...afterLastReconnect }, report.match),
+      data: { signInLostAt: at, signInLostStatus: report.status ?? null, signInLostOnCall: !!report.onCall, noAnswerAt: null, noticesPendingAt: new Date() },
     });
+    // Already marked from opening the app, and now a real call met it too: the mark is then one a list cannot clear
+    if (result.count === 0 && report.onCall) await prisma.botMcpServer.updateMany({ where: forServer({ id: serverId, botId, signInLostAt: { not: null }, ...afterLastReconnect }, report.match), data: { signInLostOnCall: true } });
     // Also when nothing changed: the cards of an earlier report of this same loss may not have finished
     await finishServerNotices(serverId);
     return { changed: result.count === 1 };
@@ -198,7 +236,7 @@ export async function reportToolSignIn(botId: string, serverId: string, report: 
 
   if (report.state === 'no-answer') {
     const result = await prisma.botMcpServer.updateMany({
-      where: { id: serverId, botId, signInLostAt: null, noAnswerAt: null, ...afterLastReconnect },
+      where: forServer({ id: serverId, botId, signInLostAt: null, noAnswerAt: null, ...afterLastReconnect }, report.match),
       data: { noAnswerAt: at },
     });
     await finishServerNotices(serverId);
@@ -207,13 +245,18 @@ export async function reportToolSignIn(botId: string, serverId: string, report: 
 
   // The moment the tool was seen working is kept first, like a reconnect and only ever moving forward: a failure seen before it
   // that reports after it is old news from here on, even if it arrives between these two writes
-  await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, ...afterLastReconnect }, data: { reconnectedAt: at } });
-  // It clears only what went down before it was seen working: a failure seen after it is newer news
+  // It is kept with the same allowance a failure gets (keyAt), so a failure seen just after it is not taken for one from before
+  // Only for a real call, or a sign-in: a list some apps show to anyone is not a moment a key was seen working
+  await prisma.botMcpServer.updateMany({ where: forServer({ id: serverId, botId, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }], ...(report.proven ? {} : { authType: 'oauth' }) }, report.match), data: { reconnectedAt: keyAt } });
+  if (!report.proven) await prisma.botMcpServer.updateMany({ where: forServer({ id: serverId, botId, OR: [{ listOpenedAt: null }, { listOpenedAt: { lt: keyAt } }] }, report.match), data: { listOpenedAt: keyAt } });
+  // It clears only what went down before it was seen working: a failure seen after it is newer news. A list that opened says nothing
+  // about a key that a real call was turned away with
+  const ofThisKey = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] }] };
   const lost = await prisma.botMcpServer.updateMany({
-    where: { id: serverId, botId, signInLostAt: { lte: at } },
+    where: forServer({ id: serverId, botId, signInLostAt: { lte: at }, ...ofThisKey, ...(report.acceptedTest ? (report.proven ? {} : { NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } }) : { authType: 'oauth' }) }, report.match),
     data: { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: new Date() },
   });
-  const unanswered = lost.count === 1 ? { count: 0 } : await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, noAnswerAt: { lte: at } }, data: { noAnswerAt: null } });
+  const unanswered = lost.count === 1 ? { count: 0 } : await prisma.botMcpServer.updateMany({ where: forServer({ id: serverId, botId, noAnswerAt: { lte: at }, ...ofThisKey }, report.match), data: { noAnswerAt: null } });
   await finishServerNotices(serverId);
   return { changed: lost.count === 1 || unanswered.count === 1 };
 }
@@ -222,7 +265,7 @@ export async function reportToolSignIn(botId: string, serverId: string, report: 
  * Someone connected the tool again (a new sign-in, key or token): remember who, and when something was down, clear it at
  * once and take its card down. Never throws: the sign-in or the save has already gone through.
  */
-export async function markToolReconnected(serverId: string, personId: string | null): Promise<void> {
+export async function markToolReconnected(serverId: string, personId: string | null, at: Date = new Date()): Promise<void> {
   try {
     const server = await prisma.botMcpServer.findUnique({ where: { id: serverId }, select: { botId: true, signInLostAt: true, noAnswerAt: true } });
     if (!server) return;
@@ -230,12 +273,14 @@ export async function markToolReconnected(serverId: string, personId: string | n
     // The clear comes first and on its own: remembering who connected it can fail (that account may be gone by now) and must
     // never keep a working sign-in marked as lost. The time is kept even when nothing was down: a failure that a call saw
     // before this moment and reports after it must not start an outage on a tool that has just been connected.
-    await prisma.botMcpServer.update({
-      where: { id: serverId },
-      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), ...(server.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { reconnectedAt: new Date() },
+    // Only while no newer save has come in since: a slow one never moves the time back or clears what was met with the newer key
+    const written = await prisma.botMcpServer.updateMany({
+      where: { id: serverId, OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: at } }] },
+      data: wasDown ? { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: at, ...(server.signInLostAt ? { noticesPendingAt: new Date() } : {}) } : { reconnectedAt: at },
     });
+    if (written.count === 0) return;
     if (personId) {
-      await prisma.botMcpServer.update({ where: { id: serverId }, data: { connectedById: personId } }).catch((error) => {
+      await prisma.botMcpServer.updateMany({ where: { id: serverId, reconnectedAt: at }, data: { connectedById: personId } }).catch((error) => {
         console.warn('[ToolSignIn] Could not remember who connected it:', error instanceof Error ? error.message : 'unknown');
       });
     }
@@ -274,16 +319,7 @@ export async function dropOrphanedToolSignInNotices(userId: string): Promise<voi
   }
 }
 
-/**
- * A good answer from a key: clears a "stopped working" mark, but only when the key is still the one that was used (a late answer from a
- * key that has been replaced says nothing about the new one) and only when the connection is marked right now (not as it was when the
- * call began, since another call may have reported a refusal in between).
- *
- * Every good answer is written down, as the moment the key was seen working, so a refusal seen before it that reports after it is old news
- * however close the two were (a write only once in a while would leave the moment of an earlier answer, and a refusal between the two would
- * count as the newest word). It is written first, then anything marked lost that is not newer than it is cleared in what is saved now: a
- * refusal that was saved between the read above and these writes is cleared, and one that comes after is refused by its own check.
- */
+/** Record a completed use against its version. Only a replacement or an accepted Test can clear a refused key. */
 export async function reportKeyWorked(connectionId: string, keyVersion: number, now: Date = new Date()): Promise<void> {
   const row = await prisma.appConnection.findUnique({ where: { id: connectionId }, select: { keyVersion: true, signInLostAt: true, noticesPendingAt: true } });
   if (!row || row.keyVersion !== keyVersion) return;
@@ -294,7 +330,7 @@ export async function reportKeyWorked(connectionId: string, keyVersion: number, 
   await prisma.appConnection.updateMany({ where: { id: connectionId, keyVersion, OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: now } }] }, data: { lastWorkedAt: now } });
   const [lost] = await Promise.all([
     prisma.appConnection.updateMany({
-      where: { id: connectionId, keyVersion, signInLostAt: { lte: now } },
+      where: { id: connectionId, keyVersion, authType: 'oauth', signInLostAt: { lte: now } },
       data: { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: new Date() },
     }),
     prisma.appConnection.updateMany({ where: { id: connectionId, keyVersion, signInLostAt: null, noAnswerAt: { lte: now } }, data: { noAnswerAt: null } }),
@@ -324,8 +360,42 @@ export async function reportKeyNoAnswer(connectionId: string, at: Date): Promise
     .catch((error) => console.error('[ToolSignIn] Could not write that a key App did not answer:', error instanceof Error ? error.message : 'unknown'));
 }
 
+/**
+ * A real call to the app went through (the bot server's, or the Test's): the moment is kept, so the page can say the key was accepted
+ * and a refusal seen before it is old news. A lost sign-in or a "didn't answer" seen before it is cleared; an app that was never
+ * down is not marked as connected again. Null when the bot has no such server.
+ */
+export async function noteToolWorked(botId: string, serverId: string, at?: Date, keyAt?: Date, acceptedTest = false, match?: CredentialMatch): Promise<{ changed: boolean } | null> {
+  const read = () =>
+    prisma.botMcpServer.findFirst({
+      where: { id: serverId, botId },
+      select: { connectionId: true, signInLostAt: true, noAnswerAt: true, connection: { select: { signInLostAt: true, noAnswerAt: true } } },
+    });
+  const server = await read();
+  if (!server) return null;
+  if (match && server.connectionId !== match.connectionId) return { changed: false };
+  const when = clampAt(at);
+  // Newer than the last one seen, and not from before a new key or sign-in: a call made with the old one says nothing about the new
+  const sinceKey = keyAt ? clampAt(keyAt) : when;
+  const older = { AND: [{ OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: when } }] }, { OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: sinceKey } }] }] };
+  if (server.connectionId) await prisma.appConnection.updateMany({ where: forConnection({ id: server.connectionId, ...older }, match), data: { lastWorkedAt: when } });
+  else await prisma.botMcpServer.updateMany({ where: forServer({ id: serverId, botId, ...older }, match), data: { lastWorkedAt: when } });
+  // Read again after that write: a refusal saved between the first read and it is older than this success, and is cleared too
+  const now = (await read()) ?? server;
+  if (match && now.connectionId !== match.connectionId) return { changed: false };
+  const state = now.connectionId ? now.connection : now;
+  if (!state?.signInLostAt && !state?.noAnswerAt) {
+    // Nothing to clear, but cards an earlier report did not finish are finished now
+    if (now.connectionId) await finishConnectionNotices(now.connectionId);
+    else await finishServerNotices(serverId);
+    return { changed: false };
+  }
+  return reportToolSignIn(botId, serverId, { state: 'ok', at: when, ...(keyAt ? { keyAt } : {}), proven: true, ...(match ? { match } : {}), ...(acceptedTest ? { acceptedTest: true } : {}) });
+}
+
 /** The same report, for the connection a grant belongs to: its fields move, and the cards of every Brick that uses it follow. */
 export async function reportConnectionSignIn(connectionId: string, report: ToolSignInReport, at: Date, onlyKeyVersion?: number): Promise<{ changed: boolean }> {
+  if (report.match && connectionId !== report.match.connectionId) return { changed: false };
   const result = await applyConnectionReport(connectionId, report, at, onlyKeyVersion);
   // The cards follow what is saved, and a change whose cards did not finish (the lookup of the Bricks failed after the state moved) is
   // finished by the next report, whether or not that report changes anything
@@ -335,18 +405,20 @@ export async function reportConnectionSignIn(connectionId: string, report: ToolS
 
 async function applyConnectionReport(connectionId: string, report: ToolSignInReport, at: Date, onlyKeyVersion?: number): Promise<{ changed: boolean }> {
   // A failure is old news when the tool was connected again, or a call with the current key worked, after it was seen
-  const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: at } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }] };
+  const keyAt = report.keyAt ? clampAt(report.keyAt) : at;
+  const afterLastReconnect = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }] }, { OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }, ...afterLastList(report, keyAt)] };
 
   if (report.state === 'expired') {
     const result = await prisma.appConnection.updateMany({
-      where: { id: connectionId, signInLostAt: null, ...afterLastReconnect },
-      data: { signInLostAt: at, signInLostStatus: report.status ?? null, noAnswerAt: null, noticesPendingAt: new Date() },
+      where: forConnection({ id: connectionId, signInLostAt: null, ...afterLastReconnect }, report.match),
+      data: { signInLostAt: at, signInLostStatus: report.status ?? null, signInLostOnCall: !!report.onCall, noAnswerAt: null, noticesPendingAt: new Date() },
     });
+    if (result.count === 0 && report.onCall) await prisma.appConnection.updateMany({ where: forConnection({ id: connectionId, signInLostAt: { not: null }, ...afterLastReconnect }, report.match), data: { signInLostOnCall: true } });
     return { changed: result.count === 1 };
   }
   if (report.state === 'no-answer') {
     const result = await prisma.appConnection.updateMany({
-      where: { id: connectionId, signInLostAt: null, noAnswerAt: null, ...afterLastReconnect },
+      where: forConnection({ id: connectionId, signInLostAt: null, noAnswerAt: null, ...afterLastReconnect }, report.match),
       data: { noAnswerAt: at },
     });
     return { changed: result.count === 1 };
@@ -354,13 +426,20 @@ async function applyConnectionReport(connectionId: string, report: ToolSignInRep
   // A success of one key says nothing about another: when it names the key it used, only that key's connection is written (the owner
   // may have replaced it, and the new key may have a refusal of its own, since the success was read)
   const ofKey = onlyKeyVersion === undefined ? {} : { keyVersion: onlyKeyVersion };
-  await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: at } }] }, data: { reconnectedAt: at } });
+  // As on a Brick's own app: a list does not undo a key turned away on a call, nor count as a moment the key was seen working.
+  // A success that names the key it used is a use of it
+  const proven = report.proven || onlyKeyVersion !== undefined;
+  // A sign-in is proved by its list, as is a ready-made App's
+  const listProves = { OR: [{ authType: 'oauth' }, { source: 'ready_made' }] };
+  await prisma.appConnection.updateMany({ where: forConnection({ id: connectionId, ...ofKey, OR: [{ reconnectedAt: null }, { reconnectedAt: { lt: keyAt } }], ...(proven ? {} : { AND: [listProves] }) }, report.match), data: { reconnectedAt: keyAt } });
   // A key that worked is written down as such, so a refusal seen before it that reports after it is old news
-  if (onlyKeyVersion !== undefined) await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }, data: { lastWorkedAt: at } });
+  if (onlyKeyVersion !== undefined) await prisma.appConnection.updateMany({ where: forConnection({ id: connectionId, ...ofKey, OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: at } }] }, report.match), data: { lastWorkedAt: at } });
+  if (!proven) await prisma.appConnection.updateMany({ where: forConnection({ id: connectionId, ...ofKey, OR: [{ listOpenedAt: null }, { listOpenedAt: { lt: keyAt } }] }, report.match), data: { listOpenedAt: keyAt } });
+  const ofThisKey = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] }] };
   const lost = await prisma.appConnection.updateMany({
-    where: { id: connectionId, ...ofKey, signInLostAt: { lte: at } },
+    where: forConnection({ id: connectionId, ...ofKey, signInLostAt: { lte: at }, ...ofThisKey, ...(report.acceptedTest ? (proven ? {} : { NOT: { signInLostOnCall: true, authType: { not: 'oauth' }, source: { not: 'ready_made' } } }) : { OR: [{ authType: 'oauth' }, { source: 'ready_made', authType: 'none' }] }) }, report.match),
     data: { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: new Date() },
   });
-  const unanswered = lost.count === 1 ? { count: 0 } : await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, noAnswerAt: { lte: at } }, data: { noAnswerAt: null } });
+  const unanswered = lost.count === 1 ? { count: 0 } : await prisma.appConnection.updateMany({ where: forConnection({ id: connectionId, ...ofKey, noAnswerAt: { lte: at }, ...ofThisKey }, report.match), data: { noAnswerAt: null } });
   return { changed: lost.count === 1 || unanswered.count === 1 };
 }

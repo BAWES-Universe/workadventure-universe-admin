@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/bots/[id]/mcp-servers/[serverId]/test/route';
 import { prisma } from '@/lib/db';
+import { noteToolWorked, reportToolSignIn } from '@/lib/tool-signin';
 import * as authSession from '@/lib/auth-session';
 import * as superAdmin from '@/lib/super-admin';
 
@@ -18,6 +19,7 @@ jest.mock('@/lib/db', () => ({
     botMcpServer: {
       findUnique: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
     bot: {
       findUnique: jest.fn(),
@@ -38,6 +40,9 @@ jest.mock('@/lib/mcp/outbound-guard', () => ({
   ...jest.requireActual('@/lib/mcp/outbound-guard'),
   pinnedFetch: jest.fn(async (url: string, init?: RequestInit) => global.fetch(url, init)),
 }));
+
+jest.mock('@/lib/app-team-access', () => ({ managesConnection: jest.fn(async () => true) }));
+jest.mock('@/lib/tool-signin', () => ({ noteToolWorked: jest.fn(), reportToolSignIn: jest.fn() }));
 
 jest.mock('@/lib/auth-session', () => ({
   getSessionUser: jest.fn(),
@@ -73,17 +78,18 @@ const WWW_AUTHENTICATE =
 
 const originalFetch = global.fetch;
 
-function postTest() {
+function postTest(revision?: string) {
   return POST(
     new NextRequest(`https://admin.example.com/api/bots/${BOT_ID}/mcp-servers/${SERVER_ID}/test`, {
       method: 'POST',
+      headers: revision ? { 'X-Mcp-Test-Revision': revision } : {},
     }),
     { params: Promise.resolve({ id: BOT_ID, serverId: SERVER_ID }) }
   );
 }
 
 function storedResult() {
-  return (prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data.lastTestResult;
+  return (prisma.botMcpServer.updateMany as jest.Mock).mock.calls[0][0].data.lastTestResult;
 }
 
 describe('MCP connection test: failure detail is captured, not discarded', () => {
@@ -110,7 +116,7 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
       headers: null,
       enabled: true,
     });
-    (prisma.botMcpServer.update as jest.Mock).mockResolvedValue({ id: SERVER_ID });
+    (prisma.botMcpServer.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
   });
 
   afterAll(() => {
@@ -144,7 +150,7 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
     expect(persisted.errorCode).toBe('invalid_token');
     expect(persisted.wwwAuthenticate).toBe(WWW_AUTHENTICATE);
     expect(persisted.errorBody).toContain('invalid_token');
-    expect((prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data.lastTestedAt).toBeInstanceOf(Date);
+    expect((prisma.botMcpServer.updateMany as jest.Mock).mock.calls[0][0].data.lastTestedAt).toBeInstanceOf(Date);
   });
 
   it('never stores credential material echoed back by a server', async () => {
@@ -251,6 +257,79 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
     expect(JSON.stringify(persisted)).not.toContain('super-secret-value');
   });
 
+  it('keeps nothing of a Test whose OAuth sign-in was replaced while it ran', async () => {
+    const row = { id: SERVER_ID, botId: BOT_ID, name: 'Test MCP', serverUrl: MCP_URL, authType: 'oauth', authConfig: 'encrypted:{"accessToken":"first"}', headers: null, enabled: true };
+    (prisma.botMcpServer.findUnique as jest.Mock)
+      .mockResolvedValueOnce(row)
+      .mockResolvedValue({ ...row, authConfig: 'encrypted:{"accessToken":"second"}' });
+    global.fetch = jest.fn().mockImplementation(async () => new Response('{"error":"invalid_token"}', { status: 401 })) as unknown as typeof fetch;
+
+    const body = await (await postTest()).json();
+
+    expect(body.success).toBe(false);
+    expect(body.testedAt).toBeUndefined();
+    expect(prisma.botMcpServer.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('refuses to run a Test started from a page showing another revision', async () => {
+    global.fetch = jest.fn();
+    expect((await postTest('previous')).status).toBe(409);
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(prisma.botMcpServer.updateMany).not.toHaveBeenCalled();
+    expect(reportToolSignIn).not.toHaveBeenCalled();
+  });
+
+  it('drops the refusal when a key changed after the reread but before the conditional write', async () => {
+    (prisma.botMcpServer.updateMany as jest.Mock).mockResolvedValueOnce({ count: 0 });
+    global.fetch = jest.fn(async () => new Response('{}', { status: 401 }));
+    const body = await (await postTest()).json();
+    expect(body.testedAt).toBeUndefined();
+    expect(body.testRevision).toBeUndefined();
+    expect(prisma.botMcpServer.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: SERVER_ID, botId: BOT_ID, authConfig: 'encrypted:stored-key', connectionId: null, headers: expect.anything() }),
+    }));
+    expect(reportToolSignIn).not.toHaveBeenCalled();
+  });
+
+  it('binds a grant refusal to the tested connection and never sends the configuration back', async () => {
+    const connection = { id: 'c1', serverUrl: MCP_URL, authType: 'bearer', authConfig: 'encrypted:lender-key', headers: { 'X-Tenant': 'tenant' } };
+    (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({ id: SERVER_ID, botId: BOT_ID, connectionId: 'c1', connection });
+    global.fetch = jest.fn(async () => new Response('{}', { status: 403 }));
+    const body = await (await postTest()).json();
+    expect(body.check).toBe('refused');
+    expect(JSON.stringify(body)).not.toContain('lender-key');
+    const guard = expect.objectContaining({ id: 'c1', authConfig: connection.authConfig, headers: { equals: connection.headers } });
+    expect(prisma.botMcpServer.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ connectionId: 'c1', connection: { is: guard } }),
+    }));
+    expect(reportToolSignIn).toHaveBeenCalledWith(BOT_ID, SERVER_ID, expect.objectContaining({
+      state: 'expired', status: 403, match: expect.objectContaining({ connectionId: 'c1', connection: guard }),
+    }));
+  });
+
+  it('checks the saved key header and keeps the list-only acceptance separate from a working call', async () => {
+    const row = { id: SERVER_ID, botId: BOT_ID, serverUrl: MCP_URL, authType: 'api-key', keyHeader: 'X-Service-Key', authConfig: 'encrypted:stored-key', headers: { 'X-Tenant': 'tenant' } };
+    (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue(row);
+    const opens: Headers[] = [];
+    global.fetch = jest.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const method = JSON.parse(String(init?.body)).method;
+      const headers = new Headers(init?.headers);
+      if (method === 'initialize') opens.push(headers);
+      if (!headers.has('X-Service-Key')) return new Response('{}', { status: 401 });
+      const result = method === 'tools/list' ? { tools: [{ name: 'create_task' }] } : {};
+      return Response.json({ jsonrpc: '2.0', id: method === 'initialize' ? 'init' : '1', result });
+    }) as typeof fetch;
+    const body = await (await postTest()).json();
+    expect(opens.map((h) => h.get('X-Service-Key'))).toEqual(['stored-key', null]);
+    expect(opens.every((h) => h.get('X-Tenant') === 'tenant')).toBe(true);
+    expect(body).toMatchObject({ success: true, check: 'accepted', proof: 'list', testRevision: expect.any(String) });
+    expect(storedResult()).toMatchObject({ check: 'accepted', testRevision: body.testRevision });
+    expect(reportToolSignIn).toHaveBeenCalledWith(BOT_ID, SERVER_ID, expect.objectContaining({
+      state: 'ok', acceptedTest: true, match: expect.objectContaining({ server: expect.objectContaining({ keyHeader: 'X-Service-Key', authConfig: row.authConfig }) }),
+    }));
+    expect(noteToolWorked).not.toHaveBeenCalled();
+  });
+
   it('records success without failure detail', async () => {
     const fetchMock = jest.fn(async (_url: string, init: RequestInit) => {
       const payload = JSON.parse(String(init.body)) as { method?: string };
@@ -288,6 +367,9 @@ describe('MCP connection test: failure detail is captured, not discarded', () =>
     const persisted = storedResult();
     expect(persisted.success).toBe(true);
     expect(persisted.toolCount).toBe(2);
+    expect(persisted.check).toBe('unchecked');
+    expect(reportToolSignIn).not.toHaveBeenCalled();
+    expect(noteToolWorked).not.toHaveBeenCalled();
     expect(persisted.errorCode).toBeNull();
     expect(persisted.wwwAuthenticate).toBeNull();
   });

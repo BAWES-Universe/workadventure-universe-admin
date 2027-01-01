@@ -1,6 +1,7 @@
 import { clearAppCheckReferences } from '@/lib/brick-check-clear';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { Prisma } from '@prisma/client';
 import { getSessionUser } from '@/lib/auth-session';
 import { markToolReconnected, syncToolSignInNotices } from '@/lib/tool-signin';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
@@ -132,24 +133,43 @@ async function getAuthorizedBot(botId: string, actorUserId: string): Promise<{ i
 /** How many times a save is re-merged onto a config that changed under it. */
 const SAVE_ATTEMPTS = 3;
 
+const addressOf = (url: string): string => (URL.canParse(url) ? new URL(url).href : url);
+
 /**
  * Overlay a saved OAuth config onto the stored one (a partial update such as scopes-only
  * is supported). Changing either endpoint URL means switching providers, so the stored
- * tokens are cleared rather than carried over.
+ * tokens are cleared rather than carried over, and so they are when the app's own address
+ * changed (`moved`). A client secret stays with the token address it was given for.
  */
-function mergeOAuthConfig(storedEncrypted: string, incomingRaw: string): string {
-  const existingParsed = JSON.parse(decryptApiKey(storedEncrypted));
+function mergeOAuthConfig(storedEncrypted: string | null, incomingRaw: string, moved: boolean) {
+  const existingParsed = storedEncrypted ? JSON.parse(decryptApiKey(storedEncrypted)) : {};
   const incomingParsed = JSON.parse(incomingRaw);
+  if (incomingParsed.tokenUrl && existingParsed.tokenUrl && addressOf(incomingParsed.tokenUrl) !== addressOf(existingParsed.tokenUrl) && incomingParsed.clientSecret === undefined) {
+    incomingParsed.clientSecret = null;
+  }
   if (
-    (incomingParsed.authorizeUrl && incomingParsed.authorizeUrl !== existingParsed.authorizeUrl) ||
-    (incomingParsed.tokenUrl && incomingParsed.tokenUrl !== existingParsed.tokenUrl)
+    moved ||
+    (storedEncrypted && incomingParsed.authorizeUrl && incomingParsed.authorizeUrl !== existingParsed.authorizeUrl) ||
+    (storedEncrypted && incomingParsed.tokenUrl && incomingParsed.tokenUrl !== existingParsed.tokenUrl)
   ) {
     incomingParsed.accessToken = null;
     incomingParsed.refreshToken = null;
     incomingParsed.expiresAt = null;
   }
+  // This identity is assigned here, never by the form. Each retry compares against the exact row it will replace.
+  delete incomingParsed.signedInAt;
   const merged = { ...existingParsed, ...incomingParsed };
-  return encryptApiKey(JSON.stringify(merged));
+  const newTokens = replacesTokens(existingParsed, merged);
+  if (newTokens) {
+    const prior = typeof existingParsed.signedInAt === 'number' ? existingParsed.signedInAt : 0;
+    merged.signedInAt = Math.max(Date.now(), prior + 1);
+  }
+  return { from: storedEncrypted, authConfig: encryptApiKey(JSON.stringify(merged)), newTokens };
+}
+
+/** Automatic refresh follows its own path and keeps the original sign-in identity. */
+function replacesTokens(before: Record<string, unknown>, after: Record<string, unknown>): boolean {
+  return (before.accessToken ?? null) !== (after.accessToken ?? null) || (before.refreshToken ?? null) !== (after.refreshToken ?? null);
 }
 
 /**
@@ -224,13 +244,40 @@ export async function PATCH(
       }
     }
 
+    // A saved key or sign-in was given for one address: it is never sent to another one, so a new address asks for it again
+    const moved = validatedData.serverUrl !== undefined && addressOf(validatedData.serverUrl) !== addressOf(existing.serverUrl);
+    const keptSecret = validatedData.authConfig === undefined && !!existing.authConfig;
+    const effectiveType = validatedData.authType ?? existing.authType;
+    if (moved && keptSecret && effectiveType === existing.authType && (effectiveType === 'api-key' || effectiveType === 'bearer')) {
+      return NextResponse.json(
+        { error: `The address changed, so paste the ${effectiveType === 'bearer' ? 'access token' : 'key'} again.` },
+        { status: 400, headers: corsHeaders(request) }
+      );
+    }
+
+    // A key is not sent over a connection that others on the way can read: neither a new one, nor to a new address
+    const address = validatedData.serverUrl ?? existing.serverUrl;
+    if ((effectiveType === 'api-key' || effectiveType === 'bearer') && (moved || validatedData.authConfig) && !(URL.canParse(address) && new URL(address).protocol === 'https:')) {
+      return NextResponse.json(
+        { error: 'This App’s address doesn’t start with https://, so a key can’t be sent to it.', code: 'needs-https' },
+        { status: 400, headers: corsHeaders(request) }
+      );
+    }
+
+    // An extra header can hold a key too: it goes to a new address only when the save names it
+    const oldHeaders = Object.keys((existing.headers as Record<string, string> | null) ?? {}).length;
+    if (moved && validatedData.headers === undefined && oldHeaders > 0) {
+      return NextResponse.json({ error: 'The address changed, so enter the extra headers again.' }, { status: 400, headers: corsHeaders(request) });
+    }
+
     // Build update data
     const updateData: Record<string, unknown> = {};
-    // Set when authConfig is a merge onto the stored OAuth config: the stored value it was
-    // merged from, which the write is then guarded on.
-    let mergedFrom: string | null = null;
+    // Keep each merge together with the configuration it read and the decision to reset prior observations.
+    let oauth: ReturnType<typeof mergeOAuthConfig> | undefined;
     if (validatedData.name !== undefined) updateData.name = validatedData.name;
-    if (validatedData.serverUrl !== undefined) updateData.serverUrl = validatedData.serverUrl;
+    // The same address written another way is not rewritten: a token renewal under way keeps what it renews only while the
+    // address reads as it did (lib/mcp/oauth-refresh.ts)
+    if (moved) updateData.serverUrl = validatedData.serverUrl;
     // Determine effective auth type after update (existing + incoming changes)
     const effectiveAuthType = validatedData.authType ?? existing.authType;
 
@@ -379,6 +426,10 @@ export async function PATCH(
         // Switching to 'none' — clear the secret
         updateData.authConfig = null;
       }
+      else if (moved && existing.authType === 'oauth' && existing.authConfig) {
+        // A sign-in's tokens were for the old address: they go, the app's own details stay
+        oauth = mergeOAuthConfig(existing.authConfig, '{}', true);
+      }
       // else: keep existing authConfig (unchanged)
     } else if (validatedData.authConfig === null || validatedData.authConfig === '') {
       // Explicitly clearing authConfig
@@ -388,10 +439,10 @@ export async function PATCH(
         // For existing OAuth servers, merge partial updates with the stored config
         // (e.g., frontend sends { scopes: "new" }, merged with existing endpoints/tokens)
         if (existing.authConfig && existing.authType === 'oauth' && effectiveAuthType === 'oauth') {
-          updateData.authConfig = mergeOAuthConfig(existing.authConfig, validatedData.authConfig);
-          mergedFrom = existing.authConfig;
+          oauth = mergeOAuthConfig(existing.authConfig, validatedData.authConfig, moved);
+        } else if (effectiveAuthType === 'oauth') {
+          oauth = mergeOAuthConfig(null, validatedData.authConfig, false);
         } else {
-          // Full replacement for non-OAuth or switching auth types
           updateData.authConfig = encryptApiKey(validatedData.authConfig);
         }
       } catch (encError) {
@@ -417,19 +468,28 @@ export async function PATCH(
       }
     }
 
+    // What was found with the old key, address or headers says nothing about the new ones: the page shows "not checked" until a Test or a use
+    const headersChanged =
+      validatedData.headers !== undefined && JSON.stringify(Object.entries(validatedData.headers).sort()) !== JSON.stringify(Object.entries((existing.headers as Record<string, string> | null) ?? {}).sort());
+    // Taking the saved key or sign-in out counts too: what worked with it says nothing now
+    const cleared = validatedData.authConfig === null && !!existing.authConfig;
+    const movedOrSignInChanged = moved || (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
+    const reset = { lastTestResult: Prisma.DbNull, lastTestedAt: null, lastWorkedAt: null };
+    const reconnect = cleared || movedOrSignInChanged || headersChanged || (effectiveAuthType !== 'oauth' && !!validatedData.authConfig);
+    if (reconnect) Object.assign(updateData, reset);
+
     let updated;
-    if (mergedFrom !== null) {
+    if (oauth && oauth.from !== null) {
       // The merge started from the stored config as it was read, tokens included. A token
       // refresh can store a new pair in the meantime (the bots poll this connection), and an
       // unguarded write would put the old, possibly already spent, tokens back. So the write
       // only lands if the stored config is still the one merged from; otherwise the save is
       // merged again onto what is there now (#193 review).
-      let expected = mergedFrom;
       let saved = false;
       for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
         const result = await prisma.botMcpServer.updateMany({
-          where: { id: serverId, authConfig: expected },
-          data: updateData,
+          where: { id: serverId, authConfig: oauth.from, serverUrl: existing.serverUrl },
+          data: { ...updateData, authConfig: oauth.authConfig, ...(oauth.newTokens ? reset : {}) },
         });
         if (result.count === 1) {
           saved = true;
@@ -437,11 +497,10 @@ export async function PATCH(
         }
         const current = await prisma.botMcpServer.findUnique({
           where: { id: serverId },
-          select: { authType: true, authConfig: true },
+          select: { authType: true, authConfig: true, serverUrl: true },
         });
-        if (!current?.authConfig || current.authType !== 'oauth') break;
-        expected = current.authConfig;
-        updateData.authConfig = mergeOAuthConfig(current.authConfig, validatedData.authConfig as string);
+        if (!current?.authConfig || current.authType !== 'oauth' || current.serverUrl !== existing.serverUrl) break;
+        oauth = mergeOAuthConfig(current.authConfig, validatedData.authConfig ?? '{}', moved);
       }
       if (!saved) {
         return NextResponse.json(
@@ -454,20 +513,31 @@ export async function PATCH(
         return NextResponse.json({ error: 'App not found' }, { status: 404, headers: corsHeaders(request) });
       }
     } else {
-      updated = await prisma.botMcpServer.update({
-        where: { id: serverId },
-        data: updateData,
-      });
+      if (oauth) {
+        updateData.authConfig = oauth.authConfig;
+        if (oauth.newTokens) Object.assign(updateData, reset);
+      }
+      // A key or extra headers were typed for the address as it was read here: an address another save has put in its place
+      // since never gets them
+      const guarded = !!validatedData.authConfig || validatedData.headers !== undefined;
+      try {
+        updated = await prisma.botMcpServer.update({
+          where: { id: serverId, ...(guarded ? { serverUrl: existing.serverUrl } : {}) },
+          data: updateData,
+        });
+      } catch (error) {
+        if (!guarded || (error as { code?: string }).code !== 'P2025') throw error;
+        return NextResponse.json(
+          { error: 'This App was changed while it was being saved. Reload it and try again.' },
+          { status: 409, headers: corsHeaders(request) }
+        );
+      }
     }
 
     // A new key or token is a new connection: remember who made it and clear a lost sign-in at once (game #1819). So is
     // pointing the tool at another address or turning its sign-in off: what failed was the old one. A save that only
     // changes settings (a name, headers, an OAuth scope) keeps the connection, so it is not one.
-    const newKeyOrToken = effectiveAuthType !== 'oauth' && !!validatedData.authConfig;
-    const movedOrSignInChanged =
-      (validatedData.serverUrl !== undefined && validatedData.serverUrl !== existing.serverUrl) ||
-      (validatedData.authType !== undefined && validatedData.authType !== existing.authType);
-    if (newKeyOrToken || movedOrSignInChanged) {
+    if (reconnect || oauth?.newTokens) {
       await markToolReconnected(serverId, userId);
     }
 

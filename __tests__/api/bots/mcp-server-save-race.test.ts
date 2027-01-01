@@ -56,6 +56,7 @@ const storedAfterRefresh = enc({
   scopes: 'mcp',
   accessToken: 'access-new',
   refreshToken: 'refresh-new',
+  signedInAt: 73,
   expiresAt: 2,
 });
 
@@ -107,7 +108,7 @@ describe('saving an OAuth connection guards against a concurrent token refresh',
     expect(response.status).toBe(200);
     expect(update).not.toHaveBeenCalled();
     expect(updateMany).toHaveBeenCalledTimes(1);
-    expect(updateMany.mock.calls[0][0].where).toEqual({ id: SERVER_ID, authConfig: storedBefore });
+    expect(updateMany.mock.calls[0][0].where).toEqual({ id: SERVER_ID, authConfig: storedBefore, serverUrl: 'https://mcp.example.com/mcp' });
     const written = dec(updateMany.mock.calls[0][0].data.authConfig);
     expect(written.scopes).toBe('mcp mcp:write');
     expect(written.accessToken).toBe('access-old');
@@ -116,7 +117,7 @@ describe('saving an OAuth connection guards against a concurrent token refresh',
   it('keeps the pair a refresh stored while the save was in flight', async () => {
     findUnique
       .mockResolvedValueOnce(serverRow(storedBefore)) // initial read, before the refresh
-      .mockResolvedValueOnce({ authType: 'oauth', authConfig: storedAfterRefresh }) // re-read after losing
+      .mockResolvedValueOnce({ authType: 'oauth', authConfig: storedAfterRefresh, serverUrl: 'https://mcp.example.com/mcp' }) // re-read after losing
       .mockResolvedValueOnce(serverRow('ignored'));
     updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
 
@@ -125,17 +126,18 @@ describe('saving an OAuth connection guards against a concurrent token refresh',
     expect(response.status).toBe(200);
     expect(updateMany).toHaveBeenCalledTimes(2);
     // The second attempt is merged onto, and guarded on, what the refresh stored.
-    expect(updateMany.mock.calls[1][0].where).toEqual({ id: SERVER_ID, authConfig: storedAfterRefresh });
+    expect(updateMany.mock.calls[1][0].where).toEqual({ id: SERVER_ID, authConfig: storedAfterRefresh, serverUrl: 'https://mcp.example.com/mcp' });
     const written = dec(updateMany.mock.calls[1][0].data.authConfig);
     expect(written.scopes).toBe('mcp mcp:write');
     expect(written.accessToken).toBe('access-new');
     expect(written.refreshToken).toBe('refresh-new');
+    expect(written.signedInAt).toBe(73);
   });
 
   it('still clears the tokens when the save switches provider, even after a concurrent refresh', async () => {
     findUnique
       .mockResolvedValueOnce(serverRow(storedBefore))
-      .mockResolvedValueOnce({ authType: 'oauth', authConfig: storedAfterRefresh })
+      .mockResolvedValueOnce({ authType: 'oauth', authConfig: storedAfterRefresh, serverUrl: 'https://mcp.example.com/mcp' })
       .mockResolvedValueOnce(serverRow('ignored'));
     updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
 
@@ -151,7 +153,7 @@ describe('saving an OAuth connection guards against a concurrent token refresh',
   it('reports a conflict rather than writing blind when the config keeps changing', async () => {
     findUnique
       .mockResolvedValueOnce(serverRow(storedBefore))
-      .mockResolvedValue({ authType: 'oauth', authConfig: storedAfterRefresh });
+      .mockResolvedValue({ authType: 'oauth', authConfig: storedAfterRefresh, serverUrl: 'https://mcp.example.com/mcp' });
     updateMany.mockResolvedValue({ count: 0 });
 
     const response = await save({ ...endpoints, scopes: 'mcp mcp:write' });
@@ -159,5 +161,59 @@ describe('saving an OAuth connection guards against a concurrent token refresh',
     expect(response.status).toBe(409);
     expect(updateMany).toHaveBeenCalledTimes(3);
     expect(update).not.toHaveBeenCalled();
+  });
+
+  it('never attaches what was typed to an address another save has put in place', async () => {
+    findUnique
+      .mockResolvedValueOnce(serverRow(storedBefore))
+      .mockResolvedValueOnce({ authType: 'oauth', authConfig: storedBefore, serverUrl: 'https://elsewhere.example.com/mcp' });
+    updateMany.mockResolvedValue({ count: 0 });
+
+    const response = await save({ ...endpoints, scopes: 'mcp mcp:write' });
+
+    expect(response.status).toBe(409);
+    expect(updateMany).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('what was seen with the sign-in’s tokens', () => {
+  const written = async (authConfig: Record<string, unknown>) => {
+    findUnique.mockResolvedValueOnce(serverRow(storedBefore)).mockResolvedValueOnce(serverRow('ignored'));
+    updateMany.mockResolvedValueOnce({ count: 1 });
+    expect((await save(authConfig)).status).toBe(200);
+    return updateMany.mock.calls[0][0].data;
+  };
+
+  it('is forgotten when a save puts other tokens in', async () => {
+    const data = await written({ accessToken: 'typed', refreshToken: 'typed-too' });
+    expect(data).toMatchObject({ lastWorkedAt: null, lastTestedAt: null });
+    expect(dec(data.authConfig).signedInAt).toEqual(expect.any(Number));
+  });
+
+  it('assigns a fresh identity when the tokens only differ on the retry', async () => {
+    const before = Date.now() + 5000;
+    findUnique
+      .mockResolvedValueOnce(serverRow(enc({ ...endpoints, signedInAt: 10, accessToken: 'typed' })))
+      .mockResolvedValueOnce(serverRow(enc({ ...endpoints, signedInAt: before, accessToken: 'renewed' })))
+      .mockResolvedValueOnce(serverRow('ignored'));
+    updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
+    expect((await save({ accessToken: 'typed', signedInAt: 1 })).status).toBe(200);
+    expect(dec(updateMany.mock.calls[0][0].data.authConfig).signedInAt).toBe(10);
+    expect(dec(updateMany.mock.calls[1][0].data.authConfig).signedInAt).toBeGreaterThan(before);
+    expect(updateMany.mock.calls[1][0].data).toMatchObject({ lastWorkedAt: null, lastTestedAt: null });
+  });
+
+  it('retains and names the first tokens saved on a server without a prior sign-in', async () => {
+    findUnique.mockResolvedValueOnce({ ...serverRow(''), authConfig: null });
+    update.mockResolvedValueOnce(serverRow('ignored'));
+    expect((await save({ ...endpoints, accessToken: 'first', signedInAt: 1 })).status).toBe(200);
+    const data = update.mock.calls[0][0].data;
+    expect(dec(data.authConfig)).toMatchObject({ accessToken: 'first', signedInAt: expect.any(Number) });
+    expect(dec(data.authConfig).signedInAt).toBeGreaterThan(1);
+    expect(data).toMatchObject({ lastWorkedAt: null, lastTestedAt: null });
+  });
+
+  it('is kept when only the scopes change', async () => {
+    expect(await written({ ...endpoints, scopes: 'mcp mcp:write' })).not.toHaveProperty('lastWorkedAt');
   });
 });

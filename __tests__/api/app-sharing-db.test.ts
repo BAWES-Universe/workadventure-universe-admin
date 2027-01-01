@@ -263,12 +263,14 @@ run('lending an app to a universe and a universe’s own apps, in a real databas
       const read = async (token?: string) => json(await listServers(request(`/api/bots/${guide}/mcp-servers`, token ? { token } : {}), params({ id: guide })));
       as(omar);
       const seen = (await read()).find((row: { id: string }) => row.id === serverId);
-      expect(seen).toMatchObject({ name: 'Tavily', serverUrl: '', headers: null });
+      expect(seen).toMatchObject({ name: 'Tavily', serverUrl: '', headers: null, borrowed: true });
       expect(JSON.stringify(seen)).not.toMatch(/lender-only|tvly-secret/);
       expect(JSON.stringify(seen)).not.toContain(LINK);
       // The lender sees their own app's way in, as before
       as(sara);
-      expect((await read()).find((row: { id: string }) => row.id === serverId)).toMatchObject({ serverUrl: LINK, headers: { 'x-tenant': 'lender-only' } });
+      const own = (await read()).find((row: { id: string }) => row.id === serverId);
+      expect(own).toMatchObject({ serverUrl: LINK, headers: { 'x-tenant': 'lender-only' } });
+      expect(own).not.toHaveProperty('borrowed');
       // The bot server is handed it, because it is the one that calls it
       mockUser.current = null;
       expect((await read(ADMIN_TOKEN)).find((row: { id: string }) => row.id === serverId)).toMatchObject({ serverUrl: LINK, headers: { 'x-tenant': 'lender-only' } });

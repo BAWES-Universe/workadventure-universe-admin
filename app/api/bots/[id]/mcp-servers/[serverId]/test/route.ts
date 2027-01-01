@@ -6,7 +6,9 @@ import { getSessionUser } from '@/lib/auth-session';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { managesConnection } from '@/lib/app-team-access';
 import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
-import { testMcpConnection } from '@/lib/mcp/test-connection';
+import { checkMcpApp, type CheckedResult } from '@/lib/mcp/check-app';
+import { credentialMatch, testRevision } from '@/lib/mcp/credential-stamp';
+import { recordCheck, storedResult } from '@/lib/mcp/record-check';
 import { corsHeaders } from '@/lib/cors';
 import { WITH_CONNECTION, effectiveServer } from '@/lib/app-connections';
 
@@ -48,8 +50,8 @@ async function getAuthorizedBot(botId: string, actorUserId: string): Promise<{ i
 
 /**
  * POST /api/bots/[id]/mcp-servers/[serverId]/test
- * Test connection to an MCP server. Calls tools/list on the server
- * with the stored auth credentials (decrypted server-side only).
+ * Test an app: whether it answers, and whether it accepts what this App sends (lib/mcp/check-app.ts), with the stored
+ * credentials (decrypted server-side only). What it finds is kept where the bot server keeps what it sees.
  * Gated by canManageBotMcpServers (room bot manager or super admin).
  */
 export async function POST(
@@ -107,12 +109,17 @@ export async function POST(
     // A grant on a person's connection is tested with the connection's link and sign-in (game #2001); the result is the Brick's
     const server = effectiveServer(row);
 
-    // lastTestedAt and lastTestResult are persisted below.
+    const revision = testRevision(server);
+    const requested = request.headers.get('x-mcp-test-revision');
+    if (requested && requested !== revision) {
+      return NextResponse.json({ stale: true }, { status: 409, headers: corsHeaders(request) });
+    }
 
     // Renew the access token before testing (#187). A connection whose token has
     // expired is tested — and reported — on a live token, and a connection that
     // cannot be renewed reports that, instead of failing with a bare 401 that says
     // nothing about the fix.
+    const startedAt = new Date();
     let authConfigForTest = server.authConfig;
     let reconnectReason: string | null = null;
     if (server.authType === 'oauth' && server.authConfig) {
@@ -128,7 +135,7 @@ export async function POST(
       }
     }
 
-    const result = row.connection?.source === 'ready_made'
+    const result: CheckedResult = row.connection?.source === 'ready_made'
       ? // A ready-made app's link needs the provider key, which only Orbit holds: tested through the adapter
         await testReadyMade(row.connection)
       : row.connection?.source === 'github'
@@ -141,43 +148,43 @@ export async function POST(
           toolNames: [] as string[],
           error: `Reconnect required: ${reconnectReason}`,
         }
-      : await testMcpConnection({
+      : await checkMcpApp({
           serverUrl: server.serverUrl,
           authType: server.authType,
           authConfig: authConfigForTest,
           headers: server.headers as Record<string, string> | null,
+          keyHeader: server.keyHeader,
         });
 
-    // Persist test result to DB (fire-and-forget — non-blocking)
-    try {
-      await prisma.botMcpServer.update({
-        where: { id: serverId },
-        data: {
-          lastTestedAt: new Date(),
-          lastTestResult: {
-            success: result.success,
-            toolCount: result.toolCount,
-            toolNames: result.toolNames,
-            ...(result.incomplete ? { incomplete: true } : {}),
-            ...(result.note ? { note: result.note } : {}),
-            error: result.error || null,
-            // Captured from the failure path (#186) so a stored result names the
-            // cause instead of only the status text.
-            status: result.status ?? null,
-            statusText: result.statusText ?? null,
-            errorCode: result.errorCode ?? null,
-            wwwAuthenticate: result.wwwAuthenticate ?? null,
-            errorBody: result.errorBody ?? null,
-          },
-        },
-      });
-    } catch (dbError) {
-      console.error('Failed to persist MCP test result:', dbError);
-      // Don't fail the request — the test already completed
+    // A refresh may have renewed the same sign-in. Check its identity, then pin every write to the exact
+    // configuration just read, including the grant's connection. A later reconnect or a newer Test wins.
+    const again = await prisma.botMcpServer.findUnique({ where: { id: serverId }, include: WITH_CONNECTION }).catch((dbError) => {
+      console.error('Failed to read the app again after its test:', dbError);
+      return undefined;
+    });
+    let current = false;
+    if (again && testRevision(effectiveServer(again)) === revision) {
+      const match = credentialMatch(again);
+      try {
+        const saved = await prisma.botMcpServer.updateMany({
+          where: { ...match.server, OR: [{ lastTestedAt: null }, { lastTestedAt: { lte: startedAt } }] },
+          data: { lastTestedAt: startedAt, lastTestResult: { ...storedResult(result), testRevision: revision } },
+        });
+        current = saved.count === 1;
+      } catch (dbError) {
+        // The page can still use this answer after checking the revision on its own fresh read.
+        console.error('Failed to persist MCP test result:', dbError);
+        current = true;
+      }
+      if (current) await recordCheck(botId, serverId, result, startedAt, match);
     }
 
     // The field shapes are for the owner's "what others may ask for" page only (lib/app-share-owner.ts), not for this answer
-    return NextResponse.json({ ...result, tools: undefined }, { headers: corsHeaders(request) });
+    // `testedAt` lets the page show this answer even where it could not be kept; not for what was replaced meanwhile
+    return NextResponse.json(
+      { ...result, tools: undefined, probe: undefined, called: undefined, refusedOnCall: undefined, refusedAtDoor: undefined, onCall: undefined, ...(current ? { testedAt: startedAt.toISOString(), testRevision: revision } : {}) },
+      { headers: corsHeaders(request) }
+    );
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders(request) });

@@ -42,7 +42,7 @@ jest.mock('@/lib/db', () => {
   };
   return {
     prisma: {
-      $transaction: jest.fn(async (cb: Function) => cb({
+      $transaction: jest.fn(async (cb: (tx: unknown) => Promise<unknown>) => cb({
         botMcpServer: mockBotMcpServer,
         bot: mockBot,
         user: mockUser,
@@ -167,6 +167,29 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(data[0].serverUrl).toBe('https://example.com/mcp');
       // authConfig should NOT be in response
       expect(data[0].authConfig).toBeUndefined();
+    });
+
+    it('keeps a successful Test through renewal and reconnectedAt changes, then drops it on a new sign-in', async () => {
+      const url = `http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers`;
+      const server = { id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, serverUrl: 'https://example.com/mcp', authType: 'oauth', enabled: true };
+      async function read(signedInAt: number, token: string, previous?: string) {
+        (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([{
+          ...server, authConfig: 'encrypted:' + JSON.stringify({ accessToken: token, signedInAt }),
+          reconnectedAt: previous ? new Date(2000) : null, lastTestedAt: new Date(2000),
+          lastTestResult: { testRevision: previous, success: true, check: 'accepted' },
+        }]);
+        const response = await GET(new NextRequest(url), { params: Promise.resolve({ id: MOCK_BOT_ID }) });
+        return (await response.json())[0];
+      }
+      const first = await read(1000, 'old');
+      expect(first.testRevision).toEqual(expect.any(String));
+      const renewed = await read(1000, 'renewed', first.testRevision);
+      expect(renewed.testRevision).toBe(first.testRevision);
+      expect(renewed.lastTestResult.check).toBe('accepted');
+      const replaced = await read(1001, 'other', first.testRevision);
+      expect(replaced.testRevision).not.toBe(first.testRevision);
+      expect(replaced.lastTestResult).toBeNull();
+      expect(replaced.lastTestedAt).toBeNull();
     });
 
     it('returns what the bot server saw when it really used each server, with no Test needed (game #1819)', async () => {
@@ -617,6 +640,39 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['a new key', { authConfig: 'new-key' }, 'http://example.com'],
+      ['a new address with the key', { serverUrl: 'http://example.org/mcp', authConfig: 'new-key' }, 'https://example.com'],
+    ])('does not send %s over an address that is not https', async (_what, body, serverUrl) => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl, authType: 'bearer', authConfig: 'encrypted:old', enabled: true,
+      });
+      const request = new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const response = await PATCH(request, { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) });
+      expect(response.status).toBe(400);
+      expect((await response.json()).code).toBe('needs-https');
+      expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
+    });
+
+    it('counts taking the saved key out as a change: what worked with it is forgotten', async () => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', authConfig: 'encrypted:old', enabled: true,
+      });
+      (prisma.botMcpServer.update as jest.Mock).mockResolvedValue({ id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, createdAt: new Date(), updatedAt: new Date() });
+      const request = new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ authConfig: null }),
+      });
+      await PATCH(request, { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) });
+      expect((prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data).toMatchObject({ authConfig: null, lastWorkedAt: null, lastTestedAt: null });
+      expect(markToolReconnected).toHaveBeenCalledWith(MOCK_SERVER_ID, MOCK_USER_ID);
+    });
+
     it('should re-encrypt authConfig when it changes', async () => {
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
         id: MOCK_SERVER_ID,
@@ -685,6 +741,7 @@ describe('/api/bots/[id]/mcp-servers', () => {
     it.each([
       ['a new address', { serverUrl: 'https://new.example.com' }],
       ['the sign-in turned off', { authType: 'none' }],
+      ['a changed extra header', { headers: { 'x-tenant': 'other' } }],
     ])('calls %s a new connection: what failed was the old one, so a lost sign-in clears at once', async (_name, body) => {
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
         id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', enabled: true,
@@ -705,6 +762,80 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(markToolReconnected).toHaveBeenCalledWith(MOCK_SERVER_ID, MOCK_USER_ID);
     });
 
+    it.each([
+      ['api-key', 'key'],
+      ['bearer', 'access token'],
+    ])('asks for the %s again when the address changes, and saves nothing without it', async (authType, word) => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com/mcp', authType, authConfig: 'encrypted:saved', enabled: true,
+      });
+      const response = await PATCH(
+        new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl: 'https://elsewhere.example.org/mcp' }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
+      );
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toBe(`The address changed, so paste the ${word} again.`);
+      expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
+      expect(prisma.botMcpServer.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('asks for the extra headers again when the address changes', async () => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com/mcp', authType: 'none', headers: { 'x-tenant-key': 'k' }, enabled: true,
+      });
+      const response = await PATCH(
+        new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl: 'https://elsewhere.example.org/mcp' }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
+      );
+      expect(response.status).toBe(400);
+      expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
+    });
+
+    it('drops a sign-in’s tokens when the address changes, and keeps the app’s own details', async () => {
+      const stored = { clientId: 'c', clientSecret: 's', authorizeUrl: 'https://id.example.com/a', tokenUrl: 'https://id.example.com/t', accessToken: 'at', refreshToken: 'rt' };
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com/mcp', authType: 'oauth', authConfig: `encrypted:${JSON.stringify(stored)}`, enabled: true, createdAt: new Date(), updatedAt: new Date(),
+      });
+      (prisma.botMcpServer.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+      const response = await PATCH(
+        new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl: 'https://elsewhere.example.org/mcp' }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
+      );
+      expect(response.status).toBe(200);
+      const written = (prisma.botMcpServer.updateMany as jest.Mock).mock.calls[0][0].data.authConfig as string;
+      expect(JSON.parse(written.replace(/^encrypted:/, ''))).toMatchObject({ clientSecret: 's', accessToken: null, refreshToken: null });
+    });
+
+    it('does not carry a client secret to another token address', async () => {
+      const stored = { clientId: 'c', clientSecret: 's', authorizeUrl: 'https://id.example.com/a', tokenUrl: 'https://id.example.com/t' };
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com/mcp', authType: 'oauth', authConfig: `encrypted:${JSON.stringify(stored)}`, enabled: true, createdAt: new Date(), updatedAt: new Date(),
+      });
+      (prisma.botMcpServer.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+      await PATCH(
+        new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ authConfig: JSON.stringify({ tokenUrl: 'https://elsewhere.example.org/t' }) }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
+      );
+      const written = (prisma.botMcpServer.updateMany as jest.Mock).mock.calls[0][0].data.authConfig as string;
+      expect(JSON.parse(written.replace(/^encrypted:/, '')).clientSecret).toBeNull();
+    });
+
     it('does not call the same address or the same sign-in sent again a reconnection', async () => {
       (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
         id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', enabled: true,
@@ -721,6 +852,23 @@ describe('/api/bots/[id]/mcp-servers', () => {
         }),
         { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
       );
+      expect(markToolReconnected).not.toHaveBeenCalled();
+    });
+
+    it('does not rewrite the same address written another way, so a renewal under way still finds it', async () => {
+      (prisma.botMcpServer.findUnique as jest.Mock).mockResolvedValue({
+        id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, name: 'Server', serverUrl: 'https://example.com', authType: 'bearer', enabled: true,
+      });
+      (prisma.botMcpServer.update as jest.Mock).mockResolvedValue({ id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, createdAt: new Date(), updatedAt: new Date() });
+      await PATCH(
+        new NextRequest(`http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers/${MOCK_SERVER_ID}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serverUrl: 'https://EXAMPLE.com:443/' }),
+        }),
+        { params: Promise.resolve({ id: MOCK_BOT_ID, serverId: MOCK_SERVER_ID }) }
+      );
+      expect((prisma.botMcpServer.update as jest.Mock).mock.calls[0][0].data).toEqual({});
       expect(markToolReconnected).not.toHaveBeenCalled();
     });
 
