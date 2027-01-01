@@ -5,7 +5,7 @@
 import { NextRequest } from 'next/server';
 
 jest.mock('@/lib/db', () => ({
-  prisma: { world: { findFirst: jest.fn() }, worldMember: { findMany: jest.fn() } },
+  prisma: { world: { findFirst: jest.fn() }, ban: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn() } },
 }));
 
 import { prisma } from '@/lib/db';

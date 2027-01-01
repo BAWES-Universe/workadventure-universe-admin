@@ -11,6 +11,7 @@ import { prisma } from '@/lib/db';
 import { flag, parsePermissions } from '@/lib/permissions';
 import { accessFor } from '@/lib/role-access';
 import { isRestricted } from '@/lib/room-visibility';
+import { withoutBanned } from '@/lib/banned';
 import { ADMIN_KEY, EDITOR_KEY, EVERYONE_KEY, MEMBER_KEY } from '@/lib/roles';
 import { isSuperAdmin, superAdminEmails } from '@/lib/super-admin';
 import { seesHiddenRoles } from '@/lib/universe-route';
@@ -37,10 +38,13 @@ export async function roomsOpenByRoleFor(
   const gated = rooms.filter(isRestricted);
   if (gated.length === 0 || open.size === 0) return open;
 
-  const memberships = await db.worldMember.findMany({
-    where: { userId: { in: [...open.keys()] }, worldId: { in: [...new Set(gated.map((room) => room.world.id))] } },
-    select: { userId: true, worldId: true, tags: true, world: { select: { universeId: true } } },
-  });
+  const memberships = await withoutBanned(
+    await db.worldMember.findMany({
+      where: { userId: { in: [...open.keys()] }, worldId: { in: [...new Set(gated.map((room) => room.world.id))] } },
+      select: { userId: true, worldId: true, tags: true, world: { select: { universeId: true } } },
+    }),
+    db,
+  );
   if (memberships.length === 0) return open;
   const roles = await db.role.findMany({
     where: { universeId: { in: [...new Set(memberships.map((membership) => membership.world.universeId))] } },
@@ -88,6 +92,53 @@ export async function lockedRooms(
   return new Set((await lockedRows(viewer, where, options)).map((room) => room.id));
 }
 
+/** A room that is not public: the room, its world or its universe is private. */
+export const NOT_PUBLIC_ROOMS = {
+  OR: [{ isPublic: false }, { world: { isPublic: false } }, { world: { universe: { isPublic: false } } }],
+} satisfies Prisma.RoomWhereInput;
+
+/**
+ * Of the rooms `where` matches, the ids of those this person may not see at all, for lookups that name a room, or count
+ * its visits, to whoever holds an id: lockedRooms, and every other room that is not public unless they own the
+ * universe or are a member of the world with no ban from it. A super admin sees all.
+ */
+export async function unseenRooms(
+  viewer: { id: string; isSuperAdmin?: boolean } | null,
+  where: Prisma.RoomWhereInput,
+  options?: { editorsPass?: boolean },
+): Promise<Set<string>> {
+  if (viewer?.isSuperAdmin) return new Set();
+  const [unseen, closed] = await Promise.all([
+    lockedRooms(viewer, where, options),
+    prisma.room.findMany({
+      where: { AND: [where, NOT_PUBLIC_ROOMS] },
+      select: { id: true, world: { select: { id: true, universe: { select: { ownerId: true } } } } },
+    }),
+  ]);
+  const others = closed.filter((room) => !unseen.has(room.id) && (!viewer || room.world.universe.ownerId !== viewer.id));
+  if (!viewer) {
+    for (const room of others) unseen.add(room.id);
+    return unseen;
+  }
+  if (others.length === 0) return unseen;
+  const memberships = await prisma.worldMember.findMany({
+    where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] } },
+    select: { worldId: true, world: { select: { universeId: true } } },
+  });
+  const mine = new Set((await withoutBanned(memberships.map((row) => ({ ...row, userId: viewer.id })))).map((row) => row.worldId));
+  for (const room of others) if (!mine.has(room.world.id)) unseen.add(room.id);
+  return unseen;
+}
+
+/** As unseenRooms, where only the account's id is known: whether it is a super admin is looked up when it matters. */
+export async function unseenRoomsOfAccount(
+  userId: string,
+  where: Prisma.RoomWhereInput,
+  options?: { editorsPass?: boolean },
+): Promise<Set<string>> {
+  return unlessSuperAdmin(userId, await unseenRooms({ id: userId }, where, options));
+}
+
 /**
  * How many of each world's (or universe's) rooms are kept from this person, to take off the room count shown beside it:
  * a count must not tell of a room the list beside it leaves out.
@@ -123,10 +174,12 @@ async function lockedRows(
   const [open, edited] = await Promise.all([
     roomsOpenByRole(viewer.id, others, db),
     editorsPass
-      ? db.worldMember.findMany({
-          where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] }, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
-          select: { worldId: true },
-        })
+      ? db.worldMember
+          .findMany({
+            where: { userId: viewer.id, worldId: { in: [...new Set(others.map((room) => room.world.id))] }, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
+            select: { worldId: true, world: { select: { universeId: true } } },
+          })
+          .then((rows) => withoutBanned(rows.map((row) => ({ ...row, userId: viewer.id })), db))
       : [],
   ]);
   const edits = new Set(edited.map((membership) => membership.worldId));
@@ -148,10 +201,14 @@ export async function lockedRoomsOfAccount(
   where: Prisma.RoomWhereInput,
   options?: { editorsPass?: boolean; db?: Prisma.TransactionClient },
 ): Promise<Set<string>> {
-  const locked = await lockedRooms({ id: userId }, where, options);
-  if (locked.size === 0) return locked;
-  const user = await (options?.db ?? prisma).user.findUnique({ where: { id: userId }, select: { email: true } });
-  return isSuperAdmin(user?.email ?? null) ? new Set() : locked;
+  return unlessSuperAdmin(userId, await lockedRooms({ id: userId }, where, options), options?.db);
+}
+
+/** These rooms, or none of them for a super admin's account. */
+async function unlessSuperAdmin(userId: string, rooms: Set<string>, db: Prisma.TransactionClient = prisma): Promise<Set<string>> {
+  if (rooms.size === 0) return rooms;
+  const user = await db.user.findUnique({ where: { id: userId }, select: { email: true } });
+  return isSuperAdmin(user?.email ?? null) ? new Set() : rooms;
 }
 
 /**
@@ -207,10 +264,11 @@ export async function roomRuleOf(room: {
 
 /** Whether their tags there let them edit the world's rooms: the same check the room's own save makes. */
 export async function editsRoomsIn(userId: string, worldId: string): Promise<boolean> {
-  return !!(await prisma.worldMember.findFirst({
+  const membership = await prisma.worldMember.findFirst({
     where: { worldId, userId, tags: { hasSome: [ADMIN_KEY, EDITOR_KEY] } },
-    select: { id: true },
-  }));
+    select: { world: { select: { universeId: true } } },
+  });
+  return !!membership && (await withoutBanned([{ ...membership, userId, worldId }])).length > 0;
 }
 
 /** A role as "Who can enter" offers it. */

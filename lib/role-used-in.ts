@@ -11,6 +11,7 @@
  *   (the stored one can be stale). A room whose file cannot be read is counted, never guessed.
  */
 import { prisma } from '@/lib/db';
+import { withoutBanned } from '@/lib/banned';
 import { roomWamAddresses } from '@/lib/room-wam';
 import { isBlankWam } from '@/lib/map-storage';
 import { canSeeRoom, canSeeWorld, isRestricted } from '@/lib/room-visibility';
@@ -187,7 +188,8 @@ export async function computeUsedIn(input: UsedInInput): Promise<UsedIn> {
     }),
     prisma.worldMember.findMany({ where: { userId: viewer.id, world: { universeId } }, select: { worldId: true } }),
   ]);
-  const memberWorldIds = new Set(viewerWorlds.map((row) => row.worldId));
+  const memberships = viewerWorlds.map((row) => ({ worldId: row.worldId, userId: viewer.id, world: { universeId } }));
+  const memberWorldIds = new Set((await withoutBanned(memberships)).map((row) => row.worldId));
   const openByRole = await roomsOpenByRole(viewer.id, rooms as RoomRecord[]);
   const visible = (rooms as RoomRecord[]).filter((room) => canSeeRoom(room, viewer, memberWorldIds, openByRole));
   const universeWorldIds = worlds.map((world) => world.id);

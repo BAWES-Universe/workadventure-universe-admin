@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireSession } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
+import { withoutBanned } from '@/lib/banned';
 import { canSeeUniverse, canSeeWorld } from '@/lib/room-visibility';
 import { hiddenSystemOwnerId } from '@/lib/system-user';
 
@@ -34,8 +35,9 @@ export async function GET(request: NextRequest) {
       }),
       prisma.worldMember.findMany({ where: { userId: user.id }, select: { worldId: true, world: { select: { universeId: true } } } }),
     ]);
-    const memberWorldIds = new Set(memberships.map((membership) => membership.worldId));
-    const memberUniverseIds = new Set(memberships.map((membership) => membership.world.universeId));
+    const current = await withoutBanned(memberships.map((membership) => ({ ...membership, userId: user.id })));
+    const memberWorldIds = new Set(current.map((membership) => membership.worldId));
+    const memberUniverseIds = new Set(current.map((membership) => membership.world.universeId));
 
     const universeFavorites = favorites.filter((favorite) => favorite.worldId === null && favorite.universe);
     const worldFavorites = favorites.filter((favorite) => favorite.worldId !== null && favorite.world);

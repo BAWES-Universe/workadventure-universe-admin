@@ -8,7 +8,7 @@ jest.mock('@/lib/db', () => ({
   prisma: {
     $queryRaw: jest.fn(),
     room: { findMany: jest.fn() },
-    worldMember: { findMany: jest.fn() },
+    ban: { findMany: jest.fn(async () => []) }, worldMember: { findMany: jest.fn() },
   },
 }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn() }));
@@ -70,6 +70,7 @@ describe('GET /api/admin/rooms/recent', () => {
     jest.resetAllMocks();
     session.mockResolvedValue(alice);
     db.worldMember.findMany.mockResolvedValue([]);
+    (prisma as unknown as { ban: { findMany: jest.Mock } }).ban.findMany.mockResolvedValue([]);
   });
 
   it('asks only for the caller’s own visits', async () => {

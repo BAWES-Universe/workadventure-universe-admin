@@ -11,8 +11,13 @@ type ListedRoom = Prisma.RoomGetPayload<{
   };
 }>;
 
+// Public at every level: the room, its world and its universe
+const PUBLIC_ROOMS = { isPublic: true, world: { isPublic: true, universe: { isPublic: true } } } satisfies Prisma.RoomWhereInput;
+const PUBLIC_ROOMS_SQL = Prisma.sql`AND r.is_public = true
+  AND EXISTS (SELECT 1 FROM worlds pw JOIN universes pu ON pu.id = pw.universe_id WHERE pw.id = r.world_id AND pw.is_public = true AND pu.is_public = true)`;
+
 // GET /api/admin/templates/maps/[id]/rooms
-// Get all rooms using this template map (public endpoint)
+// Get the public rooms using this template map (public endpoint)
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -48,8 +53,7 @@ export async function GET(
     const total = await prisma.room.count({
       where: {
         templateMapId: id,
-        isPublic: true,
-        ...notSystemRoom(hidden),
+        AND: [PUBLIC_ROOMS, notSystemRoom(hidden)],
       },
     });
 
@@ -65,7 +69,7 @@ export async function GET(
         FROM rooms r
         LEFT JOIN room_accesses ra ON r.id = ra.room_id
         WHERE r.template_map_id = ${id}
-        AND r.is_public = true
+        ${PUBLIC_ROOMS_SQL}
         ${notSystem}
         GROUP BY r.id
         ORDER BY access_count DESC, r.created_at DESC
@@ -80,7 +84,7 @@ export async function GET(
         FROM rooms r
         LEFT JOIN favorites f ON r.id = f.room_id
         WHERE r.template_map_id = ${id}
-        AND r.is_public = true
+        ${PUBLIC_ROOMS_SQL}
         ${notSystem}
         GROUP BY r.id
         ORDER BY favorite_count DESC, r.created_at DESC
@@ -97,8 +101,7 @@ export async function GET(
           where: {
             id: { in: roomIds },
             templateMapId: id,
-            isPublic: true,
-            ...notSystemRoom(hidden),
+            AND: [PUBLIC_ROOMS, notSystemRoom(hidden)],
           },
           include: {
             world: {
@@ -131,8 +134,7 @@ export async function GET(
       rooms = await prisma.room.findMany({
         where: {
           templateMapId: id,
-          isPublic: true,
-          ...notSystemRoom(hidden),
+          AND: [PUBLIC_ROOMS, notSystemRoom(hidden)],
         },
         include: {
           world: {
