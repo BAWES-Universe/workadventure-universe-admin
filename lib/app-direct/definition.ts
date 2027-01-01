@@ -148,7 +148,8 @@ export const definitionSchema = z
     operations: z.array(operationSchema).min(1).max(40),
     /**
      * The one request that proves a key works. It must be an operation of this definition that changes nothing, and the form
-     * says what it will do. `rejected` are the answers that mean "not this key"; any other answer means it was accepted.
+     * says what it will do. `rejected` are the client errors, beside 401 and 403, that mean "not this key"; a timeout, a busy answer or a server error is no answer
+     * about the key, whatever is listed here; any other answer means it was accepted.
      */
     check: z
       .object({
@@ -314,6 +315,13 @@ export function canonicalJson(value: unknown): string {
 
 export const hashDefinition = (definition: Definition): string => createHash('sha256').update(canonicalJson(definition)).digest('hex');
 
+/**
+ * The hash a key form of a setup a Brick wrote carries. It is not the setup's own hash (`hashDefinition`, which the stored app keeps), so a version of Orbit that
+ * still runs a check on Save, reading such a form, finds it no longer valid and sends nothing: Save never does more than the form this version showed.
+ */
+export const hashFormDefinition = (definition: Definition): string =>
+  definition.service === 'custom' ? createHash('sha256').update(`${canonicalJson(definition)}|key-form:check-on-tap:v1`).digest('hex') : hashDefinition(definition);
+
 /** The mode a key is in (`test` or `live`), when the definition can tell. */
 export function keyMode(definition: Definition, key: string): 'test' | 'live' | null {
   if (!definition.modes) return null;
@@ -328,4 +336,21 @@ export function siteOf(host: string): string {
   if (labels.length <= 2) return host.toLowerCase();
   const tail = labels.slice(-2).join('.');
   return /^(co|com|org|net|gov|edu|ac)\.[a-z]{2}$/.test(tail) ? labels.slice(-3).join('.') : tail;
+}
+
+/** A timeout, a busy answer or a server's trouble says nothing about the key, whatever a setup declares. */
+export const isNoAnswerAboutTheKey = (status: number): boolean => status === 408 || status === 429 || status >= 500;
+
+/**
+ * Whether a status a setup listed (`check.rejected`) can mean "not this key": only a client refusal that is not "not found", "gone", "request timeout" or
+ * "too many requests" (a lookup's own missing thing answers 404). A setup cannot make a server's trouble, a busy answer or a missing record count against a key.
+ */
+const isListedRefusal = (rejected: number[], status: number): boolean => status >= 400 && status < 500 && status !== 404 && status !== 410 && !isNoAnswerAboutTheKey(status) && rejected.includes(status);
+
+/** Whether an answer to the check says the key is refused: 401 and 403 always, as on a call, and what the setup listed. */
+export const isCheckRefusal = (check: NonNullable<Definition['check']>, status: number): boolean => status === 401 || status === 403 || isListedRefusal(check.rejected, status);
+
+/** Whether an answer to `operationId` is one a setup a Brick wrote listed as "not this key". Only for that setup's one check operation. */
+export function isDeclaredRefusal(definition: Definition, operationId: string, status: number): boolean {
+  return definition.service === 'custom' && definition.check?.operation === operationId && isListedRefusal(definition.check.rejected, status);
 }

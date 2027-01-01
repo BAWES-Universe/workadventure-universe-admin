@@ -107,6 +107,11 @@ type Send = (target: { host: string; address: string; family: number; path: stri
 export interface GuardDeps {
   resolve?: Resolve;
   send?: Send;
+  /**
+   * Called after the name is resolved and checked, in the same step as the request is handed on. A caller that holds something the request must only be sent under (an
+   * order's lease) checks it here, so a name lookup that took long cannot let a request go out after what held it was taken over. Whatever it throws reaches the caller.
+   */
+  beforeSend?: () => Promise<void>;
 }
 
 const defaultResolve: Resolve = (host) => resolveHost(host);
@@ -247,6 +252,23 @@ export async function guardedRequest(request: GuardedRequest, deps: GuardDeps = 
   // Every address, not only the one used: a name that also points inside is refused whole
   if (!addresses.every((entry) => isPublicAddress(entry.address))) throw new GuardError('blocked', 'A private place');
   const chosen = addresses[0];
+  if (deps.beforeSend) {
+    // The caller's own check is inside the same deadline: one that is slow sends nothing (and says nothing of the service, which was never asked)
+    let stopHook: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        deps.beforeSend(),
+        new Promise<never>((_resolve, reject) => {
+          stopHook = setTimeout(() => reject(new GuardError('timeout', 'The check before sending took too long', true)), Math.max(0, request.timeoutMs - (Date.now() - startedAt)));
+        }),
+      ]);
+    } finally {
+      clearTimeout(stopHook);
+    }
+  }
+  // Recounted after the hook: the request gets only what is left, and none once the time is up
+  const timeLeftNow = request.timeoutMs - (Date.now() - startedAt);
+  if (timeLeftNow <= 0) throw new GuardError('timeout', 'No answer in time', !!deps.beforeSend);
   return (deps.send ?? defaultSend)({
     host,
     address: chosen.address,
@@ -255,7 +277,7 @@ export async function guardedRequest(request: GuardedRequest, deps: GuardDeps = 
     method: request.method,
     headers: request.headers,
     body: request.body,
-    timeoutMs: timeLeft,
+    timeoutMs: timeLeftNow,
     maxBytes: request.maxBytes,
   });
 }

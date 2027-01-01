@@ -328,7 +328,7 @@ run('using a key app, in a real database', () => {
     const opened = await askForKey(request(`/api/bots/${saraBrick}/app-key-forms`, { method: 'POST', token: SERVICE_TOKEN, body: { requesterKey: `sara-${tag}`, draft, source: 'https://docs.shiplink.com/api' } }), params({ id: saraBrick }));
     expect(opened.status).toBe(201);
     const view = await readKeyForm((await opened.json()).id, sara);
-    expect(view).toMatchObject({ mode: 'custom', name: 'ShipLink', host: 'api.shiplink.com', source: 'docs.shiplink.com', differentSite: false, check: 'Track a parcel' });
+    expect(view).toMatchObject({ mode: 'custom', name: 'ShipLink', host: 'api.shiplink.com', source: null, differentSite: false, check: null });
     const done = await submitKey({ requestId: (await prisma.appKeyRequest.findFirstOrThrow({ where: { ownerId: sara } })).id, ownerId: sara, key: 'shiplink-secret-123456' }, okCheck);
     const apps = await keyAppsOf(saraBrick);
     const ship = apps.find((app) => app.connectionId === done.id)!;
@@ -598,7 +598,25 @@ run('using a key app, in a real database', () => {
     mockSend.current = () => ({ status: 404 });
     const replace = await openKeyForm({ ownerId: sara, connectionId: id });
     await submitKey({ requestId: replace.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` });
-    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
+    const replaced = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
+    expect(replaced.signInLostAt).toBeNull();
+    // The owner's "Key stopped working" card ends with it, for every Brick that uses the App: nothing is left waiting for the next report
+    expect(replaced.noticesPendingAt).toBeNull();
+    expect(await prisma.userNotice.count({ where: { userId: sara, kind: 'tool-signin', dismissedAt: null } })).toBe(0);
+  });
+
+  it('finishes the stopped-key card of every replacement, not only one that found the key stopped when it was read', async () => {
+    const id = await connectGateway();
+    const [app] = await keyAppsOf(saraBrick);
+    mockSend.current = () => ({ status: 401 });
+    expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(502);
+    expect(await prisma.userNotice.count({ where: { userId: sara, kind: 'tool-signin', dismissedAt: null } })).toBeGreaterThan(0);
+    // What a replacement that read the connection before that refusal was written sees: nothing stopped, while the card is there
+    await prisma.appConnection.update({ where: { id }, data: { signInLostAt: null, signInLostStatus: null, noticesPendingAt: null } });
+    mockSend.current = () => ({ status: 404 });
+    const form = await openKeyForm({ ownerId: sara, connectionId: id });
+    await submitKey({ requestId: form.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` });
+    expect(await prisma.userNotice.count({ where: { userId: sara, kind: 'tool-signin', dismissedAt: null } })).toBe(0);
   });
 
   it('stops at once when it is taken away or disconnected, also for a chat that is already open', async () => {
@@ -613,6 +631,41 @@ run('using a key app, in a real database', () => {
     expect(await disconnect(sara, id)).toBe(true);
     expect((await call(saraStudio, studio.serverId, studio.definitionHash)).status).toBe(404);
     expect(await keyAppsOf(saraStudio)).toEqual([]);
+  });
+
+  it('marks a setup a Brick wrote as stopped when its own check operation gets a status it declared as a refusal, and no other operation does', async () => {
+    const operation = (id: string) => ({ id, label: id, method: 'GET', path: `/v1/${id}`, params: [], returns: ['status'], category: 'lookUp' });
+    const draft = { version: 1, service: 'custom', name: 'ShipLink', short: 'ShipLink', origin: 'https://api.shiplink.com', placement: { in: 'header', name: 'X-Api-Key', scheme: 'none' }, operations: [operation('track'), operation('other')], check: { operation: 'track', arguments: {}, rejected: [400] } };
+    const form = await openKeyForm({ ownerId: sara, draft });
+    const connection = await submitKey({ requestId: form.id, ownerId: sara, key: 'shiplink-secret-123456' });
+    const [app] = await keyAppsOf(saraBrick);
+    expect(app.working).toBe(true);
+    const run = (operationId: string, callId: string) =>
+      runKeyApp({ botId: saraBrick, serverId: app.serverId, requesterKey: `sara-${tag}`, callId: `${callId}-${tag}`, operation: operationId, arguments: {}, definitionHash: app.definitionHash }, { resolve: async () => [{ address: '93.184.216.34', family: 4 }], send: async () => ({ status: 400, redirected: false, body: '{}', truncated: false, contentType: null }) });
+    // The same status from an operation that is not the check is an ordinary failure
+    expect(await run('other', 'o')).toMatchObject({ status: 'done', ok: false, httpStatus: 400 });
+    expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
+    // From the check operation it is the service refusing the key
+    expect(await run('track', 't')).toEqual({ status: 'key_rejected', httpStatus: 400 });
+    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).signInLostAt).not.toBeNull();
+    expect((await keyAppsOf(saraBrick))[0].working).toBe(false);
+  });
+
+  it('does not let a setup a Brick wrote stop its owner’s good key with a status that is not a refusal of the key', async () => {
+    const operation = (id: string) => ({ id, label: id, method: 'GET', path: `/v1/${id}`, params: [], returns: ['status'], category: 'lookUp' });
+    const draft = { version: 1, service: 'custom', name: 'ShipLink', short: 'ShipLink', origin: 'https://api.shiplink.com', placement: { in: 'header', name: 'X-Api-Key', scheme: 'none' }, operations: [operation('track')], check: { operation: 'track', arguments: {}, rejected: [429, 503, 408, 404, 410, 422] } };
+    const form = await openKeyForm({ ownerId: sara, draft });
+    await submitKey({ requestId: form.id, ownerId: sara, key: 'shiplink-secret-123456' });
+    const [app] = await keyAppsOf(saraBrick);
+    const run = (status: number, callId: string) =>
+      runKeyApp({ botId: saraBrick, serverId: app.serverId, requesterKey: `sara-${tag}`, callId: `${callId}-${tag}`, operation: 'track', arguments: {}, definitionHash: app.definitionHash }, { resolve: async () => [{ address: '93.184.216.34', family: 4 }], send: async () => ({ status, redirected: false, body: '{}', truncated: false, contentType: null }) });
+    for (const status of [429, 503, 408, 404, 410]) {
+      expect(await run(status, `s${status}`)).toMatchObject({ status: 'done', ok: false, httpStatus: status });
+      expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
+    }
+    // A client refusal it declared still counts
+    expect(await run(422, 's422')).toEqual({ status: 'key_rejected', httpStatus: 422 });
+    expect((await keyAppsOf(saraBrick))[0].working).toBe(false);
   });
 
   it('is never written to a room bot, even by a direct write', async () => {
@@ -683,6 +736,43 @@ run('using a key app, in a real database', () => {
       const row = await prisma.appConnection.findUniqueOrThrow({ where: { id } });
       expect(row.signInLostAt).toBeNull();
       expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
+    });
+
+    // The key was replaced after this call read it but before the request's start stamp, so the replacement is not "newer" than the call by time
+    // alone: only the key's version tells the call's answer is about the old key
+    const replacedBeforeTheStamp = async (id: string) => {
+      const form = await openKeyForm({ ownerId: sara, connectionId: id });
+      await submitKey({ requestId: form.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` }, okCheck);
+      await prisma.appConnection.update({ where: { id }, data: { reconnectedAt: new Date(0) } });
+    };
+
+    it('never lets a refusal for the old key stop the new one, even when the replacement is older than the call by the clock', async () => {
+      const id = await connectGateway();
+      const [app] = await keyAppsOf(saraBrick);
+      let swapped = false;
+      mockSend.current = async () => {
+        if (swapped) return { status: 404 };
+        swapped = true;
+        await replacedBeforeTheStamp(id);
+        return { status: 401 };
+      };
+      expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(502);
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
+      expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
+    });
+
+    it('never lets a service that did not answer the old key mark the new one as not answering', async () => {
+      const id = await connectGateway();
+      const [app] = await keyAppsOf(saraBrick);
+      let swapped = false;
+      mockSend.current = async () => {
+        if (swapped) return { status: 404 };
+        swapped = true;
+        await replacedBeforeTheStamp(id);
+        throw new GuardError('timeout', 'No answer in time');
+      };
+      expect((await (await call(saraBrick, app.serverId, app.definitionHash)).json()).code).toBe('unavailable');
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).noAnswerAt).toBeNull();
     });
 
     it('clears a refusal another call reported while this one was out, and never one for a key that was replaced', async () => {
