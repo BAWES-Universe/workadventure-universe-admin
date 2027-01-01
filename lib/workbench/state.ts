@@ -92,10 +92,14 @@ export async function pauseCodeJobs(reason: string, userId: string | null = null
 }
 
 /** A super admin turns code jobs back on after looking at why they stopped. */
-export async function resumeCodeJobs(userId: string): Promise<CodeJobPause> {
+export async function resumeCodeJobs(userId: string, only?: CodeJobPause): Promise<CodeJobPause> {
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${STATE_LOCK}))`;
-    const value = { paused: false } as Prisma.InputJsonValue;
+    if (only) {
+      const current = await readCodeJobPause(tx);
+      if (!current.paused || current.reason !== only.reason || current.at !== only.at) return current;
+    }
+    const value = { paused: false, resumedAt: new Date().toISOString() } as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     return { paused: false, reason: null, at: null };
   });
