@@ -158,7 +158,7 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
 
 /**
  * The file a note brought goes on the job's own list, to be copied onto the computer before the agent reads the note. One given already stays as it is; one whose copy failed or was taken off is tried again.
- * One taken off by itself, or being taken off (`removing`), comes back under a name the job has never used: a removal or a copy still on its way names an old path, and can neither touch the new copy nor settle its row.
+ * A file given again comes back under a name the job has never used: a removal or a copy still on its way names an old path, and can neither touch the new copy nor settle its row.
  * That name carries the number of the note that brought it back (`seq` only ever goes up), and once a job has one such name every file added to it is named so too, so a name left behind is never handed out again.
  * The mark is not part of what a person reads (`shownName`): the names under the marks stay unlike one another.
  * One taken back AFTER its copy stays so: the job's folder went with it, and the job ends on it.
@@ -173,9 +173,7 @@ async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { i
     const name = held.some((one) => one !== shownName(one)) ? nameAgain(held) : freeName(file.name.slice(0, 255), held);
     await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name, bytes: file.bytes, added: true, fileNumber: file.number } });
   } else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removing' || given.state === 'dropped' || given.state === 'removed') {
-    const takenAlone = given.state === 'removing' || given.state === 'dropped';
-    const name = takenAlone ? nameAgain(await others()) : undefined;
-    await tx.computerJobInput.update({ where: { id: given.id }, data: { ...(name ? { name } : {}), state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true, ...(given.copiedAt ? { arrivedBeforeAt: given.copiedAt } : {}) } });
+    await tx.computerJobInput.update({ where: { id: given.id }, data: { name: nameAgain(await others()), state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true, ...(given.copiedAt ? { arrivedBeforeAt: given.copiedAt } : {}) } });
   }
 }
 

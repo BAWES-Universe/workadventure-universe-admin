@@ -878,7 +878,8 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   // way it was given: the job's folder was taken off with it, and no path in it is given again. A file added later whose copy never worked is not this: the job goes on without it (`skipped`, below)
   const failedBefore = rows.find((row) => row.state === 'failed' && (!row.added || row.copiedAt !== null));
   if (failedBefore) return { ok: false, reason: 'file_failed', file: shownName(failedBefore.name), why: (failedBefore.failWhy as CopyFailure | null) ?? 'machine' };
-  const markFailed = async (id: string, from: string[], why: CopyFailure) => prisma.computerJobInput.updateMany({ where: { id, state: { in: from } }, data: { state: 'failed', failWhy: why, copyingAt: null, claimId: null } });
+  // `name`: only the row as this ask read it. One given again since has another name, and is not failed for what was wrong with this ask
+  const markFailed = async (id: string, from: string[], why: CopyFailure, name?: string) => prisma.computerJobInput.updateMany({ where: { id, ...(name ? { name } : {}), state: { in: from } }, data: { state: 'failed', failWhy: why, copyingAt: null, claimId: null } });
   // A copy taken back takes the job's whole folder with it: the others that were on the computer are not there any more either, and say so
   const othersGone = async (id: string) => prisma.computerJobInput.updateMany({ where: { jobId, id: { not: id }, state: 'copied' }, data: { state: 'removed' } });
   // "Try again" carries the files of the job it continues (as added ones). The new job was asked for without them: one of those that is no longer theirs, or no longer there, costs it that file and no more
@@ -993,7 +994,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
     if (!checked.ok) {
       const why: CopyFailure = checked.reason === 'file_gone' ? 'gone' : 'not_yours';
-      await markFailed(row.id, ['pending'], why);
+      await markFailed(row.id, ['pending'], why, row.name);
       return notCopied(why);
     }
     const link = input.links?.[row.id];
@@ -1024,7 +1025,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     };
     if (!linkOk(link)) {
       // A bad link fails a row that is still `pending` and nothing else: a copy another request began is its own to settle
-      const failed = await markFailed(row.id, ['pending'], 'link');
+      const failed = await markFailed(row.id, ['pending'], 'link', row.name);
       if (failed.count > 0) return notCopied('link');
       const other = await standing();
       if (other) return other;

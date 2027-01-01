@@ -2183,6 +2183,79 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(names.map(shownName)).toEqual(['old.mp3', 'old.mp3', 'old.mp3', '(2) old.mp3']);
     });
 
+    it('a file given back again and again keeps its newest copy: a removal, a copy or a bad link that finishes late touches neither it nor its row', async () => {
+      const { jobId, old, sara } = await carriedOn('again');
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'old.mp3' } });
+      const other = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'new.mp3' } });
+      const now = () => prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } });
+      const takenOffAndGivenAgain = async () => {
+        await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'dropped' } });
+        expect(await tell(sara, jobId, [{ ref: old.number }])).toMatchObject({ ok: true });
+        return (await now()).name;
+      };
+      const copying = (command: string) => command.includes('--max-filesize');
+
+      // A removal that is slow to answer: meanwhile the file comes back, is copied, is taken off and comes back once more
+      await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'removing', failWhy: 'gone' } });
+      let held = false;
+      let newest = '';
+      fake.execAnswer = async (command) => {
+        if (!held && command === removeOneCommand(jobId, 'old.mp3')) {
+          held = true;
+          expect(await tell(sara, jobId, [{ ref: old.number }])).toMatchObject({ ok: true });
+          expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true });
+          await takenOffAndGivenAgain();
+          expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true });
+          newest = (await now()).name;
+        }
+        return {};
+      };
+      fake.commands.length = 0;
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: false, reason: 'not_running' });
+      expect(await now()).toMatchObject({ name: newest, state: 'copied', copiedAt: expect.any(Date), failWhy: null });
+      expect(fake.commands.some((entry) => entry.command === removeOneCommand(jobId, newest))).toBe(false);
+      expect(await prisma.computerJobInput.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ name: 'new.mp3', state: 'copied' });
+      // What the runner is told is what is kept
+      const listed = await bringJobFiles(jobId, {});
+      expect(listed).toMatchObject({ ok: true });
+      expect((listed as { ready: Array<{ name: string; path: string }> }).ready).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'old.mp3', path: copiedPath(jobId, newest) }),
+        expect.objectContaining({ name: 'new.mp3', path: copiedPath(jobId, 'new.mp3') }),
+      ]));
+
+      // A copy that is slow to answer, for a name the file no longer has: its receipt settles nothing
+      const before = await takenOffAndGivenAgain();
+      held = false;
+      fake.execAnswer = async (command) => {
+        if (!held && copying(command)) {
+          held = true;
+          newest = await takenOffAndGivenAgain();
+        }
+        return {};
+      };
+      await bringJobFiles(jobId, { links: { [row.id]: LINK } });
+      expect(newest).not.toBe(before);
+      expect(await now()).toMatchObject({ name: newest, state: 'pending', copiedAt: null, claimId: null });
+      // Asked again without links (as after a restart) it is still to be copied; with one it arrives under its newest name
+      fake.execAnswer = async () => ({});
+      expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, pending: [expect.objectContaining({ id: row.id, name: 'old.mp3' })] });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: expect.arrayContaining([expect.objectContaining({ name: 'old.mp3', path: copiedPath(jobId, newest) })]) });
+
+      // A bad link sent for an earlier name does not fail the one given since (the other file's copy is where it is given again)
+      await takenOffAndGivenAgain();
+      await prisma.computerJobInput.update({ where: { id: other.id }, data: { state: 'pending', copiedAt: null, createdAt: new Date(0) } });
+      held = false;
+      fake.execAnswer = async (command) => {
+        if (!held && copying(command)) {
+          held = true;
+          newest = await takenOffAndGivenAgain();
+        }
+        return {};
+      };
+      await bringJobFiles(jobId, { links: { [other.id]: LINK, [row.id]: 'http://files.example.test/not-https' } });
+      expect(await now()).toMatchObject({ name: newest, state: 'pending', failWhy: null });
+    });
+
     /** The server stopped after the file was marked as taken back and before the computer answered the removal. */
     async function stoppedMidRemoval(name: string) {
       const { jobId, old } = await carriedOn(name);
