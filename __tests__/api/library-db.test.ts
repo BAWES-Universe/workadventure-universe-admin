@@ -46,6 +46,7 @@ import {
 } from '@/lib/library-service';
 import { clearTeamCopyReports, listLibraryTeams, reportTeamCopy } from '@/lib/library-game';
 import { followPublish, followTeamCopy } from '@/lib/library-follow';
+import { acceptOffer, startOffer } from '@/lib/ownership-offer';
 import { POST as teamsRoute } from '@/app/api/library/teams/route';
 import { closePlatformReport, openPlatformReports } from '@/lib/library-platform-reports';
 import { DELETE as putBackRoute, GET as reportsRoute, PATCH as closeRoute, POST as removeRoute } from '@/app/api/admin/library-reports/route';
@@ -482,6 +483,61 @@ run('the team Library (real database)', () => {
       await withdrawTeamCopy(item.id, personOf('maker'), ctx());
       await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 2 }, ctx());
       expect(await publish(source.id, 3)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
+    test('an add that says nothing about following does not follow', async () => {
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = (await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1 }, ctx())).item;
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    /** A team of its own that `owner` made, with `other` in it, so its ownership can be passed on. */
+    const teamToPassOn = async (key: string, owner: string, other: string) => {
+      await makeUniverse(key, owner);
+      await join(key, other);
+      return { id: universes[key], name: `Team ${key}`, ownerId: people[owner].id };
+    };
+    const passOn = async (universe: { id: string; name: string; ownerId: string }, to: string) => {
+      const offer = await startOffer({ universe, by: { id: universe.ownerId, isSuperAdmin: false }, toUserId: people[to].id, typedName: universe.name });
+      await acceptOffer({ offerId: offer.id, userId: people[to].id });
+    };
+    const addTo = async (universeId: string, artifactId: string) => (await addTeamCopy({ universeId, person: personOf('maker'), artifactId, version: 1, follow: true }, ctx())).item;
+    const later = () => new Promise((done) => setTimeout(done, 20));
+
+    test('owning the team later does not bring back a follow that ended when its maker left', async () => {
+      await makeUser('passer');
+      const team = await teamToPassOn('left', 'passer', 'maker');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await addTo(team.id, source.id);
+      await later();
+      await leaveUniverse(prisma, team.id, people.maker.id);
+      await join('left', 'maker');
+      await passOn(team, 'maker');
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    test('handing the team on does not end its maker’s follow, also when they had no membership of their own', async () => {
+      await makeUser('heir');
+      const team = await teamToPassOn('handed', 'maker', 'heir');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await addTo(team.id, source.id);
+      await later();
+      await passOn(team, 'heir');
+      expect(await publish(source.id, 2)).toMatchObject([{ result: 'updated' }]);
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
+    test('a member who follows keeps following when the team becomes theirs', async () => {
+      await makeUser('giver');
+      const team = await teamToPassOn('given', 'giver', 'maker');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await addTo(team.id, source.id);
+      await later();
+      await passOn(team, 'maker');
+      expect(await publish(source.id, 2)).toMatchObject([{ result: 'updated' }]);
       expect(await versions(item.id)).toEqual([1, 2]);
     });
 

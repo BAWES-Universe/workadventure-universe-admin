@@ -20,8 +20,9 @@ const ATTEMPTS = 3;
 /** Is the maker still the unbroken member they were when the item began to follow them? */
 export async function follows(item: { universeId: string; addedById: string | null; followsSince: Date | null }, userId: string, now: Date, db: Prisma.TransactionClient = prisma): Promise<boolean> {
   if (!item.followsSince || item.addedById !== userId || !(await libraryAccess(item.universeId, userId, now, db))) return false;
-  const universe = await db.universe.findUnique({ where: { id: item.universeId }, select: { ownerId: true } });
-  if (universe?.ownerId === userId) return true;
+  const universe = await db.universe.findUnique({ where: { id: item.universeId }, select: { ownerId: true, ownerSince: true } });
+  // Its owner since before then (no date: since they made it). Ownership got later does not bring back a follow that ended
+  if (universe?.ownerId === userId && (!universe.ownerSince || universe.ownerSince <= item.followsSince)) return true;
   const member = await db.universeMember.findUnique({ where: { universeId_userId: { universeId: item.universeId, userId } }, select: { joinedAt: true } });
   return !!member && member.joinedAt <= item.followsSince;
 }

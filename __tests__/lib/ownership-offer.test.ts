@@ -16,11 +16,11 @@ const mockPrisma = {
 };
 jest.mock('@/lib/db', () => ({ get prisma() { return mockPrisma; } }));
 jest.mock('@/lib/notices', () => ({ addNotice: jest.fn(async () => true), clearNotices: jest.fn(async () => undefined) }));
-jest.mock('@/lib/universe-members', () => ({ joinUniverse: jest.fn(async () => []) }));
+jest.mock('@/lib/universe-members', () => ({ joinUniverse: jest.fn(async () => []), memberSinceOwning: jest.fn(async () => undefined) }));
 jest.mock('@/lib/roles', () => ({ ADMIN_KEY: 'admin', ensureBuiltInRoles: jest.fn(async () => undefined) }));
 
 import { addNotice, clearNotices } from '@/lib/notices';
-import { joinUniverse } from '@/lib/universe-members';
+import { joinUniverse, memberSinceOwning } from '@/lib/universe-members';
 import { ensureBuiltInRoles } from '@/lib/roles';
 import { OfferError, acceptOffer, declineOffer, mayOffer, startOffer, takeBackOffer } from '@/lib/ownership-offer';
 import { endOfferIfLeft } from '@/lib/ownership-offer-ends';
@@ -192,6 +192,8 @@ describe('accepting', () => {
       [mockTx, { universeId: 'u1', userId: 'lab', worlds: everywhere, roles: admin }],
       [mockTx, { universeId: 'u1', userId: 'yousef', worlds: everywhere, roles: admin }],
     ]);
+    // The old owner's membership reaches back to when they came to own it, in the same transaction
+    expect(memberSinceOwning).toHaveBeenCalledWith(mockTx, universe);
     expect(mockPrisma.universe.updateMany).toHaveBeenCalledWith({
       where: { id: 'u1', ownerId: 'yousef' },
       data: { ownerId: 'lab', ownerSince: expect.any(Date), previousOwnerId: 'yousef' },
