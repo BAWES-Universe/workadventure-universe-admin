@@ -5,6 +5,7 @@ import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { openRequestFor } from '@/lib/meter-requests';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
+import { connectedAppReceipts, type ConnectedAppReceipt } from '@/lib/connected-app-receipts';
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
 import { goalUsage, type GoalUsage } from '@/lib/goal-usage';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
@@ -73,6 +74,7 @@ export interface MemberUsage {
   extra: { until: string } | null;
   /** One line for each finished task, newest first (paying spec 3, part O4): what it used and who paid. Empty when none, or when it could not be read. */
   activity: ActivityItem[];
+  connectedApps?: ConnectedAppReceipt[];
   /** Instant Apps credit, in dollars. Missing (null) when nobody has been given any: no section. */
   apps?: MoneyLine | Unavailable | null;
   /** Extra credit someone has now, one amount for everything it covers. */
@@ -204,6 +206,10 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     storage = null;
   }
   // A receipt that cannot be read leaves the list empty, never the whole page: the bars above are what the person came for
+  const connectedApps = await connectedAppReceipts(personId, now).catch(() => {
+    console.error('[Usage] Could not read connected Apps');
+    return [];
+  });
   const activity = await activityFor(personId).catch((error) => {
     console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
     return [];
@@ -212,5 +218,5 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read the shared Bricks:', error instanceof Error ? error.message : 'unknown');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity, goals, ...(shared.length > 0 ? { shared } : {}) };
+  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: money.apps, credit: money.credit, activity, goals, ...(connectedApps.length > 0 ? { connectedApps } : {}), ...(shared.length > 0 ? { shared } : {}) };
 }
