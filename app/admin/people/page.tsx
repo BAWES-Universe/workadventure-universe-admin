@@ -238,7 +238,7 @@ function Panel({
           <p className="text-sm text-muted-foreground">
             {momentWords(person.stop.at, undefined, ar)}
             {person.stop.kind === "computer" &&
-              (ar ? ". يستأنف العمل المتوقف تلقائيًا عند منح المزيد." : ". Work that stopped goes on by itself if you give more.")}
+              (ar ? ". يستأنف العمل المتوقف تلقائيًا عند منح المزيد، وبعض المهام تسأل الشخص أولًا." : ". Work that stopped goes on by itself if you give more. Some jobs ask the person first.")}
             {(person.stop.kind === "apps_shared" || person.stop.kind === "voice_shared") &&
               (ar ? ". ارفع الحدّ من صفحة الحدود فهو مشترك بين الجميع." : ". Raise it on the Limits page: it is shared by everyone.")}
           </p>
