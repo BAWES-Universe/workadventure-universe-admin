@@ -18,9 +18,9 @@ export function instantWaitMinutes(pause: InstantPause, waits: Waits): number {
   return Math.min(window * 2 ** Math.max(0, (pause.strikes ?? 1) - 1), Math.max(window, waits.longestWaitMinutes));
 }
 
-/** When a stopped Instant is next tried: after that wait, from the stop or from the last try. */
+/** When a stopped Instant is next tried: after that wait, from the stop or from the last try. Never, for one nothing tries by itself. */
 export function instantRetryAt(pause: InstantPause, waits: Waits): string | null {
-  if (!pause.paused) return null;
+  if (!pause.paused || pause.reason === 'manual' || pause.reason === 'unreadable') return null;
   if (pause.retryAt) return pause.retryAt;
   const at = pause.at ? Date.parse(pause.at) : NaN;
   return Number.isNaN(at) ? null : new Date(at + instantWaitMinutes(pause, waits) * 60_000).toISOString();
@@ -53,11 +53,12 @@ export async function instantPauseNow(now: Date = new Date(), adapter: ReadyMade
   const again = pause.reason === 'provider_empty' ? limits.emptyRetryMinutes : limits.pauseWindowMinutes;
   if (due && now.getTime() < Date.parse(due)) return pause;
   try {
-    if (!(await claimInstantRetry(pause, now, again))) return getInstantPause();
+    const claim = await claimInstantRetry(pause, now, again);
+    if (!claim) return getInstantPause();
     if (isPriceFault(pause.reason)) {
       if (!(await pricesCheckOut(adapter))) return getInstantPause();
     }
-    const after = await resumeInstant(null, pause, now);
+    const after = await resumeInstant(null, pause, now, claim);
     if (!after.paused) console.warn(`[Instant] Back on after stopping for: ${pause.reason}`);
     return after;
   } catch (error) {

@@ -198,10 +198,19 @@ function changeValue(row: Limit, ar: boolean) {
 /** Every limit that differs between before and after, newest save first. A save that changed nothing anyone sees gives no line. */
 export function changeLines(changes: LimitChange[], ar = false): ChangeLine[] {
   return changes.flatMap((change) => {
-    const before = new Map(rowsOf(change.setting, change.before, ar).map((row) => [row.id, changeValue(row, ar)]));
+    const before = new Map(rowsOf(change.setting, change.before, ar).map((row) => [row.id, { value: row.value, words: changeValue(row, ar) }]));
     return rowsOf(change.setting, change.after, ar).flatMap((row) => {
-      const from = before.get(row.id);
-      const to = changeValue(row, ar);
+      const prior = before.get(row.id);
+      let from = prior?.words;
+      let to = changeValue(row, ar);
+      // Two values can round to the same words: then both are written with as many digits as tell them apart
+      if (prior && from === to && prior.value !== row.value) {
+        const write = (value: number, digits?: number) => value.toLocaleString('en', { maximumFractionDigits: digits });
+        let digits = 4;
+        while (digits < 20 && write(prior.value, digits) === write(row.value, digits)) digits += 1;
+        from = prior.words.replace(write(prior.value), write(prior.value, digits));
+        to = to.replace(write(row.value), write(row.value, digits));
+      }
       const code = change.setting === 'code-job-limits';
       const label = !ar || (change.setting === 'meter' && !['computerMonth', 'rolloutBudget'].includes(row.id)) ? row.label
         : code && row.id === 'exposureCeilingMicros' ? 'أقصى تكلفة شهرية لمهام البرمجة'

@@ -6,7 +6,7 @@
 import { prisma } from '@/lib/db';
 import type { ReadyMadeAdapter } from '@/lib/app-adapter/types';
 import { instantPauseNow, restartInstant } from '@/lib/instant/recover';
-import { getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
+import { claimInstantRetry, getInstantPause, pauseInstant, resumeInstant, saveInstantLimits } from '@/lib/instant/state';
 import { instantListedPrices } from '@/lib/instant/values';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -54,6 +54,25 @@ run('Instant comes back by itself', () => {
     const back = later(wait + 1);
     expect(await instantPauseNow(back, adapter)).toMatchObject({ paused: false, resumedAt: back.toISOString() });
     expect(asked).not.toHaveBeenCalled();
+  });
+
+  it('a try that a later try has taken over lifts nothing', async () => {
+    await pauseInstant('price_drift');
+    const { adapter: listed } = prices(() => 'as_listed');
+    let taken = false;
+    const slow = {
+      instant: {
+        tool: async (tool: string) => {
+          // This read is so slow that its wait ran out and another ask took the next try
+          if (!taken) {
+            taken = true;
+            await claimInstantRetry(await getInstantPause(), later(62), 30);
+          }
+          return listed.instant!.tool(tool);
+        },
+      },
+    } as unknown as ReadyMadeAdapter;
+    expect(await instantPauseNow(later(31), slow)).toMatchObject({ paused: true, reason: 'price_drift' });
   });
 
   it.each(['price_drift', 'price_over_top'])('after %s it comes back only once no price is higher than the table’s', async (reason) => {

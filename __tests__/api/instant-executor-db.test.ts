@@ -717,6 +717,40 @@ run('the bounded Instant executor, in a real database', () => {
     });
   });
 
+  describe('resting and letting go, at the edges', () => {
+    it('a run whose day ends while the books are asked, and they do not answer, rests nothing', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      const f = fakeFunds(1_000_000);
+      let clock: jest.SpyInstance | undefined;
+      f.funds.settle.mockImplementationOnce(async () => {
+        const dayLater = Date.now() + 25 * 60 * MIN;
+        clock = jest.spyOn(Date, 'now').mockReturnValue(dayLater);
+        return { ok: false as const };
+      });
+      p.script.runs.push({ kind: 'done', successful: true, data: {}, error: null, logId: 'slow', chargeMicros: TOP * 5 });
+      try {
+        await runInstant(ask(), { adapter: p.adapter, funds: f.funds });
+      } finally {
+        clock?.mockRestore();
+      }
+      expect(await heldInstantTools()).toEqual({});
+    });
+
+    it('offers nothing when reading a resting action’s price stops Instant', async () => {
+      await setLimits();
+      const p = fakeProvider();
+      setAdapterForTests({ instant: { ...p.instant, tool: async () => ({ instantSupported: true, priceWords: '$999 per call', description: 'x', inputSchema: { type: 'object', properties: {} } }) } } as unknown as ReadyMadeAdapter);
+      setInstantFunds(fakeFunds(1_000_000).funds);
+      // Its day of rest is over, so the ask reads its price, and the price has gone up
+      const value = { EXA_SEARCH: { chargedMicros: 900_000, units: 1, times: 1, at: new Date(Date.now() - 25 * 60 * MIN).toISOString() } };
+      await prisma.appSetting.create({ data: { key: 'instant-held-tools', value } });
+      const answer = await (await toolsRoute(new NextRequest(`http://localhost/api/instant/tools?botId=${brick}`, { headers: { authorization: `Bearer ${SERVICE_TOKEN}` } }))).json();
+      expect(await getInstantPause()).toMatchObject({ paused: true, reason: 'price_drift' });
+      expect(answer.tools).toEqual([]);
+    });
+  });
+
   describe('a failure never costs the person, and our provider charge stays on our books (test 5)', () => {
     it('releases the whole hold when the tool ran and did not work, and records our own charge from the log', async () => {
       await setLimits();
@@ -4564,7 +4598,10 @@ run('the bounded Instant executor, in a real database', () => {
         const one = await released(p, f);
         // The action was stopped before this run went out
         const before = new Date((one.row.sentAt ?? one.row.createdAt).getTime() - MIN);
+        // A rest begins when it is saved, so the clock is what says it began back then
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(before.getTime());
         await prisma.$transaction((tx) => holdInstantTool(tx, { ...one.row, sentAt: new Date(before.getTime() - MIN) }, TOP + 1, before));
+        clock.mockRestore();
         expect(await counted()).toEqual(['EXA_SEARCH']);
         await prisma.$transaction((tx) => applyLateEvidence(one.row, p.line(one.row.providerUserId, status, charge), tx, new Date(one.at.getTime() + 60 * MIN)));
         expect(await counted()).toEqual(left);
