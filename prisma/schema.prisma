@@ -10,6 +10,7 @@ datasource db {
 model User {
   ownerFacts OwnerFact[]
   brickCorrections BrickCorrection[]
+  brickHandovers BrickHandover[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -1310,9 +1311,13 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
+  // The saved handover note this Brick was started from (universe-ux #145). Only its owner's own chat with it reads the note; the
+  // Brick carries none of its words, so a visit or a template copies nothing
+  startHandoverId     String?  @map("start_handover_id")
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
+  startHandover BrickHandover? @relation(fields: [startHandoverId], references: [id], onDelete: SetNull)
   madeBricks  Bot[] @relation("BrickMadeBy")
   owner User? @relation("BotOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   createdBy User? @relation("BotCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
@@ -1356,6 +1361,7 @@ model Bot {
   @@index([ownerId])
   @@index([goneAt])
   @@index([madeByBrickId])
+  @@index([startHandoverId])
   @@map("bots")
 }
 
@@ -1750,6 +1756,8 @@ model BrickItemRun {
   headline         String?   @db.VarChar(120)
   /// Set when that message left news for the next one, to the report's own outcome. Kept beside the report, which an older Orbit reads strictly.
   deliveredMore    String?   @map("delivered_more") @db.VarChar(10)
+  // What a run that went over the owner's chats at night left for them (universe-ux #135): [{ text, kind, fact? }]
+  notes            Json?
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
   complete         Boolean   @default(false)
 
@@ -6419,4 +6427,24 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
+}
+
+// Handover notes are kept for their owners even after the original Brick has gone.
+model BrickHandover {
+  id                 String   @id @default(uuid())
+  ownerId            String   @map("owner_id")
+  // The Brick it is about. No relation: the note outlives the Brick
+  botId              String   @map("bot_id")
+  name               String
+  characterTextureId String?  @map("character_texture_id")
+  // { did: string[], learned: string[], open: string[], goodbye: string | null }: only what they ticked
+  note               Json
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  startedBricks Bot[]
+
+  @@unique([ownerId, botId])
+  @@map("brick_handovers")
 }

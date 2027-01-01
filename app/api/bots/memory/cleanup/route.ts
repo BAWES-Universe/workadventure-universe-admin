@@ -3,6 +3,7 @@ import { lockForgetNumbers } from '@/lib/bot-memory-person';
 import { isSetAsideId } from '@/lib/player-id';
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { dropNightNotes } from '@/lib/overnight-notes';
 import { getViewer, isPrivileged, unauthorizedResponse, forbiddenResponse } from '@/lib/access-scope';
 import { corsHeaders } from '@/lib/cors';
 
@@ -102,14 +103,17 @@ export async function DELETE(request: NextRequest) {
             : // None for a row set aside: no bot server holds it (#1212)
               gone.filter((row) => standing.has(row.bot_id) && !isSetAsideId(row.user_uuid)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
           if (forgets.length > 0) await tx.botMemoryForget.createMany({ data: forgets });
-          // Saved corrections are memory too (universe-ux #135): all of the
+          // How an owner likes things done, and the notes of their Brick's nights, are memory too (universe-ux #135): all of the
           // group's with "Delete all", otherwise those of each person whose row went
           if (!cutoff) {
             await tx.brickCorrection.deleteMany({ where: { botId: { in: group } } });
+            const nights = await tx.brickItem.findMany({ where: { kind: 'dream', botId: { in: group } }, select: { botId: true }, distinct: ['botId'] });
+            for (const { botId } of nights) await dropNightNotes(tx, botId, 'everyone');
           } else {
             for (const botId of botIds) {
               const people = gone.filter((row) => row.bot_id === botId).flatMap((row) => (row.user_id ? [row.user_uuid, row.user_id] : [row.user_uuid]));
               await tx.brickCorrection.deleteMany({ where: { botId, owner: { OR: [{ uuid: { in: people } }, { id: { in: people } }, { email: { in: people } }] } } });
+              await dropNightNotes(tx, botId, people);
             }
           }
           return { deletedCount: gone.length, botsAffected: botIds.length };
