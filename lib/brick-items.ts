@@ -429,10 +429,12 @@ export async function slowHeldCheck(ownerId: string, botId: string, id: string, 
     if (!row || row.state === 'deleted') return { ok: false, status: 404, error: 'Not found' };
     const cadence = readCadence(row.cadence);
     if (row.state !== 'on' || row.kind !== 'watch' || row.heldSince?.toISOString() !== input.waitId ||
-        !row.nextDueAt || row.nextDueAt <= now || row.heldNoUsage || cadence?.type !== 'every' || input.minutes <= cadence.minutes) {
+        !row.nextDueAt || row.nextDueAt <= now || row.heldNoUsage || cadence?.type !== 'every' || input.minutes <= cadence.minutes ||
+        (hasHours(cadence) && input.minutes === 1440)) {
       return { ok: false, status: 409, code: 'wrong_state', error: 'This check can no longer be slowed from this message' };
     }
-    const next = { type: 'every' as const, minutes: input.minutes };
+    // A whole-day interval cannot carry hours. Never remove a window to make the change fit.
+    const next = { ...cadence, minutes: input.minutes };
     const problem = cadenceProblem('watch', next, row.timeZone, now, limits.shortestRepeat, row.waitingFor);
     if (problem) return problem;
     return { ok: true, item: viewOf(await tx.brickItem.update({ where: { id }, data: { cadence: next } })) };
