@@ -353,12 +353,13 @@ run('a reply holds its place while it is being made', () => {
     it('names the saved row’s own provider in the books, whatever the report sent again resolves to', async () => {
       const who = await person('rpprovider');
       const other = `rp-other-${tag}`;
-      await prisma.botsAiProvider.create({ data: { providerId: other, name: 'Other', type: 'universe-ai', enabled: true } });
       const sent = { replyId: '$provider', reportId: randomUUID() };
       const down = [jest.spyOn(prisma.meterEvent, 'createMany').mockRejectedValue(new Error('away') as never), quietly()];
       expect((await send(who, sent)).status).toBe(503);
       down.forEach((one) => one.mockRestore());
 
+      // Added only now: in a database with no Default yet, the first report would already be taken as this one's
+      await prisma.botsAiProvider.create({ data: { providerId: other, name: 'Other', type: 'universe-ai', enabled: true } });
       expect(await answerOf(send(who, { ...sent, providerId: other }))).toEqual(TRACKED);
       const [row] = await rowsOf(who);
       const line = await prisma.meterEvent.findFirstOrThrow({ where: { sourceRef: `bots_ai_usage:${row.id}` }, select: { detail: true } });
@@ -823,6 +824,38 @@ run('a reply holds its place while it is being made', () => {
       for (const replyId of ['$one', '$two']) expect(await allowed(who, replyId, at(HOUR + 29 * MIN))).toBe(true);
       const work = await claimWork(at(HOUR + 30 * MIN), 1);
       expect(work.runs).toEqual([expect.objectContaining({ itemId: begun, runId: look.runId, attempt: 2 })]);
+    });
+
+    /** Two looks of one person that have begun, one with more steps than the other, beside a third that is going on: only their share is full. */
+    async function twoBehindTheShare(name: string) {
+      await quiet();
+      const who = await person(name);
+      const items: string[] = [];
+      const looks: { runId: string; attempt: number }[] = [];
+      for (const words of ['Few steps', 'Many steps', 'Going on']) {
+        items.push(await watch(who, words));
+        looks.push((await claim(at(HOUR + items.length * MIN), items[items.length - 1])).runs[0]);
+      }
+      await prisma.brickItemRun.update({ where: { id: looks[2].runId }, data: { leaseUntil: at(3 * HOUR) } });
+      await step(who, looks[0].runId, at(HOUR + 4 * MIN));
+      for (let index = 0; index < 6; index += 1) await step(who, looks[1].runId, at(HOUR + 4 * MIN));
+      return { items, looks };
+    }
+
+    it('reaches the same person’s expired run that fits their share behind one that does not', async () => {
+      const { items } = await twoBehindTheShare('rpexpiredshare');
+      const work = await claimWork(at(HOUR + 30 * MIN), 2);
+      expect(work.runs).toEqual([expect.objectContaining({ itemId: items[1], attempt: 2 })]);
+    });
+
+    it('reaches the same person’s put-back run that fits their share behind one that does not', async () => {
+      const { items, looks } = await twoBehindTheShare('rpbackshare');
+      for (const index of [0, 1]) {
+        await prisma.brickItemRun.update({ where: { id: looks[index].runId }, data: { state: 'dropped', error: 'There was no room in the usage for goals and tasks', leaseUntil: at(HOUR + 10 * MIN), finishedAt: at(HOUR + 11 * MIN) } });
+        await prisma.brickItem.update({ where: { id: items[index] }, data: { nextDueAt: at(HOUR + (20 + index) * MIN) } });
+      }
+      const work = await claimWork(at(HOUR + 30 * MIN), 1);
+      expect(work.runs).toEqual([expect.objectContaining({ itemId: items[1], runId: looks[1].runId })]);
     });
 
     it('counts a look let in a moment before the window was begun in that window', async () => {

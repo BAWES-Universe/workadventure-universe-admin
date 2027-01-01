@@ -1285,7 +1285,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             // Behind what is still on its way: it stays as it is, and the next ask looks again
             if (!room.ok && room.busy && today < limits.runsPerDay) {
               waits = true;
-              if (need < NORMAL_LOOK) fullOwners.add(item.ownerId);
+              if (need < NORMAL_LOOK && room.whole) fullOwners.add(item.ownerId);
               return null;
             }
             // Its own calls never hold it back from the share, but usage that is spent since it was let in does
@@ -1558,7 +1558,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
               // The usage is not used up any more, so a wait for that which has not been said yet is over, and its message is not sent.
               // One already said is kept, so the same wait is never said twice
               if (item.heldSince !== null && item.heldToldAt === null) await tx.brickItem.update({ where: { id }, data: NOT_HELD });
-              (need < NORMAL_LOOK ? busyOwners : noNewLook).add(item.ownerId);
+              (need < NORMAL_LOOK && room.whole ? busyOwners : noNewLook).add(item.ownerId);
               refused = true;
               return null;
             }
