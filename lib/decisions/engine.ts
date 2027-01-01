@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { AdapterError, CHECK_TIMEOUT_MS, buildAdapter, failureResult, runAdapter } from '@/lib/decisions/adapters';
-import { decideVerdict, heldVerdict } from '@/lib/decisions/outcome';
+import { decideVerdict, heldVerdict, StaleHandover } from '@/lib/decisions/outcome';
 import type { CommittedVerdict, SubjectGate } from '@/lib/decisions/subject-gate';
-import type { DecisionStore } from '@/lib/decisions/store';
-import type { DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, Usage, Verdict } from '@/lib/decisions/types';
+import { UNCHARGED_REFUSALS, isPaidReject, type DecisionStore } from '@/lib/decisions/store';
+import { isBound, isFixture } from '@/lib/decisions/spending';
+import type { DecisionInput, DecisionSlotId, DecisionSubject, JobMode, JobRecord, Modality, NormalizedResult, ProviderRef, RevisionRecord, SpendRefusal, Usage, Verdict } from '@/lib/decisions/types';
+import { PAID_RETRIES, watchedRevisionId } from '@/lib/decisions/types';
 
 /**
  * The automatic check engine. A version waits as "Checking" until a verdict is committed; an outage never changes what is
@@ -24,9 +26,23 @@ export const LEASE_MS = 5 * 60_000;
 /** The listing side (load, re-check, hand-over) is given this long for each call; a slower one is a failure that is retried. */
 export const GATE_TIMEOUT_MS = 30_000;
 /** What is read of a version at once. More text is cut and counts as partly read; more media is left out and counts as partly read. */
-export const MAX_TEXT_CHARS = 20_000;
+// The decision models document a context of 256,000 tokens (https://docs.perplexity.ai/docs/decisions/decisions) and 262,144 for Jev
+// (https://openrouter.ai/docs/guides/community/jev), which slows down past about 32,000 bytes. 100,000 characters holds a one-file game
+export const MAX_TEXT_CHARS = 100_000;
 export const MAX_MEDIA_ITEMS = 10;
 export const MAX_REF_CHARS = 120;
+
+/** Why a paid call was not made. Such a job only waits: it is never failed, never counted as an attempt and never a pass. */
+const SPEND_REFUSALS: ReadonlySet<string> = new Set<SpendRefusal>(['unknown_ceiling', 'spending_unavailable', 'overcharged']);
+/** Failures that happen before anything leaves: nothing can be charged, so nothing stays reserved. */
+const NEVER_SENT: ReadonlySet<string> = new Set(['route_changed', 'route_unavailable', 'provider_unavailable', 'no_image_support', 'missing_image', 'invalid_image', 'probe_not_reserved']);
+const refusedForSpend = (result: NormalizedResult | null): boolean => !!result && result.status === 'failed' && SPEND_REFUSALS.has(result.error?.code ?? '');
+/** A job that waits for budget is looked at again this often. It makes no call to a route, so it costs nothing but a read. */
+const BUDGET_WAIT_MS = BACKOFF_BASE_MS;
+/** The same refusal is said once a while, never once per job. */
+const SPEND_WARN_EVERY_MS = 10 * 60_000;
+
+type RouteOf = Pick<RevisionRecord, 'providerId' | 'protocol' | 'model' | 'validation' | 'calibration'>;
 
 export interface EngineLogger {
   /** Codes and ids only: never content, never a provider's own message. */
@@ -93,7 +109,7 @@ export function addUsage(first: Usage, second: Usage | null): Usage {
 }
 
 /** A call to the listing side that gives up after a deadline, so one that hangs never outlasts the lease. */
-async function withDeadline<T>(call: () => Promise<T>, ms: number): Promise<T> {
+export async function withDeadline<T>(call: () => Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([call(), new Promise<never>((_, reject) => void (timer = setTimeout(() => reject(new AdapterError('gate_timeout', true)), ms)))]);
@@ -108,6 +124,8 @@ export function createEngine(deps: EngineDeps) {
   const logger = deps.logger ?? defaultLogger;
   const timeoutMs = deps.timeoutMs ?? CHECK_TIMEOUT_MS;
   const gateMs = deps.gateTimeoutMs ?? GATE_TIMEOUT_MS;
+  /** When each refusal was last said, per engine. */
+  const spendWarned = new Map<string, number>();
   const maxOpen = deps.maxOpenJobs ?? MAX_OPEN_JOBS;
   const maxAttempts = deps.maxAttempts ?? MAX_ATTEMPTS;
 
@@ -115,12 +133,12 @@ export function createEngine(deps: EngineDeps) {
    * Puts a version in line. A repeat of the same version and mode is the same job (retries are deduplicated). Counting the open
    * jobs and adding one happen under the slot's job lock, so concurrent callers can never go past the bound, a revived job included.
    */
-  async function enqueue(slot: DecisionSlotId, subjectRef: string, fingerprint: string, mode: JobMode = 'live'): Promise<EnqueueResult> {
-    if (!subjectRef || !fingerprint || subjectRef.length > MAX_REF_CHARS || fingerprint.length > MAX_REF_CHARS) return { status: 'refused', reason: 'bad_subject' };
+  async function enqueue(slot: DecisionSlotId, subjectRef: string, fingerprint: string, mode: JobMode = 'live', options?: { automatic: boolean }): Promise<EnqueueResult> {
+    if (slot === 'voice-check' || !subjectRef || !fingerprint || subjectRef.length > MAX_REF_CHARS || fingerprint.length > MAX_REF_CHARS) return { status: 'refused', reason: 'bad_subject' };
     return store.transaction(async (tx): Promise<EnqueueResult> => {
       await tx.lockSlotJobs(slot);
       const slotRecord = await tx.getSlot(slot);
-      const revisionId = mode === 'live' ? slotRecord.liveRevisionId : slotRecord.candidateRevisionId;
+      const revisionId = mode === 'live' ? slotRecord.liveRevisionId : watchedRevisionId(slotRecord);
       // A Candidate only watches while there is one: asked before anything is looked up or revived, so a job can never be left pinned to nothing
       if (mode === 'shadow' && !revisionId) return { status: 'refused', reason: 'no_candidate' };
       const status = revisionId ? 'queued' : 'waiting';
@@ -128,6 +146,9 @@ export function createEngine(deps: EngineDeps) {
       const existing = await tx.findJobByKey(dedupeKey);
       if (existing) {
         if (existing.status !== 'failed' && existing.status !== 'stale') return { status: 'deduplicated', job: existing };
+        // A background poll must not reset exhausted attempts while the failed-job consumer in another process is
+        // about to record cant_verify. A new epoch, a different route and a settled hand-over can all make progress.
+        if (options?.automatic && existing.status === 'failed' && !existing.verdict && existing.revisionId === revisionId) return { status: 'deduplicated', job: existing };
         // Asked for again after it ended without a verdict: it starts over under today's route, and holds room in the queue again
         if ((await tx.countOpenJobs(slot)) >= maxOpen) return { status: 'refused', reason: 'queue_full' };
         // A verdict already settled for this very route (a hand-over that gave up) is kept and handed over again: the route is not asked a second time
@@ -177,13 +198,80 @@ export function createEngine(deps: EngineDeps) {
     }
   }
 
-  async function callRoute(revision: Pick<RevisionRecord, 'providerId' | 'protocol' | 'model'>, input: DecisionInput): Promise<NormalizedResult> {
-    const provider: ProviderRef | null = await store.getUniverseAiProvider(revision.providerId);
+  /**
+   * One call to a route. A real route is paid for, so its provider's guaranteed maximum for one call is counted first and
+   * replaced by the measured charge afterwards. A route that states no maximum or a count that cannot be written refuses the call before it is made (and the
+   * job waits). Only a synthetic adapter, which no server registers, makes calls with no reservation.
+   */
+  async function callRoute(slot: DecisionSlotId, revision: RouteOf, input: DecisionInput, fallback = false, revisionId: string | null = null): Promise<NormalizedResult> {
+    const provider: ProviderRef | null = await store.getConnection(revision.providerId);
     const route = { provider: provider?.name ?? 'unknown', model: revision.model };
     if (!provider) return failureResult(new AdapterError('provider_unavailable', true), route, 0);
-    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol });
+    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, calibration: revision.calibration ?? null, fallback });
     if (!adapter) return failureResult(new AdapterError('no_adapter', false), route, 0);
-    return runAdapter(adapter, input, route, timeoutMs);
+    if (isFixture(adapter)) return runAdapter(adapter, input, route, timeoutMs);
+    const refuse = (code: SpendRefusal) => failureResult(new AdapterError(code, true), route, 0);
+    try {
+      if (await store.isOvercharged(revision.providerId)) return refuse('overcharged');
+    } catch {
+      return refuse('spending_unavailable');
+    }
+    let maximum: number | null = null;
+    try {
+      const { isProviderAdapter } = await import('@/lib/decisions/provider');
+      if (isProviderAdapter(adapter)) maximum = (await adapter.prepare()).maxCostMicros(input);
+    } catch (error) {
+      return failureResult(error, route, 0);
+    }
+    if (!isBound(maximum)) return refuse('unknown_ceiling');
+    let reserved: { period: string };
+    try {
+      reserved = await store.reserveSpend(slot, maximum);
+    } catch {
+      return refuse('spending_unavailable');
+    }
+    const result = await runAdapter(adapter, input, route, timeoutMs, maximum);
+    try {
+      const free = !!result.error && (NEVER_SENT.has(result.error.code) || UNCHARGED_REFUSALS.includes(result.error.code));
+      await store.settleSpend(slot, reserved.period, maximum, free ? 0 : result.usage.costMicros);
+    } catch {
+      // The reservation stays counted at its maximum, which is the safe side
+      logger.warn('spend_settle_failed', { slot });
+    }
+    // A company that charged more than its own price allows is not asked again under this setting: its count could no longer be trusted
+    if (result.error?.code === 'charge_outside_ceiling' || (result.usage.costMicros !== null && result.usage.costMicros > maximum)) {
+      try {
+        await store.markOvercharged(revision.providerId);
+        await store.addEvent({ slot, revisionId, action: 'overcharged', actorId: null, evidence: { reservedMicros: maximum, chargedMicros: result.usage.costMicros } });
+      } catch {
+        logger.warn('overcharge_not_recorded', { slot });
+      }
+    }
+    return result;
+  }
+
+  /** The reason a real route cannot be called at all right now, before anything is read; null when it can (or when the route is a synthetic one). */
+  async function spendBlock(slot: DecisionSlotId, revision: RouteOf): Promise<SpendRefusal | null> {
+    const provider = await store.getConnection(revision.providerId);
+    if (!provider) return null; // the call itself will say so
+    const adapter = buildAdapter({ provider, model: revision.model, protocol: revision.protocol, validation: revision.validation ?? null, fallback: false });
+    if (!adapter || isFixture(adapter)) return null;
+    try {
+      if (await store.isOvercharged(revision.providerId)) return 'overcharged';
+      return null;
+    } catch {
+      return 'spending_unavailable';
+    }
+  }
+
+  /** A rejected answer was paid for. Another is asked for only while fewer were paid for and rejected than the number of retries (typed, or the standard one). */
+  async function mayAskAgain(job: Pick<JobRecord, 'slot' | 'subjectRef'>): Promise<boolean> {
+    try {
+      const { paidRejectRetries } = await store.getSpend(job.slot);
+      return (await store.countPaidRejects(job.slot, job.subjectRef)) < (paidRejectRetries ?? PAID_RETRIES);
+    } catch {
+      return false;
+    }
   }
 
   const toInput = (job: JobRecord, revision: RevisionRecord, subject: DecisionSubject): DecisionInput => ({
@@ -199,6 +287,7 @@ export function createEngine(deps: EngineDeps) {
     required: requiredFor(job.slot, subject.contains),
     policyVersion: revision.policyVersion,
     shelves: subject.shelves,
+    ...(subject.shelfNames ? { shelfNames: subject.shelfNames.map(({ id, labelEn, labelAr }) => ({ id, labelEn, labelAr })) } : {}),
   });
 
   /** One row in the decision log. A failure to write it is logged by code and never stops the decision. */
@@ -230,13 +319,15 @@ export function createEngine(deps: EngineDeps) {
     const claim = job.claim;
     const move = (patch: Parameters<DecisionStore['updateJob']>[1]) => store.updateJob(job.id, patch, ['running'], claim);
     const dropAsStale = async (revisionId: string | null, reasonCode: string, result?: NormalizedResult | null): Promise<RunOutcome> => {
-      if (!(await move({ status: 'stale' }))) return { kind: 'dropped', jobId: job.id };
+      if (!(await move({ status: 'stale', verdict: null }))) return { kind: 'dropped', jobId: job.id };
       await record(job, revisionId, { verdict: 'stale', reasonCode, result });
       return { kind: 'stale', jobId: job.id, reasonCode };
     };
     /** The check could not be made now: tried again later with a growing wait, until it is given up on (the version stays Checking either way). */
     const retryLater = async (revisionId: string | null, reasonCode: string, retryable: boolean, result: NormalizedResult | null, usage: Usage | null, usedFallback: boolean, keep?: Verdict): Promise<RunOutcome> => {
-      const retry = retryable && job.attempts < maxAttempts;
+      let retry = retryable && job.attempts < maxAttempts;
+      // An answer that was paid for and then rejected is asked for again only as often as a super admin typed, and never when none was typed
+      if (retry && isPaidReject(result?.error?.code)) retry = await mayAskAgain(job);
       const moved = await move(retry ? { status: 'queued', runAfter: new Date(now().getTime() + backoffMs(job.attempts)), ...(keep ? { verdict: keep } : {}) } : { status: 'failed', ...(keep ? { verdict: keep } : {}) });
       if (!moved) return { kind: 'dropped', jobId: job.id };
       const verdict: Verdict = { kind: 'wait', reasonCode, severity: null, shelf: null, retry };
@@ -245,8 +336,21 @@ export function createEngine(deps: EngineDeps) {
       return { kind: retry ? 'retry' : 'failed', jobId: job.id, verdict };
     };
 
+    /** No paid call was made: the job waits for budget without using up an attempt, a log row or a verdict. */
+    const waitForBudget = async (code: string): Promise<RunOutcome> => {
+      // Only the attempt that claiming took is given back: attempts that were paid for earlier stay counted
+      if (!(await move({ status: 'queued', runAfter: new Date(now().getTime() + BUDGET_WAIT_MS), undoAttempt: true }))) return { kind: 'dropped', jobId: job.id };
+      const key = `${job.slot}:${code}`;
+      const last = spendWarned.get(key) ?? 0;
+      if (now().getTime() - last >= SPEND_WARN_EVERY_MS) {
+        spendWarned.set(key, now().getTime());
+        logger.warn('spend_blocked', { slot: job.slot, reason: code });
+      }
+      return { kind: 'retry', jobId: job.id, verdict: { kind: 'wait', reasonCode: code, severity: null, shelf: null, retry: true } };
+    };
+
     const slotRecord = await store.getSlot(job.slot);
-    const current = job.mode === 'live' ? slotRecord.liveRevisionId : slotRecord.candidateRevisionId;
+    const current = job.mode === 'live' ? slotRecord.liveRevisionId : watchedRevisionId(slotRecord);
     if (!current) {
       // No live route (or no Candidate): nothing is read, nothing is approved, the version waits as Checking
       const moved = await move(job.mode === 'live' ? { status: 'waiting', revisionId: null } : { status: 'stale' });
@@ -279,6 +383,9 @@ export function createEngine(deps: EngineDeps) {
     let primary: NormalizedResult | null = null;
     let fallback: NormalizedResult | null = null;
     if (!kept) {
+      // A real route with no budget (or none left) cannot be called, so the version is not even read: it would be loaded (up to megabytes) every wait for nothing
+      const blocked = await spendBlock(job.slot, revision);
+      if (blocked) return waitForBudget(blocked);
       let loaded;
       try {
         loaded = await withDeadline(() => gate.load(job.subjectRef, job.mode), gateMs);
@@ -293,9 +400,48 @@ export function createEngine(deps: EngineDeps) {
       if (job.slot === 'picture-check' && !subject.contains.includes('image')) return dropAsStale(revision.id, 'not_applicable');
 
       const input = toInput(job, revision, subject);
-      primary = await callRoute(revision, input);
-      if (primary.status === 'unsure' && revision.fallback && !subject.held) {
-        fallback = await callRoute({ providerId: revision.fallback.providerId, protocol: revision.fallback.protocol, model: revision.fallback.model }, input);
+      // Content goes to a route only while the version is still On Discover, unchanged and not held. This is asked again before EACH call (the load
+      // above may be a while ago, and the first route may take its time), never once for the whole job.
+      const stillAllowed = async (paid: NormalizedResult | null): Promise<RunOutcome | { held: boolean }> => {
+        let fresh;
+        try {
+          fresh = await withDeadline(() => gate.recheck(job.subjectRef, job.mode), gateMs);
+        } catch (error) {
+          return retryLater(revision.id, error instanceof AdapterError ? error.code : 'gate_unavailable', true, paid, paid ? addUsage(paid.usage, null) : null, false);
+        }
+        if (!fresh.eligible) return dropAsStale(revision.id, 'no_longer_on_discover', paid);
+        if (fresh.fingerprint !== job.fingerprint) return dropAsStale(revision.id, 'subject_changed', paid);
+        return { held: fresh.held };
+      };
+      const second: RouteOf | null = revision.fallback
+        ? { providerId: revision.fallback.providerId, protocol: revision.fallback.protocol, model: revision.fallback.model, validation: revision.validation,
+            // Its own tested threshold, never the first model's where it has one
+            calibration: revision.calibration && 'passAt' in revision.calibration ? { ...revision.calibration, passAt: revision.calibration.secondPassAt ?? revision.calibration.passAt } : null }
+        : null;
+      // An unsure answer already paid for, under this same setting: only the second model is left to ask
+      // (kept even when the second model was taken out since: what the first said still stands)
+      const saved = job.firstAnswer?.revisionId === revision.id ? job.firstAnswer.result : null;
+      const before = await stillAllowed(null);
+      if ('kind' in before) return before;
+      // A community model that got its made-up test pages wrong decides nothing until it passes again: the page waits
+      if (job.slot === 'discover-check' && job.mode === 'live' && !before.held && !subject.held && (await store.lastSelfTest(job.slot, revision.id))?.passed === false) {
+        return retryLater(revision.id, 'model_stopped', true, null, null, false);
+      }
+      primary = saved ?? (await callRoute(job.slot, revision, input, false, revision.id));
+      if (refusedForSpend(primary)) return waitForBudget(primary?.error?.code ?? 'spending_unavailable');
+      if (!saved && second && primary.status === 'unsure') {
+        // Its cost is counted now, so it is zero when the answer is used again
+        if (!(await move({ firstAnswer: { revisionId: revision.id, result: { ...primary, usage: { inputTokens: 0, outputTokens: 0, images: 0, costMicros: 0 } } } }))) return { kind: 'dropped', jobId: job.id };
+      }
+      const beforeFallback = primary.status === 'unsure' && second ? await stillAllowed(primary) : null;
+      if (beforeFallback && 'kind' in beforeFallback) return beforeFallback;
+      if (primary.status === 'unsure' && second && !subject.held && !before.held && !beforeFallback?.held) {
+        fallback = await callRoute(job.slot, second, input, true, revision.id);
+        if (refusedForSpend(fallback)) {
+          // The first model was paid on this pass and its kept answer carries no cost: put it on record before waiting
+          if (!saved) await record(job, revision.id, { verdict: 'wait', reasonCode: fallback?.error?.code ?? 'spending_unavailable', result: primary });
+          return waitForBudget(fallback?.error?.code ?? 'spending_unavailable');
+        }
       }
     }
 
@@ -318,7 +464,7 @@ export function createEngine(deps: EngineDeps) {
     const held = (subject?.held ?? false) || asOfNow.held;
 
     const slotNow = await store.getSlot(job.slot);
-    const stillCurrent = (job.mode === 'live' ? slotNow.liveRevisionId : slotNow.candidateRevisionId) === revision.id;
+    const stillCurrent = (job.mode === 'live' ? slotNow.liveRevisionId : watchedRevisionId(slotNow)) === revision.id;
     if (!stillCurrent) {
       // The route was replaced while this worker was checking. A live job is not lost with it: it goes back in line under today's route (the repin
       // may have run before this worker got here and so skipped it). A watching job just ends.
@@ -352,7 +498,8 @@ export function createEngine(deps: EngineDeps) {
     if (verdict !== kept && !(await move({ verdict }))) return { kind: 'dropped', jobId: job.id };
     try {
       await withDeadline(() => Promise.resolve(gate.commit({ jobId: job.id, claim, revisionId: revision.id, slot: job.slot, subjectRef: job.subjectRef, fingerprint: job.fingerprint, verdict })), gateMs);
-    } catch {
+    } catch (error) {
+      if (error instanceof StaleHandover) return dropAsStale(revision.id, 'subject_changed');
       // The listing side could not take it. The verdict stays on the job and only the hand-over is tried again, a few times, never the route
       logger.warn('commit_failed', { jobId: job.id, slot: job.slot });
       return retryLater(revision.id, 'commit_failed', true, deciding, usage, usedFallback, verdict);
@@ -362,6 +509,7 @@ export function createEngine(deps: EngineDeps) {
 
   /** Takes the next due job of a slot and runs it. Null when nothing is due. */
   async function runNext(slot: DecisionSlotId, mode: JobMode | null = null): Promise<RunOutcome | null> {
+    if (slot === 'voice-check') return null;
     const job = await store.claimNext(slot, mode, now(), LEASE_MS);
     if (!job) return null;
     try {
@@ -378,6 +526,7 @@ export function createEngine(deps: EngineDeps) {
 
   /** Runs every due job of a slot, up to a limit (one worker pass). Jobs waiting for a route are put behind the live one first, so a route that went live is never missed. */
   async function runDue(slot: DecisionSlotId, limit = 25): Promise<RunOutcome[]> {
+    if (slot === 'voice-check') return [];
     await requeueWaiting(slot);
     const outcomes: RunOutcome[] = [];
     for (let i = 0; i < limit; i += 1) {
@@ -399,7 +548,7 @@ export function createEngine(deps: EngineDeps) {
     return within.confirmOwner(committed.jobId, committed.claim, committed.revisionId);
   }
 
-  return { enqueue, requeueWaiting, repinAfterChange, runNext, runDue, verifyHandOver };
+  return { enqueue, requeueWaiting, repinAfterChange, runNext, runDue, verifyHandOver, mayAskAgain };
 }
 
 export type DecisionEngine = ReturnType<typeof createEngine>;

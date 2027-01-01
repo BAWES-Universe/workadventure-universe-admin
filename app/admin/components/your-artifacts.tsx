@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AppWindow, History, Link2 } from 'lucide-react';
+import { brickCalled } from '@/lib/artifact-labels';
 import { authenticatedFetch } from '@/lib/client-auth';
 import { openArtifactInGame, openArtifactsListInGame, useGameCapability } from './orbit-bridge';
 import styles from './passport.module.css';
@@ -108,7 +109,7 @@ function Row({ artifact, inGame }: { artifact: OwnedArtifact; inGame: boolean })
       <span className={styles.artifactText}>
         <b>{artifact.title}</b>
         <span>
-          By {artifact.makerName} · {publishLine(artifact) ?? changedLabel(new Date(artifact.updatedAt))}
+          By you with {brickCalled(artifact.makerName)} · {publishLine(artifact) ?? changedLabel(new Date(artifact.updatedAt))}
         </span>
       </span>
     </>

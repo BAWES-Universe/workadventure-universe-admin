@@ -1,3 +1,5 @@
+import { INSTRUCTIONS_MAX } from '@/lib/brick';
+import { instructionsChange, instructionsTooLong } from '@/lib/brick-members';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
@@ -12,7 +14,8 @@ import { applyVoice, planVoice, voiceAskSchema, type VoiceChange, type VoicePlan
  */
 
 /** How long a personality may grow by adding to it: the length other assistants give custom instructions. Rewriting is under it too. */
-export const PERSONALITY_MAX = 8000;
+/** The same limit as on the Brick's page (`instructionsTooLong`): words already longer than it are kept, never grown. */
+export const PERSONALITY_MAX = INSTRUCTIONS_MAX;
 
 export const selfChangeSchema = z
   .object({
@@ -68,7 +71,7 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
     if (personality) {
       const there = held.chat_instructions?.trim() ?? '';
       const next = personality.mode === 'add' && there ? `${there}\n\n${personality.text}` : personality.text;
-      if (next.length > PERSONALITY_MAX && next.length > there.length) {
+      if (instructionsTooLong(next, held.chat_instructions) && next.length > there.length) {
         return { ok: false, status: 400, error: 'Its personality is full. Rewrite it shorter instead of adding to it.' } as const;
       }
       if (next !== there) changed.chatInstructions = { before: held.chat_instructions, after: next };
@@ -86,6 +89,8 @@ export async function changeItself(brickId: string, input: z.infer<typeof selfCh
           ...(changed.name ? { name: changed.name.after! } : {}),
           ...(changed.characterTextureId ? { characterTextureId: changed.characterTextureId.after } : {}),
           ...(changed.chatInstructions ? { chatInstructions: changed.chatInstructions.after } : {}),
+          // Others who run a shared Brick are told, as for a change made on its page
+          ...(changed.chatInstructions ? instructionsChange(changed.chatInstructions.after, held.chat_instructions, ownerId) : {}),
           updatedById: ownerId,
         },
       });

@@ -71,6 +71,25 @@ describe('profile card', () => {
     expect(page).toContain('<h1>Khalid</h1>');
   });
 
+  it('names the person by the same rule as their maker page', async () => {
+    const answered = async (name: string | null) => {
+      db.user.findUnique.mockResolvedValue({ id: 'u1', name });
+      db.visitCard.findUnique.mockResolvedValue({ bio: 'Builds worlds', links: [] });
+      const ask = (accept: string) => GET(new NextRequest('http://localhost:3333/api/profile/abc', { headers: { Accept: accept, Origin: GAME } }), {
+        params: Promise.resolve({ uuid: 'abc' }),
+      });
+      return { data: await (await ask('application/json')).json(), page: await (await ask('text/html')).text() };
+    };
+    expect((await answered(' Khalid ')).data.name).toBe('Khalid');
+    for (const none of [null, '  ', 'someone@example.test']) {
+      const { data, page } = await answered(none);
+      expect(data).not.toHaveProperty('name');
+      expect(page).toContain('<title>Profile</title>');
+      expect(page).not.toContain('<h1>');
+      expect(page).not.toContain('example.test');
+    }
+  });
+
   it('shows the bio and web links in the game', async () => {
     const page = await html(
       {
