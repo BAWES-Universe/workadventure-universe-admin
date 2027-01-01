@@ -93,6 +93,7 @@ model User {
   notices          UserNotice[]
   pushDevices      PushDevice[]
   pushActivity     PushActivity?
+  pushSends        PushSend[]
   artifacts        Artifact[]        @relation("ArtifactOwner")
   computerResults  ComputerJobFile[] @relation("ComputerResultOwner")
   artifactAsks     ArtifactVersion[] @relation("ArtifactAsker")
@@ -235,6 +236,28 @@ model PushActivity {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("push_activity")
+}
+
+// One slot per recipient and friend. A due slot may be reclaimed after a stop, using its original notice id.
+model PushSend {
+  userId String   @map("user_id")
+  tag    String   @db.VarChar(255)
+  queuedAt   DateTime  @map("queued_at")
+  attemptedAt DateTime? @map("attempted_at")
+  sentAt     DateTime? @map("sent_at")
+  noticeId   String?   @map("notice_id") @db.Uuid
+  actorId    String?   @map("actor_id")
+  roomId     String?   @map("room_id")
+  deviceIds  String[]  @default([]) @map("device_ids")
+  acceptedBy String[]  @default([]) @map("accepted_by")
+  claim      String?   @db.Uuid
+  dueAt      DateTime? @map("due_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, tag])
+  @@index([dueAt])
+  @@map("push_sends")
 }
 
 // A live artifact a bot made for a person (game #1422, Orbit #622): a mini app, a page, a Markdown document or an SVG

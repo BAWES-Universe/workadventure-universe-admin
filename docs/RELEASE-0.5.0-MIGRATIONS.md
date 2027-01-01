@@ -366,6 +366,8 @@ Two things to know once it is live: disconnecting one App marks every check that
 
 **Deleting a room bot (migration `20261227150000_bot_file_removal_lists_end`).** Deleting a room bot, or a room, world or universe with bots, now lists the files people sent those bots in direct chats, in the same queue and under the same rules as everything above. The one difference: a list of what was shared nearby holds such a file for 30 days at most. The migration adds that one empty column, `lists_hold_until`, under a 5 s lock limit. An Orbit from before it ignores the column, so beside it or after a rollback to it such a file waits for as long as a list names it. If the deploy fails on the lock limit, run `prisma migrate resolve --rolled-back 20261227150000_bot_file_removal_lists_end` and deploy again.
 
+**Friend notices (`20270106092400_push_sends`).** The new `push_sends` table holds pending deliveries and their intervals. The foreign key takes a SHARE ROW EXCLUSIVE lock on `users` with a 5 s lock timeout. If the lock times out, confirm the migration rolled back, run `prisma migrate resolve --rolled-back 20270106092400_push_sends` and retry the deploy. Older Orbit versions ignore this table.
+
 ## One owner for each obligation (old and new versions side by side)
 
 While 0.5.0 rolls out, the old version and the new one run together on one database. An obligation (money that must be given back, a receipt that must
@@ -718,6 +720,7 @@ the statements it sends keep working against the new columns, which are all null
 308. `20261231103000_library_follows`
 309. `20261231110000_discover_maker_pages_always_on`
 310. `20261231132000_profile_pin_order`
+311. `20270106092400_push_sends`
 <!-- migrations:end -->
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
