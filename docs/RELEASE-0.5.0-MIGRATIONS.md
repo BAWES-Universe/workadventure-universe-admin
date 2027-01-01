@@ -370,6 +370,8 @@ Two things to know once it is live: disconnecting one App marks every check that
 
 `20270105100300_stops_and_brick_tellings` creates the Status counts and Brick delivery queue. `20270105100400_stop_account` links stop counts to user accounts. Apply both before starting the new admin and chat services. Older services ignore both tables. Existing manual stops remain in effect.
 
+`20270105100600_budget_page` records readings, warning delivery and changes to covered settings from this point onward. It seeds the notice schedule only where absent. Older services can continue to save settings. The audit trigger still records these saves.
+
 **Deleting a room bot (migration `20261227150000_bot_file_removal_lists_end`).** Deleting a room bot, or a room, world or universe with bots, now lists the files people sent those bots in direct chats, in the same queue and under the same rules as everything above. The one difference: a list of what was shared nearby holds such a file for 30 days at most. The migration adds that one empty column, `lists_hold_until`, under a 5 s lock limit. An Orbit from before it ignores the column, so beside it or after a rollback to it such a file waits for as long as a list names it. If the deploy fails on the lock limit, run `prisma migrate resolve --rolled-back 20261227150000_bot_file_removal_lists_end` and deploy again.
 
 ## One owner for each obligation (old and new versions side by side)
@@ -737,6 +739,7 @@ the statements it sends keep working against the new columns, which are all null
 314. `20270105100300_stops_and_brick_tellings`
 315. `20270105100400_stop_account`
 316. `20270105100500_instant_run_units`
+317. `20270105100600_budget_page`
 <!-- migrations:end -->
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.

@@ -240,7 +240,7 @@ export function previewRows(request: PreviewRequest, numbers: PreviewNumbers | n
   if (!numbers) return [['Who gets what', ['Type an amount to see who gets it and what it can cost.']]];
   const n = numbers;
   const amount = usd(n.amountMicros);
-  const cost: PreviewRow = ['What it can cost us', ['At provider prices, up to what’s used. A dollar of credit is not a dollar of provider cost. Live on Costs.']];
+  const cost: PreviewRow = ['What it can cost us', ['At provider prices, up to what’s used. A dollar of credit is not a dollar of provider cost. Live on Budget.']];
   const rows: PreviewRow[] = [];
   if (request.what === 'default') {
     const own = n.ownRules > 0 ? ` (${plural(n.ownRules, 'person has', 'people have')} their own rules)` : '';
@@ -316,7 +316,7 @@ function defaultRowsAr(request: Extract<PreviewRequest, { what: 'default' }>, nu
     rows.push(['من يحصل على ماذا', [people, `. يحصل كل منهم على ${amount} ${n.startsOn === 'now' ? 'الآن لبقية هذا الشهر، ثم كل شهر' : 'شهريًا من أول الشهر'}${own}. لا يُرحّل المتبقي.`]]);
     rows.push(['أقصى رصيد يُمنح', ['حتى ', { b: `${usd(n.mostNowMicros ?? 0)} شهريًا` }, ` لهؤلاء الأشخاص${n.laterToo ? `، إضافة إلى ${amount} شهريًا لكل عضو جديد` : ''}.`]]);
   }
-  rows.push(['كم قد يكلّفنا', ['بأسعار المزوّد، بقدر ما يُستخدم. دولار الرصيد ليس دولار تكلفة لدى المزوّد. يظهر مباشرة في التكاليف.']]);
+  rows.push(['كم قد يكلّفنا', ['بأسعار المزوّد، بقدر ما يُستخدم. دولار الرصيد ليس دولار تكلفة لدى المزوّد. يظهر مباشرة في الميزانية.']]);
   const funding = fundingRow(n, true);
   if (funding) rows.push(funding);
   return rows;
@@ -355,12 +355,12 @@ export function aiPreviewRows(signedIn: number, guest: number, windowHours: numb
     return [
       ['من يحصل على ماذا', ['جميع الأعضاء المسجلين: ', { b: `${signedIn.toLocaleString('en')}` }, ` من الردود، وتتجدد كل ${windowHours.toLocaleString('en')} ساعات. الضيوف: ${guest.toLocaleString('en')}. تبقى الاستثناءات وإضافات 2x أو 5x سارية.`]],
       ['متى يتغيّر', ['من الفترة التالية لكل شخص. لا تُعاد فترة أحد الحالية، وتبقى الردود المستخدمة محسوبة.']],
-      ['كم قد يكلّفنا', ['بالردود لا بالدولار: تعتمد التكلفة على نموذج الذكاء الاصطناعي وطول الإجابات. يظهر مباشرة في التكاليف.']],
+      ['كم قد يكلّفنا', ['بالردود لا بالدولار: تعتمد التكلفة على نموذج الذكاء الاصطناعي وطول الإجابات. يظهر مباشرة في الميزانية.']],
     ];
   }
   return [
     ['Who gets what', ['All signed-in members: ', { b: plural(signedIn, 'reply', 'replies') }, ` every ${plural(windowHours, 'hour', 'hours')}. Guests: ${guest.toLocaleString('en')}. Exceptions and 2x or 5x extras still apply.`]],
     ['When it changes', ['From each person’s next window. Nobody’s current window resets, and replies already used stay used.']],
-    ['What it can cost us', ['Replies, not dollars: the cost depends on the AI model and how long the answers are. Live on Costs.']],
+    ['What it can cost us', ['Replies, not dollars: the cost depends on the AI model and how long the answers are. Live on Budget.']],
   ];
 }
