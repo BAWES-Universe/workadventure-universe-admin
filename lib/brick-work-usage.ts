@@ -37,5 +37,7 @@ export async function workUsage(input: {
   // first counted call of this attempt without an older attempt releasing its reservation.
   const digest = createHash('sha256').update(JSON.stringify([id, card.toId, input.eventId])).digest('base64url');
   const reportKey = `w${event[1]}-${digest}`.slice(0, 36);
-  return { id, ownerId: card.ownerId, source: accepted.data.source, reportKey };
+  // When this try was let in (lib/brick-work-cards.ts): its calls count in that window
+  const at = (card.admitted as Record<string, unknown>)[`at:${event[1]}`];
+  return { id, ownerId: card.ownerId, source: accepted.data.source, reportKey, countedAt: typeof at === 'string' ? new Date(at) : null };
 }

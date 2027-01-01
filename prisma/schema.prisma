@@ -91,6 +91,8 @@ model User {
   preferences      UserPreference[]
   universeMemberships UniverseMember[]
   notices          UserNotice[]
+  brickTellings    BrickTelling[]
+  stopsSeen        StopSeen[]
   pushDevices      PushDevice[]
   pushActivity     PushActivity?
   artifacts        Artifact[]        @relation("ArtifactOwner")
@@ -107,6 +109,7 @@ model User {
   nearbySharedItems NearbySharedItem[]
   botUsageTalked   BotsAiUsage[]     @relation("UsageTalkedPerson")
   botFiles         BotFile[]         @relation("BotFileOwner")
+  limitExtras LimitExtra[]
   brickDevices        BrickDevice[]
   brickDevicePairings BrickDevicePairing[]
 
@@ -1674,6 +1677,10 @@ model BrickItemRun {
   universeAi Boolean   @default(true) @map("universe_ai")
   /// The try (`attempts`) that was checked against its owner's usage for Universe AI. `universeAi` says any try used it
   universeAttempt Int?      @map("universe_attempt")
+  /// When this try was let in: every step of it counts in the usage window of that moment. Null for a run from before this
+  countedAt       DateTime? @map("counted_at")
+  /// The try whose room was looked at again before its first paid step
+  checkedAttempt  Int?      @map("checked_attempt")
   // What it came to: quiet, spoke, waiting, or empty while it runs
   outcome    String?   @db.VarChar(10)
   // The result in a line, for "Everything Brick did"
@@ -2739,6 +2746,12 @@ model BotsAiUsage {
   // commit was lost) and the report is written again, the second write meets this key and the row that is there is the report's row. Null on
   // older rows. Never taken from the request.
   reportKey       String?  @unique @map("report_key") @db.VarChar(36)
+  // The bot server's id for the reply this row counts, the same on every try of it. Null for other calls and from an older bot server
+  replyId         String?   @map("reply_id") @db.VarChar(200)
+  // The moment the reply was asked for, or the try of a goal or task was let in: the usage windows count the row by it. Null: by `timestamp`
+  countedAt       DateTime? @map("counted_at")
+  // A further call of a reply that already has a row (written for what it cost, and not counted a second time)
+  again           Boolean   @default(false)
 
   provider        BotsAiProvider? @relation(fields: [providerId], references: [providerId], onDelete: SetNull)
   talkedPerson    User?          @relation("UsageTalkedPerson", fields: [talkedPersonId], references: [id], onDelete: SetNull)
@@ -2750,7 +2763,29 @@ model BotsAiUsage {
   @@index([talkedPersonId, timestamp])
   @@index([talkedUserId, timestamp])
   @@index([brickRunId])
+  @@index([botId, replyId])
   @@map("bots_ai_usage")
+}
+
+// A reply that is being made holds its place in the person's limits from the moment it is allowed until its usage row is written,
+// it is given back, or nobody has renewed it for two minutes (lib/reply-places.ts). Kept for a day after that, for a late report.
+model ReplyPlace {
+  botId     String    @map("bot_id") @db.VarChar(255)
+  replyId   String    @map("reply_id") @db.VarChar(200)
+  // "person:<user id>" or "guest:<their id>", as the usage windows name them
+  personKey String    @map("person_key") @db.VarChar(300)
+  guest     Boolean
+  // What the reply runs on, fixed before it starts: "universe-ai", "provider" or "own-key"
+  source    String    @db.VarChar(20)
+  askedAt   DateTime  @map("asked_at")
+  renewedAt DateTime  @map("renewed_at")
+  endedAt   DateTime? @map("ended_at")
+
+  @@id([botId, replyId])
+  @@index([personKey])
+  @@index([botId, guest])
+  @@index([renewedAt])
+  @@map("reply_places")
 }
 
 // A reply limit's window (game #1159): when it started for one person, or for all guests on one bot. A window starts at
@@ -2956,10 +2991,28 @@ model MeterAllowanceChange {
 // A member's "Ask for more" (game #1999): what a person tapped when their computer time ran out. Only a request: it is not a
 // debt and not a grant, and it makes nothing for anyone to pay. One is open for a person at a time (a second tap finds it);
 // giving extra usage answers it. Nothing a person says is kept here, only that they asked and when.
+/// Extra on a counted limit for one person until a day (lib/limit-extras.ts, the only writer). `amount` is replies per window,
+/// millionths of a dollar of App uses a month, or voice seconds a month.
+model LimitExtra {
+  grantKey  String   @id @map("grant_key") @db.VarChar(255)
+  personId  String   @map("person_id")
+  what      String   @db.VarChar(10)
+  amount    BigInt
+  startsAt  DateTime @map("starts_at")
+  endsAt    DateTime @map("ends_at")
+  givenById String   @map("given_by_id")
+  endedAt   DateTime? @map("ended_at")
+  endedById String?   @map("ended_by_id")
+  person    User     @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([personId, endsAt])
+  @@map("limit_extras")
+}
+
 model MeterRequest {
   id         String    @id @default(uuid())
   personId   String    @map("person_id")
-  // What ran out. Computer time is the only thing a member asks for more of; chat and voice keep their own fair usage.
+  // What ran out and more was asked of: "computer" (time), "apps" (Instant Apps credit) or "replies" (Universe AI replies).
   what       String    @default("computer") @db.VarChar(20)
   createdAt  DateTime  @default(now()) @map("created_at")
   answeredAt DateTime? @map("answered_at")
@@ -4950,6 +5003,8 @@ model InstantRun {
   argsHash          String    @map("args_hash") @db.VarChar(64)
   // Which version of the trusted price table bounded this run
   priceVersion      String    @map("price_version") @db.VarChar(40)
+  /// How many priced units the run could cost at most; null on a run from before they were kept
+  units             Int?
   // The trusted top price of the run, all fees included, and what was held from the person's credit for it
   topMicros         BigInt    @map("top_micros")
   holdMicros        BigInt    @map("hold_micros")
@@ -5932,6 +5987,119 @@ model DiscoverCase {
   @@index([listingId])
   @@index([reporterId, createdAt])
   @@map("discover_cases")
+}
+
+// Uses a monthly limit turned away (lib/limit-stops.ts): one row a day for each person, Brick, product, item and reason, counted up.
+model LimitStop {
+  day      DateTime @db.Date
+  personId String   @map("person_id")
+  botId    String   @map("bot_id")
+  // apps (connected ready-made Apps) | speech (audio heard and voice spoken on Universe AI) | replies (a person’s Universe AI replies) | computer (computer time)
+  product  String   @db.VarChar(10)
+  // The App for apps; empty for speech
+  item     String   @db.VarChar(60)
+  // person (their own limit) | month (everyone's) | not_set (a limit is empty)
+  reason   String   @db.VarChar(10)
+  times    Int      @default(1)
+  lastAt   DateTime @map("last_at")
+
+  @@id([day, personId, botId, product, item, reason])
+  @@map("limit_stops")
+}
+
+// ---------- The Budget page (super admins) ----------
+
+/// What a paid service said it had left, each time it was read. The pace of use comes from these.
+model BudgetReading {
+  id        String    @id @default(uuid())
+  source    String    @db.VarChar(20)
+  /// A mark of the key and address read, so two accounts' balances are never read as one.
+  account   String    @db.VarChar(20)
+  readAt    DateTime  @map("read_at")
+  ok        Boolean
+  unit      String?   @db.VarChar(12)
+  remaining BigInt?
+  capacity  BigInt?
+  renewsAt  DateTime? @map("renews_at")
+  refills   Boolean   @default(false)
+  blocked   Boolean   @default(false)
+
+  @@index([source, account, readAt])
+  @@map("budget_readings")
+}
+
+/// One warning from the time something starts running out until there is room again. At most one open per item (a partial unique index in the migration).
+model BudgetWarning {
+  id       String    @id @default(uuid())
+  item     String    @db.VarChar(40)
+  openedAt DateTime  @map("opened_at")
+  urgentAt DateTime? @map("urgent_at")
+  closedAt DateTime? @map("closed_at")
+  facts    Json
+
+  @@index([closedAt])
+  @@map("budget_warnings")
+}
+
+/// A warning's chat message to one person, once per step.
+model BudgetWarningMessage {
+  key       String    @id @db.VarChar(80)
+  warningId String    @map("warning_id")
+  userId    String    @map("user_id")
+  level     String    @db.VarChar(10)
+  lease     String?   @db.VarChar(40)
+  leasedAt  DateTime? @map("leased_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@map("budget_warning_messages")
+}
+
+/// Every saved change to a limit, written by a trigger on app_settings.
+model BudgetChange {
+  id          String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  settingKey  String   @map("setting_key") @db.VarChar(100)
+  oldValue    Json?    @map("old_value")
+  newValue    Json     @map("new_value")
+  changedById String?  @map("changed_by_id")
+  changedAt   DateTime @default(now()) @map("changed_at")
+
+  @@index([changedAt])
+  @@map("budget_changes")
+}
+
+// Who has met something that stopped by itself (lib/stops): one row for each thing and person, with when they last met it
+model StopSeen {
+  stopKey  String   @map("stop_key") @db.VarChar(20)
+  personId String   @map("person_id")
+  lastAt   DateTime @map("last_at")
+  person   User     @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@id([stopKey, personId])
+  @@map("stop_seen")
+}
+
+// Something a person's own Brick is to tell them (lib/brick-tell): Orbit never speaks in a chat, so the bot server reads these and
+// says each one once in the person's chat with their Brick
+model BrickTelling {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  // What makes it "once": the same key for the same person is kept, and said, one time
+  key       String    @db.VarChar(200)
+  text      String    @db.VarChar(1000)
+  // An optional card under the words: { title?, line?, buttons: [{ label, href }] }
+  card      Json?
+  createdAt DateTime  @default(now()) @map("created_at")
+  // Not said after this; null never goes stale
+  expiresAt DateTime? @map("expires_at")
+  saidAt    DateTime? @map("said_at")
+  // Why it can never be said (no chat, not allowed, refused, stale)
+  failedWhy String?   @map("failed_why") @db.VarChar(20)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, key])
+  @@index([saidAt, failedWhy, createdAt])
+  @@map("brick_tellings")
 }
 
 // A small handheld device a person linked to their own account (device link contract: Orbit's records, never the

@@ -2,8 +2,10 @@ import crypto from 'crypto';
 import { Prisma, type VoiceNoteTurn } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { recordSpeechHeard } from '@/lib/meter-speech';
-import { checkSpeechCap } from '@/lib/speech-cap';
+import { checkSpeechCap, type SpeechStop } from '@/lib/speech-cap';
+import { recordLimitStop } from '@/lib/limit-stops';
 import { lockSpeech, speechReserved, SPEECH_LOCK, NOTE_START_MS } from '@/lib/speech-reserved';
+import { BUFFER_MS, lockReplies, notesOnTheWay, placesOnTheWay } from '@/lib/reply-places';
 import { getVoiceLimits } from '@/lib/voice-limits';
 import { VOICE_RANGES, savedVoiceKeyLimits } from '@/lib/voice-limit-values';
 import { checkReplyAllowance, closeRepliesAsk, type ReplyAllowance, type ReplySlot } from '@/lib/reply-limits';
@@ -53,14 +55,12 @@ const LENGTH_CEILING = VOICE_RANGES.longestNoteSeconds.max + MEASURE_SLACK_SECON
 /** How long a bot server holds a stage before another may look at it. */
 export const LEASE_MS = 2 * 60_000;
 /** How long the words and answer of a turn are kept for a reply that got lost. */
-export const BUFFER_MS = 15 * 60_000;
+export { BUFFER_MS };
 export const BUFFER_MAX_BYTES = 64 * 1024;
 /** A note reserved this long ago and never started is no longer "being heard" for the notes-at-once count. */
 const STARTING_MS = NOTE_START_MS;
 /** A note that has not become an answer after this long is no longer counted as a reply on its way. */
-const ON_THE_WAY_MS = 15 * 60 * 1000;
 /** How long after a note is answered its reply may still be missing from the usage rows (the bot server reports the two separately). */
-const ANSWER_GAP_MS = 2 * 60 * 1000;
 /** What a reservation answers with when the ask has to be made again from the top. */
 const AGAIN = Symbol('again');
 
@@ -192,55 +192,6 @@ async function ownerKeyDayLimitSeconds(hearing: NoteHearing): Promise<number | n
 const onBotDay = (turn: Pick<VoiceNoteTurn, 'botId' | 'payer'>) => Boolean(turn.botId) && turn.payer === 'owner';
 
 /**
- * The replies still to come from notes already reserved, for one limit, counted under the reservations' lock (their usage rows do not exist yet):
- * - a note not yet heard counts for the time it is expected to take;
- * - a note heard counts for as long as its words are kept (the answer stage can still run from them), not for a time from when it was reserved;
- * - a note whose answer is being made counts while its lease is live, however long ago it was reserved (a heard note takes its answer lease up to as
- *   long as its words are kept after it was heard), and not when its reply was already reported: that reply is a usage row
- *   (counted by the caller), made after the answer stage began. Each such row is matched to one note, the earliest started first, so two notes being
- *   answered with one reply reported leave one on the way.
- */
-async function notesOnTheWay(tx: Prisma.TransactionClient, slot: ReplySlot, now: Date): Promise<number> {
-  const mine: Prisma.VoiceNoteTurnWhereInput = {
-    scope: 'bot',
-    released: false,
-    personKey: slot.pending.guestsOnly ? { startsWith: 'guest:' } : slot.pending.personKey,
-    ...(slot.pending.botId ? { botId: slot.pending.botId } : {}),
-    ...(slot.pending.notOwnKey ? { replySource: { in: ['universe-ai', 'provider'] } } : {}),
-  };
-  const recently = { gt: new Date(now.getTime() - ON_THE_WAY_MS) };
-  const waiting = await tx.voiceNoteTurn.count({
-    where: {
-      ...mine,
-      OR: [
-        { state: { in: ['reserved', 'hearing'] }, createdAt: recently },
-        { state: 'heard', bufferUntil: { gt: now } },
-        // A heard note with no time kept for its words (made before they were kept): counted for as long as a note on its way is
-        { state: 'heard', bufferUntil: null, createdAt: recently },
-        // A note answered a moment ago: its reply's usage row is reported separately and may land after the answer, so for a short while
-        // it is counted here as well (twice at worst, with the row, never missed). Only that short while: its answer is kept for much longer
-        { state: { in: ['answered', 'delivered'] }, bufferUntil: { gt: new Date(now.getTime() + BUFFER_MS - ANSWER_GAP_MS) } },
-      ],
-    },
-  });
-  const answering = await tx.voiceNoteTurn.findMany({
-    where: { ...mine, state: 'answering', leaseUntil: { gt: now } },
-    select: { updatedAt: true },
-    orderBy: { updatedAt: 'asc' },
-  });
-  if (answering.length === 0) return waiting;
-  const reported = await tx.botsAiUsage.findMany({ where: { AND: [slot.usage, { timestamp: { gte: answering[0].updatedAt } }] }, select: { timestamp: true }, orderBy: { timestamp: 'asc' } });
-  let next = 0;
-  let unreported = 0;
-  for (const turn of answering) {
-    while (next < reported.length && reported[next].timestamp < turn.updatedAt) next += 1;
-    if (next < reported.length) next += 1;
-    else unreported += 1;
-  }
-  return waiting + unreported;
-}
-
-/**
  * Reserves one voice note before anything is paid. `seconds` is the length the bot server measured from the audio itself (never the
  * header or the device's number). `contentHash` is the bot server's hash of what the turn holds (the note's file and version, the
  * text, the history it was sent with): the same `clientTurnId` with another hash is refused.
@@ -351,6 +302,8 @@ export async function reserveVoiceNote(
   const tomorrow = new Date(day.getTime() + DAY).toISOString();
   const universeAi = hearing.payer === 'universe-ai';
 
+  let capped = null as SpeechStop | null;
+  let outOfReplies = null as string | null;
   const reserved = await prisma.$transaction(async (tx): Promise<Reservation | typeof AGAIN> => {
     // One lock for every reservation: they are short and few, and nothing can take the last minute twice
     await lockSpeech(tx);
@@ -372,13 +325,16 @@ export async function reserveVoiceNote(
 
     // The reply slot is taken under the lock: two notes at the same instant never both see the last reply free. What is counted is the
     // replies already used plus the notes reserved and not yet answered (they have no usage row yet), from the same limits the check above read
+    const first = slots[0];
+    if (first) await lockReplies(tx, personKey, slots.some((slot) => slot.pending.guestsOnly) ? botId : null);
     for (const slot of slots) {
-      // The notes on their way are read first, then the replies used: a note answered in between is then counted twice at worst (as on its
-      // way and as used), never missed
-      const onTheWay = await notesOnTheWay(tx, slot, now);
+      // The notes and typed replies on their way are read first, then the replies used: one answered in between is then counted twice at
+      // worst (as on its way and as used), never missed
+      const onTheWay = (await notesOnTheWay(tx, slot, now)) + (await placesOnTheWay(tx, slot.pending, slot.since, now));
       const used = await tx.botsAiUsage.count({ where: slot.usage });
       if (used + onTheWay >= slot.limit) {
         await tx.botReplyLimitHit.createMany({ data: [slot.hit], skipDuplicates: true });
+        outOfReplies = slot.personId;
         return { ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: slot.kind, resetsAt: slot.resetsAt, who: slot.who, ...(slot.team ? { team: true, ...(slot.ownKey ? { ownKey: true } : {}) } : {}) } };
       }
     }
@@ -393,7 +349,10 @@ export async function reserveVoiceNote(
       // under this lock, where a note's event is written too, so each use is counted once and the last minutes of a Limit are never given twice
       const inFlight = await speechReserved(tx, { personKey, replySeconds: limits.replySeconds, now });
       const stop = await checkSpeechCap({ personId: personKey.startsWith('person:') ? personKey.slice('person:'.length) : null, seconds, inFlight }, now, tx);
-      if (stop) return { ok: false, reason: 'note-minutes', limit: stop.stopped === 'person' ? 'person' : 'universe', resetsAt: stop.resetsAt };
+      if (stop) {
+        capped = stop;
+        return { ok: false, reason: 'note-minutes', limit: stop.stopped === 'person' ? 'person' : 'universe', resetsAt: stop.resetsAt };
+      }
       if (scope === 'bot') {
         if (!fits(await sum({ scope: 'bot', personKey, payer: 'universe-ai', createdAt: { gte: day } }), limits.noteMinutesPerPerson)) return { ok: false, reason: 'note-minutes', limit: 'person', resetsAt: tomorrow };
       } else {
@@ -432,6 +391,9 @@ export async function reserveVoiceNote(
     });
     return { ok: true, turn: view(turn), replay: false };
   }, SPEECH_LOCK);
+  // Written once the speech lock is let go
+  if (outOfReplies) await recordLimitStop({ product: 'replies', personId: outOfReplies, botId, reason: 'person' }, now);
+  if (capped) await recordLimitStop({ product: 'speech', personId: personKey.startsWith('person:') ? personKey.slice('person:'.length) : null, botId, reason: capped.stopped }, now);
   if (reserved === AGAIN) return reserveVoiceNote(input, now, true);
   // Only a note that got its reply slot shows they are being answered again
   if (reserved.ok && replySource !== null && replySource !== 'own-key' && personKey.startsWith('person:')) await closeRepliesAsk(personKey.slice('person:'.length), now);
