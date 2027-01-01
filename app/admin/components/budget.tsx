@@ -2,7 +2,7 @@
 
 import { useAdminLanguage } from '../use-admin-language';
 import Link from 'next/link';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -442,7 +442,15 @@ export function Budget() {
     load();
   }, [load]);
 
+  // Which opening of a sheet is on screen: a save that finishes late touches only the sheet it was sent from
+  const opening = useRef(0);
+  const closeSheet = () => {
+    opening.current += 1;
+    setSheet(null);
+  };
+
   function openSheet(which: 'warn' | 'key') {
+    opening.current += 1;
     setProblem(null);
     setKey('');
     if (report) setWarn({ warnDays: String(report.warn.warnDays), urgentDays: String(report.warn.urgentDays) });
@@ -450,6 +458,9 @@ export function Budget() {
   }
 
   async function send(method: 'PATCH' | 'PUT', body: unknown) {
+    const from = opening.current;
+    // A failure is still said once its sheet is gone, since the change did not happen
+    const failed = (message: string) => (from === opening.current ? setProblem(message) : addToast({ description: problemWords(message, ar), variant: 'error' }));
     setSaving(true);
     setProblem(null);
     try {
@@ -457,14 +468,14 @@ export function Budget() {
       const response = await authenticatedFetch('/api/admin/budget', { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const answer = (await response.json().catch(() => null)) as (BudgetReport & { error?: string }) | null;
       if (!response.ok || !answer) {
-        setProblem(answer?.error ?? 'That didn’t work. Try again.');
+        failed(answer?.error ?? 'That didn’t work. Try again.');
         return;
       }
       setReport(answer);
-      setSheet(null);
+      if (from === opening.current) setSheet(null);
       addToast({ description: ar ? 'تم الحفظ' : 'Saved', variant: 'success', duration: 2000 });
     } catch {
-      setProblem('That didn’t work. Try again.');
+      failed('That didn’t work. Try again.');
     } finally {
       setSaving(false);
     }
@@ -537,7 +548,7 @@ export function Budget() {
         </>
       )}
 
-      <FormSheet open={sheet === 'warn'} onOpenChange={(open) => !open && setSheet(null)} title={ar ? <span lang={lang} dir={dir} className="block text-start">قبل نفاد الرصيد أو بلوغ الحد</span> : 'Before something runs out'} description={ar ? <span lang={lang} dir={dir} className="block text-start">قبل كم يوم تريد تلقّي التنبيه؟</span> : 'How many days ahead to warn you.'}>
+      <FormSheet open={sheet === 'warn'} onOpenChange={(open) => !open && closeSheet()} title={ar ? <span lang={lang} dir={dir} className="block text-start">قبل نفاد الرصيد أو بلوغ الحد</span> : 'Before something runs out'} description={ar ? <span lang={lang} dir={dir} className="block text-start">قبل كم يوم تريد تلقّي التنبيه؟</span> : 'How many days ahead to warn you.'}>
         <form dir={dir} lang={lang}
           className="grid gap-4"
           onSubmit={(event) => {
@@ -559,7 +570,7 @@ export function Budget() {
             </p>
           )}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={() => setSheet(null)}>
+            <Button type="button" variant="ghost" onClick={closeSheet}>
               {ar ? 'إلغاء' : 'Cancel'}
             </Button>
             <Button type="submit" disabled={saving}>
@@ -569,7 +580,7 @@ export function Budget() {
         </form>
       </FormSheet>
 
-      <FormSheet open={sheet === 'key'} onOpenChange={(open) => !open && setSheet(null)} title={ar ? <span lang={lang} dir={dir} className="block text-start">مفتاح رصيد الاستماع</span> : 'Key for the Listening balance'} description={ar ? <span lang={lang} dir={dir} className="block text-start">مفتاح مؤسسة من خدمة الاستماع. يُحفظ مشفّرًا ولا يُعرض مجددًا.</span> : 'An organization key from the Listening service. It is stored encrypted and never shown again.'}>
+      <FormSheet open={sheet === 'key'} onOpenChange={(open) => !open && closeSheet()} title={ar ? <span lang={lang} dir={dir} className="block text-start">مفتاح رصيد الاستماع</span> : 'Key for the Listening balance'} description={ar ? <span lang={lang} dir={dir} className="block text-start">مفتاح مؤسسة من خدمة الاستماع. يُحفظ مشفّرًا ولا يُعرض مجددًا.</span> : 'An organization key from the Listening service. It is stored encrypted and never shown again.'}>
         <form dir={dir} lang={lang}
           className="grid gap-4"
           onSubmit={(event) => {
@@ -595,7 +606,7 @@ export function Budget() {
                 {ar ? 'إزالة المفتاح' : 'Remove key'}
               </Button>
             )}
-            <Button type="button" variant="ghost" onClick={() => setSheet(null)}>
+            <Button type="button" variant="ghost" onClick={closeSheet}>
               {ar ? 'إلغاء' : 'Cancel'}
             </Button>
             <Button type="submit" disabled={saving}>

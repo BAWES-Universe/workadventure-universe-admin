@@ -85,7 +85,9 @@ function noticeWords(facts: WarningFacts, ar: boolean) {
   return { title: warningTitle(facts), body: `${warningBody(facts, 'en', 'UTC')} ${facts.fix === 'topup' ? 'Tap to top up.' : 'Tap to change the limit.'}` };
 }
 
-async function close(warningId: string, now: Date, db: Pick<Prisma.TransactionClient, 'budgetWarning' | 'userNotice'> = prisma): Promise<void> {
+async function close(warningId: string, now: Date, db?: Pick<Prisma.TransactionClient, 'budgetWarning' | 'userNotice'>): Promise<void> {
+  // The warning and its notices go together: a warning closed with its notice left behind is never looked at again
+  if (!db) return prisma.$transaction((tx) => close(warningId, now, tx));
   await db.budgetWarning.updateMany({ where: { id: warningId, closedAt: null }, data: { closedAt: now } });
   // Off everyone's home, not only today's super admins': whoever was one when it was said must not keep its figures
   await db.userNotice.updateMany({ where: { kind: NOTICE_KIND, dedupeKey: { startsWith: `budget:${warningId}:` }, dismissedAt: null }, data: { dismissedAt: now } });
@@ -144,6 +146,13 @@ export async function settleShares(shares: ShareRow[], now: Date): Promise<void>
   }
 }
 
+function anotherRicherAccount(before: WarningFacts, after: WarningFacts): boolean {
+  if (!before.account || !after.account || before.account === after.account) return false;
+  // Another currency or measure cannot be the same money
+  if (before.unit !== after.unit) return true;
+  return typeof before.room === 'number' && typeof after.room === 'number' && after.room > before.room;
+}
+
 /** Opens, raises and closes warnings to match the figures. */
 export async function settleWarnings(state: BudgetState, settings: WarnSettings, now: Date): Promise<void> {
   const rows = [...state.services, ...state.limits];
@@ -151,8 +160,15 @@ export async function settleWarnings(state: BudgetState, settings: WarnSettings,
   for (const row of rows) {
     const level = levelOf(row.outlook, settings);
     let current = open.find((warning) => warning.item === row.item);
-    const worked = factsOf(row, now);
+    const account = state.accounts?.[row.item];
+    const worked: WarningFacts = { ...factsOf(row, now), ...(account ? { account } : {}) };
     const facts = worked as unknown as Prisma.InputJsonValue;
+    // Another account with more in it: the warning was about money that is no longer the one being spent. Holding no more, it may be the
+    // same money under a new key, so the warning stays. A key that cannot be read is not another account (no mark, no change)
+    if (current && anotherRicherAccount(current.facts as unknown as WarningFacts, worked)) {
+      await close(current.id, now);
+      current = undefined;
+    }
     // A new month, a new plan period or money added ends the old warning: running short again is news again. For a first warning, added
     // room ends it once it is past its line: the wider margin of `recovered` is only for a pace that slowed
     if (current && (periodOver(current, 'renewsAt' in row ? row : {}, now) || ((current.urgentAt || level === null) && toppedUp(row.outlook, settings, current.facts as unknown as WarningFacts, worked)))) {
@@ -202,15 +218,12 @@ export async function tellOnHome(): Promise<void> {
       const dedupeKey = noticeKey(warning.id, level);
       // Looked up first: this runs every quarter of an hour, and adding one that is there already would log a database error each time
       const there = await prisma.userNotice.findUnique({ where: { userId_dedupeKey: { userId: admin.id, dedupeKey } }, select: { dismissedAt: true } });
-      if (there) {
-        // The days left move on; a notice still showing says today's figure
-        if (!there.dismissedAt) await prisma.userNotice.updateMany({ where: { userId: admin.id, dedupeKey, dismissedAt: null }, data: words });
-        continue;
-      }
-      const fresh = await addNotice({ userId: admin.id, kind: NOTICE_KIND, dedupeKey, href, ...words });
-      // The step before gives way to this one
+      // The days left move on; a notice still showing says today's figure
+      if (there && !there.dismissedAt) await prisma.userNotice.updateMany({ where: { userId: admin.id, dedupeKey, dismissedAt: null }, data: words });
+      if (!there) await addNotice({ userId: admin.id, kind: NOTICE_KIND, dedupeKey, href, ...words });
+      // The step before gives way to this one. Done each time, so a clearing that failed is done at the next look
       const earlier: Step[] = level === 'urgent' ? ['soon'] : level === '75' ? ['50'] : level === '100' ? ['50', '75'] : [];
-      if (fresh) for (const step of earlier) await clearNotices(admin.id, NOTICE_KIND, noticeKey(warning.id, step));
+      for (const step of earlier) await clearNotices(admin.id, NOTICE_KIND, noticeKey(warning.id, step));
     }
   }
 }
@@ -224,14 +237,44 @@ export async function checkAfterSave(): Promise<void> {
   }
 }
 
+const SETTLED_SETTING = 'budget-settled';
+
+/** This server's checks settle in turn, so only one of them at a time holds or waits for the database lock below. */
+const turns = globalThis as unknown as { budgetSettling?: Promise<unknown> };
+
+/**
+ * Writes what one check found, one check at a time, and not at all when a check that began reading later has already written. A slow
+ * check that read a limit as full must not open its warning again after the limit was raised and looked at.
+ */
+async function inTurn(began: string, settle: () => Promise<void>): Promise<void> {
+  const next = (turns.budgetSettling ?? Promise.resolve()).catch(() => undefined).then(() =>
+    prisma.$transaction(
+      async (lock) => {
+        await lock.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${SETTLED_SETTING}, 0))`;
+        const last = await lock.appSetting.findUnique({ where: { key: SETTLED_SETTING } });
+        if (((last?.value as { began?: string } | null)?.began ?? '') > began) return;
+        await settle();
+        await lock.appSetting.upsert({ where: { key: SETTLED_SETTING }, create: { key: SETTLED_SETTING, value: { began } }, update: { value: { began } } });
+      },
+      { maxWait: 30_000, timeout: 60_000 },
+    ),
+  );
+  turns.budgetSettling = next;
+  await next;
+}
+
 /** Looks at everything and tells whoever needs telling. `force` skips the every-so-often claim (a changed setting, a test). */
 export async function checkBudget(options: { now?: Date; force?: boolean; read?: typeof readBudgetState } = {}): Promise<boolean> {
   const now = options.now ?? new Date();
   if (!options.force && !(await claimCheck(now))) return false;
+  // The database's clock, so two servers' checks are put in the same order
+  const [{ began }] = await prisma.$queryRaw<{ began: string }[]>`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') AS began`;
   const state = await (options.read ?? readBudgetState)({ now });
-  await settleWarnings(state, await getWarnSettings(), now);
-  // Unread settles nothing: what is open stays as it was said
-  if (state.shares) await settleShares(state.shares, now);
-  await tellOnHome();
+  await inTurn(began, async () => {
+    await settleWarnings(state, await getWarnSettings(), now);
+    // Unread settles nothing: what is open stays as it was said
+    if (state.shares) await settleShares(state.shares, now);
+    await tellOnHome();
+  });
   return true;
 }

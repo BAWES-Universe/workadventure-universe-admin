@@ -208,6 +208,8 @@ export interface WarningFacts {
   atMost?: boolean;
   /** Which one, when there is more than one row of the same job. */
   nth?: number;
+  /** Which account a balance warning is about, as an opaque mark. Kept with the warning, never sent to a page or a message. */
+  account?: string;
   /** Set on a share-of-limit warning: the step reached, and the sum behind it in the limit's own measure. */
   share?: ShareStep;
   used?: number;

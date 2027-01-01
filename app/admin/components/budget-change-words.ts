@@ -182,8 +182,14 @@ const unitsAr: Record<string, string> = {
   calls: 'مكالمة', reads: 'قراءة', cells: 'تشغيل', 'give-backs': 'تعويض',
 };
 
+/** The choices that are words, not a number of something: "Always" saved as 0 is not "0 days". */
+const wordsAr: Record<string, string> = { Always: 'دائمًا', Never: 'أبدًا', None: 'لا شيء', 'All of them': 'الكل', 'No limit': 'بلا حد' };
+
 function changeValue(row: Limit, ar: boolean) {
-  if (!ar || row.unset || row.unit === 'dollars' || row.unit === 'percent') return shown(row, row.value, ar);
+  if (!ar || row.unset) return shown(row, row.value, ar);
+  const word = wordsAr[row.options.find((option) => option.value === row.value)?.label ?? ''];
+  if (word) return word;
+  if (row.unit === 'dollars' || row.unit === 'percent') return shown(row, row.value, ar);
   if (row.id === 'textReserveShare') return `ردّ واحد من كل ${row.value}`;
   if (row.id === 'guard') return row.value ? 'مفعّل' : 'غير مفعّل';
   return `${row.value.toLocaleString('en')} ${unitsAr[row.unit] ?? row.unit}`;

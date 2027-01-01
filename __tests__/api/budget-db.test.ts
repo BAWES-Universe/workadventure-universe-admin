@@ -63,7 +63,7 @@ run('the Budget page and its warnings', () => {
     await prisma.meterEvent.deleteMany();
     await prisma.guestBrickReply.deleteMany({ where: { guestKey: tag } });
     await prisma.meterReservation.deleteMany();
-    await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-soniox-key'] } } });
+    await prisma.appSetting.deleteMany({ where: { key: { in: ['meter', 'budget-check', 'budget-settled', 'budget-soniox-key'] } } });
     await prisma.creditIssueSkip.deleteMany();
     await prisma.grantProgram.deleteMany({ where: { label: 'budget-test' } });
     await prisma.creditLot.deleteMany({ where: { slotKey: { startsWith: 'gift:budget-test' } } });
@@ -314,6 +314,92 @@ run('the Budget page and its warnings', () => {
     for (const message of messages) await messageSent(message.key, when);
     return messages.map((message) => message.text.split('\n')[0]).filter((line) => !line.includes('monthly'));
   };
+
+  it('keeps checking when a balance has barely moved and would last longer than a date can say', async () => {
+    await reading(at(-7), 100.000006);
+    left = 100;
+    await expect(check(now)).resolves.toBe(true);
+    expect(await openWarnings()).toEqual([]);
+  });
+
+  it('ends a warning when another account with more in it takes its place, and keeps it for the same money under a new key', async () => {
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 1.5);
+    left = 1;
+    await check(now);
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+    const otherKey = (value: string): Service => ({ ...service, key: () => value });
+    const with_ = (key: string, when: Date) => checkBudget({ now: when, force: true, read: (options) => readBudgetState({ ...options, services: [otherKey(key)], fetchImpl }) });
+    // The same dollar under a new key: nothing was added, so it is still running out
+    await with_('rotated-key', at(0.1));
+    expect(await openWarnings()).toEqual(['machines:urgent']);
+    left = 100;
+    await with_('another-account', at(0.2));
+    expect(await openWarnings()).toEqual([]);
+    expect(await openNotices(people.boss.id)).toEqual([]);
+    // No report or message carries the mark the warning keeps
+    mockUser.current = { id: people.boss.id, email: people.boss.email };
+    expect(JSON.stringify(await (await GET(new NextRequest('https://orbit.example.test/api/admin/budget'))).json())).not.toMatch(/"accounts?"/);
+  });
+
+  it('clears the earlier step at a later look when clearing it failed once', async () => {
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 1.5);
+    left = 1;
+    await check(now);
+    const [urgent] = await openNotices(people.boss.id);
+    const soonKey = urgent.dedupeKey!.replace(/:urgent$/, ':soon');
+    await prisma.userNotice.create({ data: { userId: people.boss.id, kind: 'budget', dedupeKey: soonKey, title: 'Earlier step', body: 'Earlier step', href: urgent.href } });
+    await check(at(0.01));
+    expect((await openNotices(people.boss.id)).map((notice) => notice.dedupeKey)).toEqual([urgent.dedupeKey]);
+  });
+
+  it('keeps a warning open until its notices can be taken down with it', async () => {
+    await reading(at(-3), 25);
+    await reading(at(-0.1), 1.5);
+    left = 1;
+    await check(now);
+    await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION budget_test_refuse() RETURNS trigger AS $$ BEGIN IF NEW.kind = 'budget' AND NEW.dismissed_at IS NOT NULL THEN RAISE EXCEPTION 'no'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+    await prisma.$executeRawUnsafe(`CREATE TRIGGER budget_test_refuse BEFORE UPDATE ON user_notices FOR EACH ROW EXECUTE FUNCTION budget_test_refuse()`);
+    left = 500;
+    try {
+      await expect(check(at(0.1))).rejects.toThrow();
+      expect(await openWarnings()).toEqual(['machines:urgent']);
+    } finally {
+      await prisma.$executeRawUnsafe(`DROP TRIGGER budget_test_refuse ON user_notices`);
+      await prisma.$executeRawUnsafe(`DROP FUNCTION budget_test_refuse()`);
+    }
+    await check(at(0.2));
+    expect(await openWarnings()).toEqual([]);
+    expect(await openNotices(people.boss.id)).toEqual([]);
+  });
+
+  it('does not let a slow check that read before a newer one open the warning again', async () => {
+    await meter({ poolCeilingMicros: 40_000_000 });
+    await used('computer_time', 'computer', null, 40_000_000, at(-0.05));
+    let release = () => {};
+    let readNow = () => {};
+    const reading_ = new Promise<void>((resolve) => (readNow = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    // Reads the limit as full, then is held up before it writes
+    const slow = checkBudget({
+      now,
+      force: true,
+      read: async (options) => {
+        const state = await readBudgetState({ ...options, services: [] });
+        readNow();
+        await held;
+        return state;
+      },
+    });
+    await reading_;
+    await meter({ poolCeilingMicros: 400_000_000 });
+    await look(at(0.001));
+    release();
+    await slow;
+    expect(await prisma.budgetWarning.count({ where: { closedAt: null } })).toBe(0);
+    expect(await openNotices(people.boss.id)).toEqual([]);
+  });
 
   it('says it again when a topped-up service runs short again', async () => {
     await reading(at(-3), 25);

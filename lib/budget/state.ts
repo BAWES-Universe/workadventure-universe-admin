@@ -89,6 +89,8 @@ export interface BudgetState {
   speechSeconds: { used: number; ceiling: number | null };
   /** The shared monthly limits and how far into each this month is. Null when they could not be read. */
   shares: ShareRow[] | null;
+  /** Which account each balance that was just read belongs to, as an opaque mark. For the warnings only: it is in no report. */
+  accounts?: Partial<Record<ItemId, string>>;
   settings: MeterSettings;
 }
 
@@ -359,7 +361,7 @@ function limitRow(item: LimitRow['item'], input: { used: number; counted: number
   // Use with no price is not counted in the pace, so the days worked out are the most there can be: still worth warning on, but never
   // "nothing used" or "on pace to last the month"
   const outlook = !input.unpriced || worked.out ? worked : worked.days !== null && !worked.lasts ? { ...worked, atMost: true } : noOutlook('unpriced');
-  const runsOutAt = outlook.days !== null && !outlook.out && !outlook.lasts ? new Date(now.getTime() + outlook.days * DAY_MS).toISOString() : null;
+  const runsOutAt = outlook.days !== null && !outlook.out && !outlook.lasts ? runsOutOn(outlook.days, now) : null;
   return { ...base, outlook, runsOutAt, room };
 }
 
@@ -382,6 +384,11 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
   const appsArea = month.areas.filter((area) => area.key === 'apps' || area.key === 'instant');
   const appsMicros = appsArea.some((area) => area.micros === null) ? null : appsArea.reduce((sum, area) => sum + (area.micros ?? 0), 0);
   const rows = await Promise.all(services.map((service) => serviceRow(service, now, appsMicros)));
+  const accounts: Partial<Record<ItemId, string>> = {};
+  services.forEach((service, index) => {
+    const account = rows[index].state === 'read' ? readableAccount(service) : null;
+    if (account) accounts[service.item] = account;
+  });
 
   const computerPace = paceByArea.get('computers')!;
   const computerSpent = month.areas.find((area) => area.key === 'computers')?.micros ?? 0;
@@ -407,6 +414,7 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
     }),
   ];
   return {
+    accounts,
     services: rows,
     limits,
     month,
@@ -425,6 +433,12 @@ export async function readBudgetState(options: { now?: Date; fetchImpl?: FetchLi
 }
 
 /** What a row says if it is warned about. */
+/** When it runs out, or null when that is further off than a date can hold: a balance that has barely moved gives millions of days. */
+function runsOutOn(days: number, now: Date): string | null {
+  const at = new Date(now.getTime() + days * DAY_MS);
+  return Number.isNaN(at.getTime()) ? null : at.toISOString();
+}
+
 export function factsOf(row: ServiceRow | LimitRow, now: Date): WarningFacts {
   const out = row.outlook.out;
   const days = row.outlook.days;
@@ -438,7 +452,7 @@ export function factsOf(row: ServiceRow | LimitRow, now: Date): WarningFacts {
       remaining: row.remaining,
       unit: row.unit,
       renewsAt: row.renewsAt,
-      runsOutAt: days !== null && !out ? new Date(now.getTime() + days * DAY_MS).toISOString() : null,
+      runsOutAt: days !== null && !out ? runsOutOn(days, now) : null,
       resetsAt: null,
       room: row.remaining,
       blocked: row.blocked ?? false,

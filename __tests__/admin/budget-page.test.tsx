@@ -155,6 +155,26 @@ it('lets the days to warn be changed', async () => {
   expect(JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body)).toEqual({ warnDays: 10, urgentDays: 2 });
 });
 
+it('leaves a newer sheet alone when an earlier save finishes late', async () => {
+  render(<BudgetPage />);
+  fireEvent.click(await screen.findByText('Before something runs out'));
+  let finish: (value: unknown) => void = () => {};
+  fetchMock.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(fetchMock.mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(true));
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Add key' }));
+  fireEvent.change(screen.getByLabelText('Organization key'), { target: { value: 'half typed' } });
+  finish(ok(report({ warn: { warnDays: 10, urgentDays: 2 } })));
+  await waitFor(() => expect(screen.getByTestId('budget-warn').textContent).toContain('10 days'));
+  expect(screen.getByLabelText('Organization key')).toHaveProperty('value', 'half typed');
+});
+
+it('keeps a choice that is a word a word in Arabic history', () => {
+  const lines = changeLines([{ id: 'a', at: '2026-12-20T00:00:00.000Z', by: null, setting: 'bot-limits', before: readServerLimits({ files: { findable: 30 } }), after: readServerLimits({ files: { findable: 0 } }) }], true);
+  expect(lines.map((line) => line.to)).toEqual(['دائمًا']);
+});
+
 it('lists who changed which limit, from what to what', async () => {
   render(<BudgetPage />);
   const changes = await screen.findByTestId('budget-changes');
