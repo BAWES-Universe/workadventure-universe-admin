@@ -292,6 +292,26 @@ run('the team Library (real database)', () => {
     };
     const publish = async (artifactId: string, version: number, who = 'maker') => (await receipt(artifactId, version, who)).places;
 
+    test('a newer publish waits while an earlier one is being written to the Library', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id);
+      const since = (await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).followsSince!;
+      await published(source.id, 2);
+      let landed = false;
+      let later: Promise<void> | undefined;
+      // Asked inside the write, after it has seen that version 2 is the published one
+      const check = async () => {
+        later = published(source.id, 3).then(() => { landed = true; });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(landed).toBe(false);
+        return true;
+      };
+      await updateTeamCopy({ itemId: item.id, person: personOf('maker'), version: 2 }, ctx(), { whilePublished: true, following: { since, check } });
+      await later;
+      expect(landed).toBe(true);
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
     test('no Library follows: the receipt is complete and empty', async () => {
       const source = await makeArtifact('maker', { versions: 2 });
       expect(await receipt(source.id, 2)).toEqual({ complete: true, places: [] });
@@ -507,6 +527,46 @@ run('the team Library (real database)', () => {
       expect(await refused(followTeamCopy(item.id, personOf('maker'), undefined, ctx()))).toBe('not_found');
       out.mockRestore();
       expect((await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { followsSince: true } }))?.followsSince).toBeNull();
+    });
+
+    test('“Keep it updated” started before its maker left and joined again does not follow; asked again, it does', async () => {
+      await makeUser(`rejoin${tag}`);
+      await join('a', `rejoin${tag}`);
+      const source = await makeArtifact(`rejoin${tag}`, { versions: 3, openScope: 'link' });
+      const item = await add(`rejoin${tag}`, source.id, 1, false);
+      await published(source.id, 2);
+      const put = fakeFiles.put.bind(fakeFiles);
+      const slow = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+        await put(...args);
+        await prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId: people[`rejoin${tag}`].id } });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await join('a', `rejoin${tag}`);
+      });
+      expect(await refused(followTeamCopy(item.id, personOf(`rejoin${tag}`), undefined, ctx()))).toBe('stale_version');
+      slow.mockRestore();
+      expect((await prisma.libraryItem.findUnique({ where: { id: item.id }, select: { followsSince: true } }))?.followsSince).toBeNull();
+      expect(await followTeamCopy(item.id, personOf(`rejoin${tag}`), undefined, ctx())).toEqual({ follows: true });
+      expect(await publish(source.id, 3, `rejoin${tag}`)).toMatchObject([{ itemId: item.id, result: 'updated' }]);
+    });
+
+    test('two adds back at once: the one that comes second never writes its version over the first', async () => {
+      const source = await makeArtifact('maker', { versions: 3 });
+      const item = await add('maker', source.id, 1, false);
+      await withdrawTeamCopy(item.id, personOf('maker'), ctx());
+      const addBack = (version: number) => addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version }, ctx());
+      const real = prisma.libraryItem.findUnique.bind(prisma.libraryItem) as unknown as (args: { where: { id?: string } }) => Promise<unknown>;
+      let landed = false;
+      // The other add lands after this one saw the copy as taken out, and before it reads the copy to write
+      const spy = jest.spyOn(prisma.libraryItem, 'findUnique').mockImplementation((async (args: { where: { id?: string } }) => {
+        if (args.where.id === item.id && !landed) {
+          landed = true;
+          await addBack(3);
+        }
+        return real(args);
+      }) as never);
+      expect(await refused(addBack(2))).toBe('already_in_library');
+      spy.mockRestore();
+      expect(await versions(item.id)).toEqual([1, 3]);
     });
 
     test('adding back a newer version at the version limit is not offered; the version it holds still is', async () => {
