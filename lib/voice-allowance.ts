@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/db';
+import { COUNTS_AS_REPLY } from '@/lib/counted-replies';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { ReplyAllowanceError, windowStart } from '@/lib/reply-limits';
 import { servedVoiceLimits } from '@/lib/voice-limits';
@@ -84,7 +85,7 @@ const usedReplies = (db: Pick<typeof prisma, 'botsAiUsage'>, person: { personId:
     where: {
       ...(person.personId ? { talkedPersonId: person.personId } : { talkedUserId: userId, talkedGuest: true }),
       keyOwnerId: null,
-      error: false,
+      ...(person.personId ? { AND: [COUNTS_AS_REPLY] } : { error: false }),
       // A greeting the bot made on its own is free for the person (see lib/reply-limits.ts)
       greeting: false,
       // So is a look Universe AI's vision took at an image: the person's use, never a reply

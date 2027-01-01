@@ -25,7 +25,14 @@ export interface OpenRequest {
 export class BrickAskDenied extends Error {}
 
 /** Asks for more. Returns the open request and whether this call made it (a second ask while one waits makes nothing new). */
-export async function askForMore(personId: string, now: Date = new Date(), what: AskedFor = 'computer', viaBrickId: string | null = null): Promise<{ request: OpenRequest; created: boolean }> {
+export async function askForMore(
+  personId: string,
+  now: Date = new Date(),
+  what: AskedFor = 'computer',
+  viaBrickId: string | null = null,
+  /** Written with the ask, in its transaction, with the id of the request that is open (made now or before). */
+  also?: (tx: Prisma.TransactionClient, requestId: string) => Promise<unknown>,
+): Promise<{ request: OpenRequest; created: boolean }> {
   // One request is open per person. Asks from the same person take turns (a lock held for the length of this one write), so two
   // taps at the same moment make one request on any database, also one built from the schema alone, where the partial unique
   // index (made by the migration) does not exist. If an admin answers the open one between the insert finding it and our read of
@@ -48,8 +55,12 @@ export async function askForMore(personId: string, now: Date = new Date(), what:
         WHERE NOT EXISTS (SELECT 1 FROM "meter_requests" WHERE "person_id" = ${personId} AND "what" = ${what} AND "answered_at" IS NULL)
         ON CONFLICT DO NOTHING
         RETURNING "id", "person_id", "what", "created_at"`);
-      if (made[0]) return { request: { id: made[0].id, personId: made[0].person_id, what: made[0].what, createdAt: made[0].created_at }, created: true };
+      if (made[0]) {
+        await also?.(tx, made[0].id);
+        return { request: { id: made[0].id, personId: made[0].person_id, what: made[0].what, createdAt: made[0].created_at }, created: true };
+      }
       const open = await tx.meterRequest.findFirst({ where: { personId, what, answeredAt: null } });
+      if (open) await also?.(tx, open.id);
       return open ? { request: { id: open.id, personId: open.personId, what: open.what, createdAt: open.createdAt }, created: false } : null;
     });
     if (result) return result;

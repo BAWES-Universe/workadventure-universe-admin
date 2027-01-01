@@ -1,5 +1,7 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { getMeterSettings, getMeterSettingsStrict } from '@/lib/meter';
+import { COUNTS_AS_REPLY } from '@/lib/counted-replies';
+import { getMeterSettingsStrict } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { openRequestFor } from '@/lib/meter-requests';
@@ -80,19 +82,19 @@ export interface MemberUsage {
  * The Universe AI bar. Read without starting a window: someone who has not asked for anything in the last window sees a full
  * bar and no end time. With extra usage running the bar is measured against the raised limit; with no limit it is always full.
  */
-export async function chatBar(personId: string, now: Date, extra: RunningExtra | null): Promise<UsageBar> {
-  const limits = await getUniverseAiReplyLimits();
+export async function chatBar(personId: string, now: Date, extra: RunningExtra | null, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<UsageBar> {
+  const limits = await getUniverseAiReplyLimits(db);
   const key = `ua:person:${personId}`;
-  const row = await prisma.replyWindow.findUnique({ where: { key } });
+  const row = await db.replyWindow.findUnique({ where: { key } });
   const endsAt = row ? new Date(row.startedAt.getTime() + limits.windowHours * 3_600_000) : null;
   // What the replies check enforces: Limits' number, or a super admin's exception for this person, times any extra running
-  const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now);
+  const perWindow = await repliesPerWindowFor(personId, limits.signedIn, now, db);
   const total = perWindow * (extra?.multiplier ?? 1);
   const extraWords = extra ? { multiplier: extra.noLimit ? null : extra.multiplier, noLimit: extra.noLimit, until: extra.endsAt.toISOString() } : undefined;
   if (extra?.noLimit) return { left: 1, words: 'plenty', fullAgainAt: null, extra: extraWords };
   if (!row || !endsAt || endsAt <= now) return { left: perWindow > 0 ? 1 : 0, words: perWindow > 0 ? 'plenty' : 'out', fullAgainAt: null, replies: { available: total, total, running: false, windowHours: limits.windowHours }, ...(extraWords ? { extra: extraWords } : {}) };
   // Replies Universe AI paid for, from every Brick and bot: a reply a person's own key paid for is nobody's here
-  const used = await prisma.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: row.startedAt } } });
+  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, AND: [COUNTS_AS_REPLY], greeting: false, imageRead: false, timestamp: { gte: row.startedAt } } });
   const left = total > 0 ? Math.min(1, Math.max(0, 1 - used / total)) : 0;
   return {
     left,

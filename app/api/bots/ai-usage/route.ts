@@ -9,16 +9,19 @@ import { recordModelCall, runCallEventId } from '@/lib/meter';
 import { runOfBrick } from '@/lib/brick-items';
 import { taskReportKey, workUsage } from '@/lib/brick-work-usage';
 import { lockSpeech, SPEECH_LOCK } from '@/lib/speech-reserved';
+import { websiteReportKey } from '@/lib/counted-replies';
 
 /**
  * POST /api/bots/ai-usage
  * Track AI usage (tokens, API calls, costs)
  * 
  * Auth: Service token only
- * Work cards wait for a receipt. Other replies stay non-blocking.
+ * Work cards wait for a meter receipt. Website reports with an event ID wait
+ * for the usage row. Other replies stay non-blocking.
  */
 export async function POST(request: NextRequest) {
   let workCall = false;
+  let acknowledged = false;
   try {
     // Require service token
     requireServiceToken(request);
@@ -44,6 +47,9 @@ export async function POST(request: NextRequest) {
     } = body;
     workCall = typeof sentRunId === 'string' && sentRunId.startsWith('work:');
 
+    const ownId = typeof clientEventId === 'string' && clientEventId ? clientEventId.slice(0, 200) : null;
+    acknowledged = readUsageChannel(channel) === 'website' && ownId !== null;
+
     // A bot on Universe AI is paid for by the provider that is the Default, so that is the row the usage belongs to
     let providerId = sentProviderId;
     if (!workCall && providerId === UNIVERSE_AI_REF) {
@@ -64,6 +70,8 @@ export async function POST(request: NextRequest) {
     });
 
     if (!provider) {
+      // A website report sent again after its key was removed cannot be kept: a row needs its key. Said here, so it is never lost in silence
+      if (acknowledged) console.error('A website reply was not recorded, its key is gone:', { eventId: ownId, botId, providerId, tokensUsed, timestamp });
       return NextResponse.json(
         { error: 'Provider not found' },
         { status: 404 }
@@ -84,6 +92,8 @@ export async function POST(request: NextRequest) {
     // Who talked, matched to their Orbit account so the bot page can name them (#491); a guest is only counted
     const talked = !work && typeof talkedUserId === 'string' && talkedUserId ? talkedUserId.slice(0, 255) : null;
     const named = work ? { personId: work.ownerId, guest: false } : await resolveUsagePerson(talked, isGuest);
+    // A website report is sent again until it is told "tracked", so it is not filed under nobody because a lookup failed just now
+    if (acknowledged && named.lookupFailed) throw new Error('Could not look up whose usage this is');
     // A look Universe AI's vision took at an image for this bot (game: the describe call): that person's Universe AI use, never a reply.
     // A bot server also marks it a greeting, so an Orbit from before this still keeps it out of every reply count; this one stores what it is
     const image = imageRead === true;
@@ -97,8 +107,8 @@ export async function POST(request: NextRequest) {
       ? taskReportKey(botId, sentRunId.slice(0, 36), clientEventId.slice(0, 200))
       : null;
     const onceKey = work?.reportKey ?? namedCall;
-    const reportKey = onceKey ?? randomUUID();
-    const saving = (async () => {
+    const reportKey = onceKey ?? (acknowledged ? websiteReportKey(botId, ownId!) : randomUUID());
+    const written = (async () => {
       // A model call a goal or task made is the usage of whoever's goal or task it is (the Brick may have been handed on since it began), whoever the bot server names (it may name nobody), so it is
       // always counted in their window and against the share goals and tasks may use. Looked up here, with the write, so a failed lookup is
       // handled like any other failure of this report and never stops it: the row is still written, as the bot server named the person
@@ -174,10 +184,10 @@ export async function POST(request: NextRequest) {
         await db.botsAiUsage.createMany({ data: [data], skipDuplicates: true });
         return db.botsAiUsage.findUniqueOrThrow({ where: { reportKey } });
       };
-      // A row that counts as a reply (not an error, not a greeting, not a look at an image) is written under the lock every voice note reservation counts under
+      // A row that counts as a reply (not an error unless a website visitor asked for it, see COUNTS_AS_REPLY; not a greeting, not a look at an image) is written under the lock every voice note reservation counts under
       // (lib/voice-note-turns.ts): a reservation reads the notes on their way and then the replies used inside one hold of it, so a row is never
       // written between those two reads and a note that was answered is never missed by one of them. Other rows are written as before
-      if (error !== true && !data.greeting && !data.imageRead) {
+      if ((error !== true || data.channel === 'website') && !data.greeting && !data.imageRead) {
         try {
           return await prisma.$transaction(async (tx) => {
             await lockSpeech(tx);
@@ -195,18 +205,23 @@ export async function POST(request: NextRequest) {
         return await insert(prisma);
       } catch (err) {
         if ((err as { code?: string } | null)?.code !== 'P2002') throw err;
-        const written = await prisma.botsAiUsage.findUnique({ where: { reportKey } });
-        if (!written) throw err;
-        return written;
+        const existing = await prisma.botsAiUsage.findUnique({ where: { reportKey } });
+        if (!existing) throw err;
+        // The final website report may arrive after a zero-token failure noted at the start.
+        if (acknowledged && existing.error && existing.tokensUsed === 0 && (data.tokensUsed > 0 || !data.error)) {
+          return prisma.botsAiUsage.update({ where: { reportKey }, data });
+        }
+        return existing;
       }
-    })()
+    })();
+    const saving = written
       // The meter's books (game #1998) copy the call from the row that was just counted.
       .then(async (row) =>
         recordModelCall({
           usageRowId: row.id,
           botId,
           // The bot server's own id for the call, when it sends one, so a report it sends twice is one event in the books
-          clientEventId: typeof clientEventId === 'string' && clientEventId ? clientEventId.slice(0, 200) : null,
+          clientEventId: ownId,
           providerId,
           sentProviderId: work?.source === 'universe-ai' ? UNIVERSE_AI_REF : sentProviderId,
           keyOwnerId: row.keyOwnerId,
@@ -235,6 +250,7 @@ export async function POST(request: NextRequest) {
       if (!receipt || receipt.conflict) throw new Error('Work usage was not recorded');
     } else {
       void saving.catch((err) => console.error('Error tracking AI usage:', err));
+      if (acknowledged) await written;
     }
 
     return NextResponse.json({
@@ -252,6 +268,12 @@ export async function POST(request: NextRequest) {
       console.error('Could not record work usage');
       return NextResponse.json({ error: 'Could not save usage' }, { status: 503 });
     }
+    // The website report was not written: the bot server keeps it and sends it again
+    if (acknowledged) {
+      console.error('Error tracking AI usage:', error);
+      return NextResponse.json({ error: 'Not recorded' }, { status: 500 });
+    }
+
     // For other errors, still return success (fire-and-forget)
     // Log the error but don't fail the request
     console.error('Error in usage tracking endpoint:', error);

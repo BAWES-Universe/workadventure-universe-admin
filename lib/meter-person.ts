@@ -3,6 +3,8 @@ import { prisma } from '@/lib/db';
 import { getMeterSettings } from '@/lib/meter';
 import { heldRoom, memberAllowance } from '@/lib/meter-allowance';
 import { runningExtra } from '@/lib/meter-grants';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { askingBricks, openRequestFor } from '@/lib/meter-requests';
 import { monthOf } from '@/lib/meter-values';
 
@@ -41,8 +43,8 @@ export interface PersonUsage {
   keptBytes: number;
   asked: { at: string; askedByBrick?: string } | null;
   appsAsked?: { at: string; askedByBrick?: string };
-  /** More replies, asked for from a Brick a team shares. */
-  repliesAsked?: { at: string };
+  /** More replies, asked for from a website or a shared Brick. */
+  repliesAsked?: { at: string; askedByBrick?: string; noAllowance?: true };
   tasksAsked?: { at: string; askedByBrick?: string };
   extra: PersonGrant | null;
 }
@@ -78,7 +80,7 @@ export async function personUsage(personId: string, now: Date = new Date(), view
       ]);
       const row = extra ? await tx.meterGrant.findUnique({ where: { grantKey: extra.grantKey } }) : null;
       const held = !allowance || allowance.unlimited ? 0 : await heldRoom(personId, now, tx);
-      const attribution = await askingBricks([...(open ? [open] : []), ...(apps ? [apps] : []), ...(tasks ? [tasks] : [])], tx);
+      const attribution = await askingBricks([...(open ? [open] : []), ...(apps ? [apps] : []), ...(replies ? [replies] : []), ...(tasks ? [tasks] : [])], tx);
       return { chat, computer, bricks, kept, open, apps, replies, tasks, attribution, extra, allowance, row, held };
     },
     { isolationLevel: 'RepeatableRead' },
@@ -115,7 +117,10 @@ export async function personUsage(personId: string, now: Date = new Date(), view
     keptBytes: Number(kept[0]?.bytes ?? 0),
     asked: open ? { at: open.createdAt.toISOString(), ...attribution(open) } : null,
     ...(apps ? { appsAsked: { at: apps.createdAt.toISOString(), ...attribution(apps) } } : {}),
-    ...(replies ? { repliesAsked: { at: replies.createdAt.toISOString() } } : {}),
+    // An allowance of no replies stays none however it is multiplied, so the ask stays open and the panel says why
+    ...(replies
+      ? { repliesAsked: { at: replies.createdAt.toISOString(), ...attribution(replies), ...((await repliesPerWindowFor(personId, (await getUniverseAiReplyLimits()).signedIn, now)) === 0 ? { noAllowance: true as const } : {}) } }
+      : {}),
     ...(tasks ? { tasksAsked: { at: tasks.createdAt.toISOString(), ...attribution(tasks) } } : {}),
     extra: grant,
   };
