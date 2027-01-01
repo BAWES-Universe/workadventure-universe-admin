@@ -98,6 +98,8 @@ export async function PUT(request: NextRequest) {
     const { address } = validated;
     // One transaction: an address that is taken saves nothing else either.
     const [visitCard, saved, page] = await prisma.$transaction(async (tx) => {
+      // Every save of one person takes this first, as a page save does, so two of them never wait on each other's rows in a circle.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('discover-handle-owner'), hashtext(${user.id}))`;
       if (address !== undefined) await claimAddress(tx, user.id, address);
       // Upsert visit card (create if doesn't exist, update if it does), and your name with it when it changed.
       const card = await tx.visitCard.upsert({
