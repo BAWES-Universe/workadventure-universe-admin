@@ -160,6 +160,7 @@ export async function POST(
           lastTestedAt: new Date(),
           lastTestResult: {
             success: result.success,
+            ...(row.connection?.source === 'universe' ? { checkKind: 'catalog' } : {}),
             toolCount: result.toolCount,
             toolNames: result.toolNames,
             ...(result.incomplete ? { incomplete: true } : {}),

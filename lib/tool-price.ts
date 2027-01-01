@@ -35,8 +35,9 @@ export async function toolPrice(action: PricedAction): Promise<ToolPrice | null>
     };
   }
   const entry = await prisma.appCatalogEntry.findFirst({ where: { key: action.entryKey, access: 'universe', enabled: true }, select: { name: true, company: true, actions: true } });
-  const found = readActions(entry?.actions).find((one) => offeredName(action.entryKey, one.name) === action.tool);
-  if (!entry || !found || found.priceMicros === 0) return null;
+  const matches = readActions(entry?.actions).filter((one) => offeredName(action.entryKey, one.name, one.nameVersion) === action.tool);
+  const found = matches[0];
+  if (!entry || matches.length !== 1 || found.priceMicros === 0) return null;
   // The price is its own version: any change of it is a new one
   return { ceilingMicros: found.priceMicros, company: entry.company || entry.name, version: String(found.priceMicros) };
 }

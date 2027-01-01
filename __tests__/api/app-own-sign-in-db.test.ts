@@ -9,6 +9,17 @@ const mockUser: { current: { id: string; email?: string | null; isGuest?: boolea
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => email === 'boss@example.test', superAdminEmails: () => ['boss@example.test'] }));
 const mockApp = jest.fn();
+const mockClearOld = { fail: false };
+jest.mock('@/lib/app-codes-ended', () => {
+  const real = jest.requireActual<typeof import('@/lib/app-codes-ended')>('@/lib/app-codes-ended');
+  return {
+    ...real,
+    forgetCodesEndedBefore: async (...args: Parameters<typeof real.forgetCodesEndedBefore>) => {
+      await real.forgetCodesEndedBefore(...args);
+      if (mockClearOld.fail) throw new Error('Save interrupted');
+    },
+  };
+});
 // The faked app's names do not resolve: a test that returns from its sign-in page says its token address may be asked
 const mockOutbound = { allow: false };
 jest.mock('@/lib/mcp/outbound-guard', () => {
@@ -26,6 +37,8 @@ jest.mock('@/lib/notices', () => {
 import { prisma } from '@/lib/db';
 import { setAdapterForTests, type ReadyMadeAdapter } from '@/lib/app-adapter';
 import { forgetOverrides } from '@/lib/app-adapter/settings';
+import { directoryPage, topApps } from '@/lib/provider-apps/directory';
+import { detailTimesForTests } from '@/lib/provider-apps/detail';
 import { forgetProviderRows } from '@/lib/provider-apps/resolve';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { GET as readSignIn, PUT as saveSignIn, POST as checkAddress } from '@/app/api/admin/apps-sign-in/[key]/route';
@@ -82,7 +95,7 @@ function appAnswers(options: { register?: boolean; base?: string; methods?: stri
     if (url.endsWith('/mcp') || url === `https://api.${tag}.example/`) return new Response('', { status: 401, headers: { 'WWW-Authenticate': `Bearer resource_metadata="${base}/resource"` } });
     if (url === `${base}/resource`) return json({ authorization_servers: [base] });
     if (url === `${base}/.well-known/oauth-authorization-server`) {
-      return json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, ...(options.register === false ? {} : { registration_endpoint: `${base}/register` }), scopes_supported: ['read', 'offline_access'], ...(options.methods === null ? {} : { token_endpoint_auth_methods_supported: options.methods ?? ['none'] }) });
+      return json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, ...(options.register === false ? {} : { registration_endpoint: `${base}/register` }), scopes_supported: ['read', 'offline_access'], ...(options.methods === null ? {} : { token_endpoint_auth_methods_supported: options.methods ?? ['none', 'client_secret_basic'] }) });
     }
     if (url === `${base}/register`) return json({ client_id: 'registered-client' }, 201);
     return json({}, 404);
@@ -224,6 +237,25 @@ run('an App with its own sign-in, in a real database', () => {
     expect((await checkAddress(request(`/api/admin/apps-sign-in/${KEY}`, { method: 'POST', body: { address: ADDRESS } }), params({ key: KEY }))).status).toBe(403);
   });
 
+  it('lets a super admin find a disabled and unused App without putting it back in public searches', async () => {
+    const query = `attio ${tag}`;
+    try {
+      await changeReadyMadeApps({ apps: { [KEY]: { enabled: false } } }, boss);
+      forgetOverrides();
+      forgetProviderRows();
+      expect((await demandReport(30)).apps.map((app) => app.key)).not.toContain(KEY);
+      asBoss();
+      const response = await findApps(request(`/api/admin/apps-find?q=${encodeURIComponent(query)}`));
+      expect((await response.json()).apps).toContainEqual(expect.objectContaining({ key: KEY, uses: 0 }));
+      expect((await topApps(query, 10, { withSetup: true })).map((app) => app.key)).not.toContain(KEY);
+      expect((await directoryPage({ ownerId: sara, q: query })).apps.map((app) => app.key)).not.toContain(KEY);
+    } finally {
+      await changeReadyMadeApps({ apps: { [KEY]: null } }, boss);
+      forgetOverrides();
+      forgetProviderRows();
+    }
+  });
+
   it('finds an App nobody has used, and keeps it on the page once it signs in on its own', async () => {
     setAdapterForTests(adapter());
     asBoss();
@@ -317,6 +349,24 @@ run('an App with its own sign-in, in a real database', () => {
     await save({ on: true, serverUrl: ADDRESS, clientId: `new-${tag}`, clientSecret: 'another' });
     expect(await told()).toEqual([]);
     expect((await read()).codesEnded).toBeNull();
+  });
+
+  it('keeps the old codes and their notice together when saving is interrupted', async () => {
+    appAnswers({ register: false });
+    const clientId = `original-${tag}`;
+    const clientSecret = 'example';
+    await save({ on: true, serverUrl: ADDRESS, clientId, clientSecret });
+    await tellCodesEnded({ clientId, clientSecret, tokenUrl: `https://auth.${tag}.example/token` });
+    const before = (await entry())!.authConfig;
+    mockClearOld.fail = true;
+    try {
+      expect((await save({ on: true, serverUrl: ADDRESS, clientId: `other-${tag}`, clientSecret })).status).toBe(500);
+      expect((await entry())!.authConfig).toBe(before);
+      expect(await prisma.userNotice.count({ where: { userId: boss, kind: 'app-codes-ended' } })).toBe(1);
+    } finally {
+      mockClearOld.fail = false;
+      await prisma.userNotice.deleteMany({ where: { userId: boss, kind: 'app-codes-ended' } });
+    }
   });
 
   it('leaves nothing said about codes that were replaced while it was being said', async () => {
@@ -854,6 +904,35 @@ run('an App with its own sign-in, in a real database', () => {
     expect(await entry()).toBeNull();
   });
 
+  it('leaves unsupported registrations and manual combinations unsaved', async () => {
+    appAnswers({ methods: ['private_key_jwt'] });
+    expect((await turnOn()).status).toBe(422);
+    expect(await entry()).toBeNull();
+    expect((await save({ on: true, serverUrl: ADDRESS, clientId: 'mine', clientSecret: 'example' })).status).toBe(422);
+    expect(await entry()).toBeNull();
+  });
+
+  it('keeps the token authority’s disconnect settings on save and checks them again on refresh', async () => {
+    const base = `https://auth.${tag}.example`;
+    let endpoint = `${base}/revoke`;
+    const answer = mockApp.getMockImplementation()!;
+    mockApp.mockImplementation(async (url: string, init?: unknown) => {
+      if (!url.endsWith('/.well-known/oauth-authorization-server')) return answer(url, init);
+      return json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`,
+        token_endpoint_auth_methods_supported: ['none'], revocation_endpoint: endpoint, revocation_endpoint_auth_methods_supported: ['client_secret_post'] });
+    });
+    const stored = async () => JSON.parse(decryptApiKey((await entry())!.authConfig!)) as Record<string, unknown>;
+    expect((await turnOn()).status).toBe(200);
+    expect(await stored()).toMatchObject({ revocationUrl: endpoint, revocationAuthMethod: 'client_secret_post' });
+    endpoint = 'https://another.example/revoke';
+    expect((await turnOn()).status).toBe(200);
+    expect(await stored()).not.toHaveProperty('revocationUrl');
+    expect(await stored()).not.toHaveProperty('revocationAuthMethod');
+    await prisma.appCatalogEntry.deleteMany({ where: { key: KEY } });
+    expect((await turnOn()).status).toBe(200);
+    expect(await stored()).not.toHaveProperty('revocationUrl');
+  });
+
   it('sends a typed secret the way the App says it takes it', async () => {
     const typed = async (methods: string[] | undefined) => {
       appAnswers({ register: false, methods: methods ?? null });
@@ -884,6 +963,43 @@ run('an App with its own sign-in, in a real database', () => {
     const offer = (await offerableForBrick(brick, `sara-${tag}`, `attio ${tag}`))!.find((app) => app.key === KEY);
     expect(offer).toMatchObject({ connectionId: old.id, connected: false });
     expect(offer?.ownSignIn).toBeUndefined();
+  });
+
+  it('keeps pending sign-ins out of the old list and includes them once the provider confirms them', async () => {
+    const ready = adapter();
+    setAdapterForTests(ready);
+    const late = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'signIn' });
+    await turnOn();
+    expect((await listReadyMadeForPerson(sara)).map((row) => row.key)).not.toContain(KEY);
+    (ready.connectionStatus as jest.Mock).mockResolvedValue('active');
+    expect(await listReadyMadeForPerson(sara)).toContainEqual(expect.objectContaining({ key: KEY, connectionId: late.id }));
+    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id: late.id } })).providerConfirmedAt).toBeInstanceOf(Date);
+  });
+
+  it('returns a retryable answer when the ready-made check misses the page deadline and still records its late answer', async () => {
+    const ready = adapter();
+    let finish!: (status: 'active') => void;
+    const answer = new Promise<'active'>((resolve) => { finish = resolve; });
+    (ready.connectionStatus as jest.Mock).mockReturnValue(answer);
+    setAdapterForTests(ready);
+    const late = await createConnection(sara, { name: 'Attio', serverUrl: 'https://ready.example/mcp', authType: 'none', authConfig: undefined, source: 'ready_made', providerToolkit: KEY, providerAccountId: `ca_${tag}`, connectKind: 'signIn' });
+    await turnOn();
+    asSara();
+    detailTimesForTests({ keepMs: 0, waitMs: 20 });
+    try {
+      const result = await appPage(request(`/api/me/apps/directory/${KEY}`), params({ key: KEY }));
+      expect(result.status).toBe(503);
+      expect(await result.json()).toEqual({ error: 'unavailable' });
+    } finally {
+      finish('active');
+      detailTimesForTests({ keepMs: 0, waitMs: 4_000 });
+    }
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if ((await prisma.appConnection.findUniqueOrThrow({ where: { id: late.id } })).providerConfirmedAt) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect((await page()).connectionId).toBe(late.id);
+    expect(ready.connectionStatus).toHaveBeenCalledTimes(1);
   });
 
   it('counts an older ready-made sign-in finished late before offering its own', async () => {

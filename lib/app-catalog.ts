@@ -3,7 +3,10 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
-import { AppConnectionError, createConnection } from '@/lib/app-connections';
+import { AppConnectionError, createConnection, disconnectLockedConnections } from '@/lib/app-connections';
+import type { CheckedKey } from '@/lib/app-link-check';
+import { forgetCodesEndedFor } from '@/lib/app-codes-ended';
+import { syncToolSignInNotices } from '@/lib/tool-signin';
 import { addedConnectionAddress, readActions } from '@/lib/added-apps/values';
 import { getGitHubApp } from '@/lib/github/app';
 import { connectGitHub, GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
@@ -142,20 +145,29 @@ export async function changeCatalogEntry(id: string, patch: z.infer<typeof catal
 }
 
 /**
- * Takes an app off the list. Connections people already made from it are theirs and keep working, but they let go of the entry's
+ * Takes an App off the list. Personal connections keep working, but they let go of the entry's
  * key in the same step: a new entry that later takes the same key is a different app, and must not count them as connected to it
  * or hold them to the old link.
  */
 export async function removeCatalogEntry(id: string): Promise<boolean> {
-  return prisma.$transaction(async (tx) => {
+  const bots = await prisma.$transaction(async (tx) => {
     // The entry's row is held first, so a person's Connect that is making a connection from it (which holds the same row shared)
     // finishes before the connections are let go, and one that starts after finds the entry gone
     const locked = await tx.$queryRaw<{ key: string }[]>`SELECT "key" FROM "app_catalog_entries" WHERE "id" = ${id} AND "own_sign_in" = false FOR UPDATE`;
     const entry = locked[0];
-    if (!entry) return false;
+    if (!entry) return null;
+    // Read after the catalog lock. A grant that started while this waited belongs to the removal too.
+    const paid = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM app_connections WHERE catalog_key = ${entry.key} AND source = 'universe' ORDER BY id FOR UPDATE`;
+    const affected = await disconnectLockedConnections(tx, paid.map((connection) => connection.id));
     await tx.appConnection.updateMany({ where: { catalogKey: entry.key }, data: { catalogKey: null } });
-    return (await tx.appCatalogEntry.deleteMany({ where: { id } })).count === 1;
+    await forgetCodesEndedFor(entry.key, tx);
+    await tx.addedAppGiven.deleteMany({ where: { entryKey: entry.key } });
+    await tx.appCatalogEntry.delete({ where: { id } });
+    return affected;
   });
+  if (!bots) return false;
+  for (const botId of bots) await syncToolSignInNotices(botId);
+  return true;
 }
 
 /** One row of "Connect another": what a person may know of an app on the list. */
@@ -219,8 +231,8 @@ export async function listCatalogForPerson(ownerId: string, query?: string): Pro
  * twice (or twice at once), the second answer is the first connection. Null when the app is not on the list or is off, and for an App's own
  * sign-in unless `ownSignIn` says the caller is its page.
  */
-export async function connectFromCatalog(ownerId: string, key: string, options: { secret?: string; ownSignIn?: boolean } = {}): Promise<{ id: string; created: boolean } | null> {
-  const { secret } = options;
+export async function connectFromCatalog(ownerId: string, key: string, options: { secret?: string; checked?: CheckedKey; ownSignIn?: boolean } = {}): Promise<{ id: string; created: boolean } | null> {
+  const { secret, checked } = options;
   // The GitHub row is Universe's own GitHub App once it is made (game #2041); the person signs in next
   if (key === GITHUB_ROW_KEY && (await getGitHubApp())) return connectGitHub(ownerId);
   try {
@@ -235,14 +247,16 @@ export async function connectFromCatalog(ownerId: string, key: string, options: 
       const existing = await tx.appConnection.findFirst({ where: { ownerId, catalogKey: key }, select: { id: true } });
       if (existing) return { id: existing.id, created: false };
       // An App with each person's own key (lib/added-apps) can't be connected without it
-      if (entry.access === 'own_key' && !secret) throw new AppConnectionError(409, KEY_NEEDED);
+      if (entry.access === 'own_key' && (!secret || !checked)) throw new AppConnectionError(409, KEY_NEEDED);
+      // A key was checked before taking this lock. A changed or replaced entry needs a fresh check.
+      if (checked && (entry.access !== 'own_key' || checked.entryId !== entry.id || checked.revision.getTime() !== entry.updatedAt.getTime())) throw new AppConnectionError(409, KEY_NEEDED);
       const way =
         entry.access === 'universe'
           ? // Universe's key and the App's address stay in the entry: the connection holds neither, and every use goes through Orbit
             { serverUrl: addedConnectionAddress(key), authType: 'none' as const, authConfig: null, source: 'universe' as const }
           : {
               serverUrl: entry.serverUrl,
-              authType: entry.authType as 'oauth' | 'none' | 'bearer',
+              authType: checked?.authType ?? (entry.authType as 'oauth' | 'none' | 'bearer'),
               authConfig: entry.access === 'own_key' ? (secret ?? null) : entry.authConfig ? decryptApiKey(entry.authConfig) : null,
               headers: (entry.headers as Record<string, string> | null) ?? undefined,
               source: 'listed' as const,

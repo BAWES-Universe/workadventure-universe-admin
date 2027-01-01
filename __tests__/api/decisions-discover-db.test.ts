@@ -512,6 +512,24 @@ run('Discover decision handover in PostgreSQL', () => {
     expect(JSON.stringify([await p.read(), await prisma.discoverEvent.findMany(), await prisma.decisionLog.findMany()])).not.toContain('Zx9qLm4TvB7n');
   });
 
+  it('a new shelf for a listed page keeps the time it went on Discover', async () => {
+    const w = world();
+    await w.live();
+    const p = await page();
+    const message = await w.settle(p.subject);
+    await w.gate.commit(message);
+    const first = await p.read();
+    expect(first).toMatchObject({ state: 'on_discover', listedAt: expect.any(Date) });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const claim = message.claim + 1;
+    const games = await prisma.discoverShelf.findUniqueOrThrow({ where: { slug: 'games' } });
+    const verdict = { ...pass, shelf: games.id };
+    await prisma.decisionJob.update({ where: { id: message.jobId }, data: { claim, verdict: { ...verdict } } });
+    await w.gate.commit({ ...message, claim, verdict });
+    expect(await prisma.discoverItem.findUniqueOrThrow({ where: { id: first.itemId } })).toMatchObject({ shelfAutoId: games.id });
+    expect(await p.read()).toMatchObject({ state: 'on_discover', listedAt: first.listedAt });
+  });
+
   it('a later clean answer to the same question replaces a doubt', async () => {
     const w = world();
     await w.live();

@@ -525,6 +525,20 @@ describe('the login stores its tokens only on the connection it was started for'
     expect(response.headers.get('location')).not.toContain('oauth=success');
   });
 
+  it.each([
+    ['https://id.example.com', 'https://new.example.com', false],
+    ['https://id.example.com', undefined, false],
+    [undefined, 'https://new.example.com', false],
+    ['https://id.example.com', 'https://id.example.com', true],
+  ] as const)('compares the issuer on a second read (%s to %s)', async (before, after, same) => {
+    const config = (issuer?: string) => row(`enc:${JSON.stringify({ ...providerConfig, issuer })}`);
+    findUnique.mockResolvedValueOnce(config(before)).mockResolvedValueOnce(config(after));
+    update.mockResolvedValueOnce({ count: 0 });
+    if (same) update.mockResolvedValueOnce({ count: 1 });
+    expect((await callback()).headers.get('location')).toContain(same ? 'oauth=success' : 'message=connection_changed');
+    expect(update).toHaveBeenCalledTimes(same ? 2 : 1);
+  });
+
   it('reports the change when the token endpoint or client changed meanwhile', async () => {
     const otherClient = `enc:${JSON.stringify({ ...providerConfig, clientId: 'client-xyz' })}`;
     findUnique.mockResolvedValueOnce(row(startedFrom)).mockResolvedValueOnce(row(otherClient));

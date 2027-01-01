@@ -72,7 +72,20 @@ export type SaveOutcome =
 const isSecure = (address: string): boolean => new URL(address).protocol === 'https:';
 
 /** How a secret typed in by hand is sent: in the form when the App says it takes that, else as a Basic header (RFC 6749 2.3.1, RFC 8414). */
-const typedClientMethod = (supported: string[] | null): string => (supported?.includes('client_secret_post') ? 'client_secret_post' : 'client_secret_basic');
+function typedClientMethod(supported: string[] | null, hasSecret: boolean): string | null {
+  if (!hasSecret) return supported === null || supported.includes('none') ? 'none' : null;
+  if (supported?.includes('client_secret_post')) return 'client_secret_post';
+  return supported === null || supported.includes('client_secret_basic') ? 'client_secret_basic' : null;
+}
+
+/** Keep the disconnect address and its own method together, on both initial save and rediscovery. */
+function disconnectSettings(found: FoundSignIn) {
+  if (!found.revocationUrl || !found.publishedAt) return {};
+  const authority = new URL(found.tokenUrl);
+  const address = new URL(found.revocationUrl);
+  if (authority.protocol !== 'https:' || address.origin !== authority.origin || new URL(found.publishedAt).origin !== authority.origin) return {};
+  return { revocationUrl: found.revocationUrl, ...(found.revocationAuthMethod ? { revocationAuthMethod: found.revocationAuthMethod } : {}) };
+}
 
 /** Every request is made to the address that was checked, and no redirect is followed. */
 const fetcher: DiscoveryFetch = (url, init) => pinnedFetch(url, init);
@@ -124,10 +137,12 @@ async function setUpSignIn(name: string, serverUrl: string, found: FoundSignIn, 
   const refused = (reason: 'no_return' | 'unusable'): PreparedSignIn => ({ status: 'refused', reason, message: connectWords.refusals[reason](name) });
   if ((!isSecure(found.authorizeUrl) || !isSecure(found.tokenUrl)) && !input.acceptInsecure) return { status: 'insecure' };
 
-  let client: { clientId: string; clientSecret: string | null; authMethod: string } | null = input.clientId
-    ? { clientId: input.clientId, clientSecret: input.clientSecret || null, authMethod: typedClientMethod(found.authMethodsSupported) }
-    : null;
-  if (!client) {
+  let client: { clientId: string; clientSecret: string | null; authMethod: string } | null;
+  if (input.clientId) {
+    const authMethod = typedClientMethod(found.authMethodsSupported, !!input.clientSecret);
+    if (!authMethod) return refused('unusable');
+    client = { clientId: input.clientId, clientSecret: input.clientSecret || null, authMethod };
+  } else {
     const callbackUrl = getOAuthCallbackUrl();
     if (!callbackUrl || validateOAuthCallbackUrl(callbackUrl)) return refused('no_return');
     client = await registerClient(serverUrl, found, callbackUrl, fetcher);
@@ -145,7 +160,7 @@ async function setUpSignIn(name: string, serverUrl: string, found: FoundSignIn, 
     ...(found.issuer ? { issuer: found.issuer } : {}),
     scopes: scopes.join(' '),
     scopesSupported: found.scopesSupported,
-    ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
+    ...disconnectSettings(found),
     // Typed in by a super admin: told when the App stops accepting it, with where new ones are made (lib/app-codes-ended.ts)
     ...(input.clientId ? { byHand: true, developerUrl: found.documentationUrl } : {}),
   });
@@ -224,7 +239,10 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
       } else {
         await tx.appCatalogEntry.create({ data: { ...data, key: input.key, blurb: (app.blurb || app.name).slice(0, 200) } });
       }
-      if (typed) await forgetCodesEndedOf(input.key, typed, tx);
+      if (typed) {
+        await forgetCodesEndedOf(input.key, typed, tx);
+        await forgetCodesEndedBefore(input.key, typed, tx);
+      }
       return true;
     })
     .catch((error: unknown) => {
@@ -233,7 +251,6 @@ export async function saveOwnSignIn(input: SaveOwnSignIn): Promise<SaveOutcome> 
       throw error;
     });
   if (!written) return changed;
-  if (typed) await forgetCodesEndedBefore(input.key, typed);
   return saved();
 }
 
@@ -254,12 +271,13 @@ function withWhatItSaysNow(authConfig: string, found: FoundSignIn): string | nul
   const rest: McpOAuthConfig = { ...kept };
   delete rest.issuer;
   delete rest.revocationUrl;
+  delete rest.revocationAuthMethod;
   const now: McpOAuthConfig = {
     ...rest,
     ...(found.issuer ? { issuer: found.issuer } : {}),
     scopes: (found.scopesSupported ?? []).join(' '),
     scopesSupported: found.scopesSupported,
-    ...(found.revocationUrl ? { revocationUrl: found.revocationUrl } : {}),
+    ...disconnectSettings(found),
   };
   // As it is stored, so that a field left out and one that is empty read the same
   const same = (a: McpOAuthConfig) => JSON.stringify(Object.entries(JSON.parse(JSON.stringify(a)) as object).sort(([x], [y]) => x.localeCompare(y)));
@@ -272,7 +290,7 @@ function setupOf(serverUrl: string, authConfig: string | null): string | null {
   try {
     const kept = JSON.parse(decryptApiKey(authConfig)) as McpOAuthConfig;
     const config = setupForSignIn(kept);
-    return JSON.stringify([movingTo(kept) ?? serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null]);
+    return JSON.stringify([movingTo(kept) ?? serverUrl, config.clientId, config.clientSecret, config.tokenAuthMethod ?? null, config.authorizeUrl, config.tokenUrl, config.scopes, config.issuer ?? null, config.revocationUrl ?? null, config.revocationAuthMethod ?? null]);
   } catch {
     return null;
   }

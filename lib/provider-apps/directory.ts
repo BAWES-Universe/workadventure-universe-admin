@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
+import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { readOverrides, type AppOverride } from '@/lib/app-adapter/settings';
 import { GROUPS } from '@/lib/provider-apps/groups';
 import { closeNames, likeEscape, queryWords } from '@/lib/provider-apps/search';
@@ -150,9 +151,9 @@ export async function directoryPage(query: DirectoryQuery): Promise<{ total: num
 }
 
 /** The rows of one page: the search itself (see directoryPage), with no person's own data on them. */
-async function searchRows(query: { q: string; group?: string; offset: number; limit: number; skipSetup?: boolean }, overrides: Map<string, AppOverride>): Promise<{ rows: Row[]; total: number }> {
+async function searchRows(query: { q: string; group?: string; offset: number; limit: number; skipSetup?: boolean; includeDisabled?: boolean }, overrides: Map<string, AppOverride>): Promise<{ rows: Row[]; total: number }> {
   const { offset, limit } = query;
-  const off = disabledKeys(overrides);
+  const off = query.includeDisabled ? [] : disabledKeys(overrides);
   const { phrase, tokens } = queryWords(query.q);
   const base: Prisma.Sql[] = [Prisma.sql`p."duplicate_of" IS NULL`];
   if (off.length > 0) base.push(Prisma.sql`p."key" <> ALL(${off}::text[])`);
@@ -200,10 +201,10 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
 }
 
 /** The first Apps of a search (or the most connected, with none): for a short offer in chat. Apps that need a setup are left out. Names carry what a super admin changed. */
-export async function topApps(q: string, limit: number, options: { withSetup?: boolean } = {}): Promise<{ key: string; name: string }[]> {
+export async function topApps(q: string, limit: number, options: { withSetup?: boolean; includeDisabled?: boolean } = {}): Promise<{ key: string; name: string }[]> {
   await ensureProviderApps(25_000);
   const overrides = await readOverrides();
-  const { rows } = await searchRows({ q, offset: 0, limit, skipSetup: !options.withSetup }, overrides);
+  const { rows } = await searchRows({ q, offset: 0, limit, skipSetup: !options.withSetup, includeDisabled: options.includeDisabled }, overrides);
   return rows
     .map((row) => ({ key: row.key, name: overrides.get(row.key)?.name ?? row.name }));
 }
@@ -231,6 +232,18 @@ export async function directoryGroups(ownerId: string): Promise<{ total: number;
   };
 }
 
+/** The same response budget as the App detail. A late answer is still recorded for the next request. */
+export const DETAIL_WAIT_MS = 4_000;
+
+export async function checkPending(connection: Parameters<typeof confirmReadyMade>[0], waitMs = DETAIL_WAIT_MS): Promise<Date | null | 'slow'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([confirmReadyMade(connection), new Promise<'slow'>((resolve) => (timer = setTimeout(() => resolve('slow'), waitMs)))]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * The short list older game clients ask for: Apps that connect with one tap or with nothing (and ones a super admin gave a sign-in setup of
  * their own), plus every App the person has connected themselves whatever its way in. Apps a super admin turned off are left out, and an
@@ -242,7 +255,7 @@ export async function connectableForPerson(ownerId: string): Promise<{ key: stri
   await ensureProviderApps(25_000);
   const overrides = await readOverrides();
   const withSetup = [...overrides].filter(([, override]) => override.authConfigId && override.enabled !== false).map(([key]) => key);
-  const mineRows = await prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { not: null } }, select: { id: true, providerToolkit: true, providerConfirmedAt: true } });
+  const mineRows = await prisma.appConnection.findMany({ where: { ownerId, providerToolkit: { not: null } }, select: { id: true, source: true, providerAccountId: true, providerToolkit: true, providerConfirmedAt: true } });
   const signedInReadyMade = new Set(mineRows.flatMap((row) => (row.providerToolkit && row.providerConfirmedAt ? [row.providerToolkit] : [])));
   const connections = new Map(mineRows.flatMap((row) => (row.providerToolkit ? [[row.providerToolkit, row.id] as const] : [])));
   const own = [...connections.keys()];
@@ -256,6 +269,13 @@ export async function connectableForPerson(ownerId: string): Promise<{ key: stri
   const listed = new Set((await prisma.providerApp.findMany({ where: { key: { in: [...overrides.keys()] } }, select: { key: true } })).map((row) => row.key));
   for (const [key, override] of overrides) if (override.name && !found.has(key) && !listed.has(key) && (override.enabled ?? true)) found.set(key, override.name);
   const ownOn = new Set(await ownSignInKeys());
+  // Only revisit sign-ins that would otherwise disappear from this person's list.
+  await Promise.all(mineRows.map(async (row) => {
+    const key = row.providerToolkit;
+    if (!key || row.providerConfirmedAt || !ownOn.has(key) || !found.has(key) || overrides.get(key)?.enabled === false) return;
+    const confirmed = await checkPending(row);
+    if (confirmed && confirmed !== 'slow') signedInReadyMade.add(key);
+  }));
   const apps: { key: string; name: string; connectionId: string | null }[] = [];
   for (const [key, listedName] of found) {
     const override = overrides.get(key);

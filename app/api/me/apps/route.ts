@@ -48,12 +48,10 @@ export async function POST(request: NextRequest) {
       // An App with each person's own key (lib/added-apps): the key is tried at its address before anything is saved
       const secret = (body as { key?: unknown }).key;
       if (secret !== undefined && (typeof secret !== 'string' || !secret.trim() || secret.length > 2_000)) return respond({ error: 'Invalid input data' }, 400);
-      if (typeof secret === 'string') {
-        const failed = await checkListedKey(key, secret.trim());
-        // 503 when the App could not be asked at all, so the person is not told their key is wrong
-        if (failed) return respond({ error: failed.code, message: failed.message }, failed.code === 'not_reached' || failed.code === 'not_working' ? 503 : 422);
-      }
-      const made = await connectFromCatalog(user.id, key, typeof secret === 'string' ? { secret: secret.trim() } : {});
+      const checked = typeof secret === 'string' ? await checkListedKey(key, secret.trim()) : null;
+      // 503 when the App could not be asked at all, so the person is not told their key is wrong
+      if (checked && 'code' in checked) return respond({ error: checked.code, message: checked.message }, checked.code === 'not_reached' || checked.code === 'not_working' ? 503 : 422);
+      const made = await connectFromCatalog(user.id, key, checked && typeof secret === 'string' ? { secret: secret.trim(), checked } : {});
       if (!made) return respond({ error: NOT_FOUND }, 404);
       return respond({ id: made.id }, made.created ? 201 : 200);
     }

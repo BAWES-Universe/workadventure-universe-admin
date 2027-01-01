@@ -4,9 +4,9 @@ import { ensureAppActions } from '@/lib/app-actions/catalog';
 import { MAX_ACTION_ROWS } from '@/lib/app-actions/grant';
 import { asksFirstApp, withAskFirst, withoutProvider } from '@/lib/app-actions/sort';
 import type { Heading } from '@/lib/mcp-tool-policy';
-import { logoPath, mineFor, type DirectoryApp } from '@/lib/provider-apps/directory';
+import { checkPending, DETAIL_WAIT_MS, logoPath, mineFor, type DirectoryApp } from '@/lib/provider-apps/directory';
 import { hasOwnSignIn, ownSignInWords } from '@/lib/app-own-sign-in-read';
-import { confirmIfPending } from '@/lib/app-connections';
+import { AppConnectionError } from '@/lib/app-connections';
 import { resolveApp } from '@/lib/provider-apps/resolve';
 import { forgetAfterRefresh } from '@/lib/provider-apps/refresh';
 import type { Connect } from '@/lib/provider-apps/values';
@@ -19,7 +19,7 @@ import type { Connect } from '@/lib/provider-apps/values';
 const SAMPLE = 5;
 let detailKeepMs = process.env.JEST_WORKER_ID ? 0 : 30 * 60_000;
 /** The provider's answer about one App is asked for at most this long: a slow answer leaves the fields out, never the page. */
-let detailWaitMs = 4_000;
+let detailWaitMs = DETAIL_WAIT_MS;
 const detailKept = new Map<string, { at: number; detail: ProviderAppDetail | null }>();
 /** One read of an App's detail at a time; a read that is under way is shared, and lands in what is kept even when it comes after the wait. */
 const reading = new Map<string, Promise<ProviderAppDetail | null>>();
@@ -100,7 +100,7 @@ export interface DirectoryDetail extends DirectoryApp {
 async function readyMadeSettled(ownerId: string, key: string): Promise<void> {
   if (!(await hasOwnSignIn(key))) return;
   const pending = await prisma.appConnection.findFirst({ where: { ownerId, providerToolkit: key, providerConfirmedAt: null } });
-  if (pending) await confirmIfPending(pending);
+  if (pending && (await checkPending(pending, detailWaitMs)) === 'slow') throw new AppConnectionError(503, 'unavailable');
 }
 
 /** The App's page for a person, or null when it is not listed or is turned off. */

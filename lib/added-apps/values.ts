@@ -10,6 +10,8 @@ export const isAddedAccess = (value: unknown): value is AddedAccess => typeof va
 
 /** One thing a `universe` App can do, as it was when the super admin last saved it, and what each use costs the person. */
 export interface AddedAction {
+  /** Existing actions keep the name a person confirmed. New actions use the full generated App key. */
+  nameVersion?: 1 | 2;
   name: string;
   title: string;
   description: string | null;
@@ -35,6 +37,7 @@ export function readActions(value: unknown): AddedAction[] {
     return [
       {
         name: item.name,
+        nameVersion: item.nameVersion === 2 ? 2 : 1,
         title: typeof item.title === 'string' && item.title ? item.title : item.name,
         description: typeof item.description === 'string' ? item.description : null,
         inputSchema: item.inputSchema,
@@ -60,13 +63,20 @@ function mark(text: string): string {
  * (two music makers both have `make_song`), and a Brick keeps one tool of each name, so without this the second App would never be
  * offered. Always in front, so adding another App never renames this one's actions (a yes given to one stays with it).
  */
-export function offeredName(key: string, tool: string): string {
-  const app = key.replace(/^ours-/, '').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24) || 'app';
+export function offeredName(key: string, tool: string, version: 1 | 2 = 2): string {
+  // Generated keys have at most 40 letters/digits plus a uniqueness suffix. Keep both inside the 64 character limit.
+  const normalized = key.replace(/^ours-/, '').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'app';
+  const app = version === 1 ? normalized.slice(0, 24) : normalized;
   const safe = tool.replace(/[^a-zA-Z0-9_-]/g, '_');
   const full = `${app}_${safe}`;
   if (safe === tool && full.length <= MAX_TOOL_NAME) return full;
   const end = `_${mark(tool)}`;
   return `${full.slice(0, MAX_TOOL_NAME - end.length)}${end}`;
+}
+
+/** Includes the case where a short literal tool name is another tool's normalized name and mark. */
+export function distinctOffers(key: string, actions: readonly AddedAction[]): boolean {
+  return new Set(actions.map((action) => offeredName(key, action.name, action.nameVersion))).size === actions.length;
 }
 
 /** "$0.40", "$0.007", "$12". */

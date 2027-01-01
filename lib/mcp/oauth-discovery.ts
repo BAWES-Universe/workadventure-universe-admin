@@ -15,6 +15,7 @@ export interface OAuthMetadata {
   scopes_supported: string[] | null;
   /** Where the app takes a sign-in back (RFC 7009), when it says. */
   revocation_endpoint?: string | null;
+  revocation_endpoint_auth_methods_supported?: unknown;
   token_endpoint_auth_methods_supported: string[] | null;
   /** What the app lists as the ways to get a token, when it says. */
   grant_types_supported?: string[] | null;
@@ -39,6 +40,9 @@ export interface FoundSignIn {
   grantTypesSupported: string[] | null;
   /** Only over https: the sign-in and the client secret are sent there. */
   revocationUrl: string | null;
+  /** The address that published the sign-in, after redirects. */
+  publishedAt?: string;
+  revocationAuthMethod?: string;
   /** The app's page for developers, when its metadata names one (RFC 8414 `service_documentation`). Only https. */
   documentationUrl: string | null;
   /** Who the sign-in says it is (RFC 8414 `issuer`), checked against where it was said. The return is checked against it (RFC 9207). */
@@ -216,6 +220,7 @@ function extractOAuthMetadata(body: Record<string, unknown>): PublishedMetadata 
     registration_endpoint: (errorData.registration_endpoint as string) ?? (errorData.registrationEndpoint as string) ?? null,
     scopes_supported: (errorData.scopes_supported as string[]) ?? null,
     revocation_endpoint: (errorData.revocation_endpoint as string) ?? null,
+    revocation_endpoint_auth_methods_supported: errorData.revocation_endpoint_auth_methods_supported,
     token_endpoint_auth_methods_supported: (errorData.token_endpoint_auth_methods_supported as string[]) ?? null,
     grant_types_supported: (errorData.grant_types_supported as string[]) ?? null,
     issuer: errorData.issuer,
@@ -282,7 +287,8 @@ async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: Dis
       }
       // RFC 9728 protected resource metadata: follow authorization_servers chain
       if (metadata.authorization_servers && Array.isArray(metadata.authorization_servers)) {
-        for (const server of metadata.authorization_servers as string[]) {
+        for (const server of metadata.authorization_servers) {
+          if (typeof server !== 'string' || !server.trim()) continue;
           for (const asUrl of serverPages(server)) {
             try {
               if (!isExternalUrl(asUrl)) continue;
@@ -311,12 +317,12 @@ async function fetchOAuthMetadata(url: string, signal: AbortSignal, fetcher: Dis
  * The spec says supported methods include: none, client_secret_basic, client_secret_post,
  * private_key_jwt, etc.
  */
-function getPreferredAuthMethod(supported: string[] | null): string {
-  if (!supported || supported.length === 0) return 'client_secret_basic';
+function getPreferredAuthMethod(supported: string[] | null): string | null {
+  if (supported === null) return 'client_secret_basic';
   if (supported.includes('none')) return 'none';
   if (supported.includes('client_secret_post')) return 'client_secret_post';
   if (supported.includes('client_secret_basic')) return 'client_secret_basic';
-  return supported[0];
+  return null;
 }
 
 /**
@@ -501,7 +507,8 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
   const tokenUrl = metadata.token_endpoint || `${baseUrl}/token`;
   const registrationEndpoint = metadata.registration_endpoint || null;
   const scopesSupported = metadata.scopes_supported || null;
-  const authMethodsSupported = metadata.token_endpoint_auth_methods_supported || null;
+  const methods = metadata.token_endpoint_auth_methods_supported;
+  const authMethodsSupported = methods == null ? null : Array.isArray(methods) ? methods.filter((method) => typeof method === 'string') : [];
   const grantTypesSupported = Array.isArray(metadata.grant_types_supported) ? metadata.grant_types_supported : null;
 
   // Validate discovered OAuth URLs are external before returning them.
@@ -532,11 +539,18 @@ export async function findSignIn(serverUrl: string, fetcher: DiscoveryFetch, opt
 
   // Where the app takes a sign-in back (RFC 7009), kept with the sign-in so Disconnect can use it. Only a public address.
   const revocation = (metadata as unknown as { revocation_endpoint?: unknown }).revocation_endpoint;
-  const revocationUrl = typeof revocation === 'string' && revocation.startsWith('https://') && isExternalUrl(revocation) ? revocation : null;
+  const revokeMethods = metadata.revocation_endpoint_auth_methods_supported;
+  const revocationAuthMethod = Array.isArray(revokeMethods) ? getPreferredAuthMethod(revokeMethods) : null;
+  const revocationUrl = typeof revocation === 'string' && revocation.startsWith('https://') && isExternalUrl(revocation) &&
+    new URL(revocation).origin === new URL(tokenUrl).origin && (revokeMethods == null || revocationAuthMethod) ? revocation : null;
 
   const documentationUrl = webPage(metadata.service_documentation);
 
-  return { authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, grantTypesSupported, revocationUrl, documentationUrl, issuer, source: metadataSource! };
+  return {
+    authorizeUrl, tokenUrl, registrationEndpoint, scopesSupported, authMethodsSupported, grantTypesSupported, revocationUrl,
+    ...(revocationUrl && revocationAuthMethod ? { revocationAuthMethod } : {}),
+    publishedAt: metadata.publishedAt, documentationUrl, issuer, source: metadataSource!,
+  };
 }
 
 /**
@@ -571,6 +585,7 @@ export async function registerClient(serverUrl: string, found: FoundSignIn, call
 
   try {
     const preferredAuthMethod = getPreferredAuthMethod(authMethodsSupported);
+    if (!preferredAuthMethod) return null;
     // Renewal is asked for when the app lists it: an app that holds a client to what it registered gives no refresh token
     // otherwise, and the person has to sign in again when the first token ends
     const renews = !!grantTypesSupported?.includes('refresh_token');
@@ -594,11 +609,16 @@ export async function registerClient(serverUrl: string, found: FoundSignIn, call
       return null;
     }
     const registration = (await readJson(response)) as Record<string, unknown>;
-    const clientId = (registration.client_id as string) ?? null;
-    if (!clientId) return null;
+    const clientId = registration.client_id;
+    if (typeof clientId !== 'string' || !clientId.trim()) return null;
     // The App may give the client another method than the one asked for, and says so
     const given = registration.token_endpoint_auth_method;
-    return { clientId, clientSecret: (registration.client_secret as string) ?? null, authMethod: typeof given === 'string' && given ? given : preferredAuthMethod };
+    const authMethod = given === undefined ? preferredAuthMethod : given;
+    if (authMethod === 'none') return { clientId, clientSecret: null, authMethod };
+    if (authMethod !== 'client_secret_post' && authMethod !== 'client_secret_basic') return null;
+    const clientSecret = registration.client_secret;
+    if (typeof clientSecret !== 'string' || !clientSecret.trim()) return null;
+    return { clientId, clientSecret, authMethod };
   } catch {
     // Registration failed: manual credentials required
     return null;

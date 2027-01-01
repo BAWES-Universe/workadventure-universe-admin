@@ -15,7 +15,7 @@ export async function GET(request: NextRequest) {
   const q = (request.nextUrl.searchParams.get('q') ?? '').trim();
   if (!q || q.length > 100) return NextResponse.json({ error: 'Type the name of an App' }, { status: 400 });
   try {
-    return NextResponse.json({ apps: await appRowsOf(await topApps(q, FOUND_MAX, { withSetup: true })) });
+    return NextResponse.json({ apps: await appRowsOf(await topApps(q, FOUND_MAX, { withSetup: true, includeDisabled: true })) });
   } catch (error) {
     console.error('[Apps find] Could not look for the App:', error instanceof Error ? error.message : 'unknown');
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

@@ -48,11 +48,19 @@ export async function checkLink(input: { serverUrl: string; authType: string; au
   return { code, message: LINK_CHECK_WORDS[code] };
 }
 
-/**
- * A person's own key for an App a super admin added (lib/added-apps), tried at that App's address before it is saved. null when the App
- * takes it, or is not one that takes a key (connecting it says what is wrong).
- */
-export async function checkListedKey(key: string, secret: string): Promise<{ code: LinkCheckCode; message: string } | null> {
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { key, enabled: true, access: 'own_key' }, select: { serverUrl: true, authType: true } });
-  return entry ? checkLink({ serverUrl: entry.serverUrl, authType: entry.authType, authConfig: secret }) : null;
+export type CheckedKey = { entryId: string; revision: Date; authType: 'bearer' | 'api-key' };
+
+/** Keep the App revision and the way it accepted this person's key together. No key is tried on an App that has no such setup. */
+export async function checkListedKey(key: string, secret: string): Promise<CheckedKey | { code: LinkCheckCode; message: string } | null> {
+  const entry = await prisma.appCatalogEntry.findFirst({ where: { key, enabled: true, access: 'own_key' }, select: { id: true, updatedAt: true, serverUrl: true, authType: true } });
+  if (!entry) return null;
+  let authType: CheckedKey['authType'] = entry.authType === 'api-key' ? 'api-key' : 'bearer';
+  const check = () => checkLink({ serverUrl: entry.serverUrl, authType, authConfig: secret });
+  let failed = await check();
+  // A transport error or a non-App response is not a reason to try another header.
+  if (failed?.code === 'key_refused') {
+    authType = authType === 'bearer' ? 'api-key' : 'bearer';
+    failed = await check();
+  }
+  return failed ?? { entryId: entry.id, revision: entry.updatedAt, authType };
 }

@@ -91,7 +91,7 @@ async function writeDown(use: Use): Promise<void> {
     detail: { app, entryKey: use.entryKey, tool: use.tool, customerMicros: use.priceMicros, runId: use.id, taskKey: use.taskKey },
   });
   const task = { botId: use.botId, personId: use.personId, taskKey: use.taskKey };
-  const opened = await openReceipt({ ...task, title: action?.title ?? app, category: 'apps' });
+  const opened = await openReceipt({ ...task, title: action?.title ?? app, category: 'apps', payer: { kind: 'person', personId: use.personId, name: null } });
   // A receipt made here ends here. One the task already had is its owner's to end, and one that had ended is put right
   if (opened.created) await closeReceipt({ ...task, state: 'done' });
   else await settleReceipt(task);
@@ -107,10 +107,12 @@ async function charge(use: Use): Promise<boolean> {
 }
 
 /** Gives back a use that did not happen or did not work. When the books don't answer, it stays held and the sweep asks again. */
-async function giveBack(useId: string): Promise<boolean> {
-  const released = await getInstantFunds().release({ key: holdKeyOf(useId) });
+async function giveBack(use: Use): Promise<boolean> {
+  const released = await getInstantFunds().release({ key: holdKeyOf(use.id) });
   if (!released.ok && !released.none) return false;
-  await prisma.addedAppUse.update({ where: { id: useId }, data: { state: 'released' } });
+  // A dispatched failure is still a step of the task after its hold is returned. A refusal before dispatch is not.
+  if (use.state === 'returning') await settleReceipt(use);
+  await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: use.state === 'returning' ? 'failed' : 'released' } });
   return true;
 }
 
@@ -120,7 +122,7 @@ const whyNot = (error: unknown) => (error instanceof Error ? error.name : 'unkno
 export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise<{ charged: number; released: number }> {
   const open = await prisma.addedAppUse.findMany({
     // `worked` only waits for the books; the others may still be running, or waiting for the bot server's word, until the longest call has ended
-    where: { OR: [{ state: 'worked' }, { state: { in: ['holding', 'held', 'answered'] }, updatedAt: { lt: new Date(now.getTime() - STALE_AFTER_MS) } }] },
+    where: { OR: [{ state: { in: ['worked', 'returning'] } }, { state: { in: ['holding', 'held', 'answered'] }, updatedAt: { lt: new Date(now.getTime() - STALE_AFTER_MS) } }] },
     orderBy: { updatedAt: 'asc' },
     take,
     select: useFields,
@@ -134,7 +136,7 @@ export async function sweepAddedUses(now: Date = new Date(), take = 50): Promise
       if ((await prisma.addedAppUse.updateMany({ where: { id: use.id, state: 'answered' }, data: { state: 'held' } })).count === 0) continue;
       use.state = 'held';
     }
-    const done = await (worked ? charge(use) : giveBack(use.id)).catch((error) => {
+    const done = await (worked ? charge(use) : giveBack(use)).catch((error) => {
       console.error('[AddedApps] Could not finish a use:', whyNot(error));
       return false;
     });
@@ -175,7 +177,7 @@ async function addedEntry(catalogKey: string | null) {
 /** The actions as the App's list shows them: only the ones that have a price, each saying it and named after its App. */
 export const listedActions = (key: string, actions: AddedAction[]) =>
   actions.map((action) => ({
-    name: offeredName(key, action.name),
+    name: offeredName(key, action.name, action.nameVersion),
     title: pricedTitle(action),
     ...(pricedDescription(action) ? { description: pricedDescription(action) } : {}),
     inputSchema: action.inputSchema,
@@ -200,6 +202,7 @@ export interface AddedLinkInput {
 }
 
 export async function linkAddedApp(input: AddedLinkInput): Promise<AddedLinkOutcome> {
+  const deadline = Date.now() + Math.min(MAX_CALL_MS, Math.max(1_000, input.waitMs ? input.waitMs - RETURN_MARGIN_MS : DEFAULT_CALL_MS));
   const method = typeof input.message.method === 'string' ? input.message.method : '';
   if (!METHODS.has(method)) return { status: 'refused' };
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'universe' }, select: { catalogKey: true } });
@@ -223,14 +226,15 @@ export async function linkAddedApp(input: AddedLinkInput): Promise<AddedLinkOutc
   }
   if (method === 'notifications/initialized') return { status: 'done', answer: { status: 202, contentType: null, sessionId: null, body: '' } };
   if (method === 'tools/list') return { status: 'done', answer: rpc(id, { tools: listedActions(found.entry.key, found.actions) }) };
-  return callAction(input, found, id);
+  return callAction(input, found, id, deadline);
 }
 
-async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<ReturnType<typeof addedEntry>>>, id: unknown): Promise<AddedLinkOutcome> {
+async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<ReturnType<typeof addedEntry>>>, id: unknown, deadline: number): Promise<AddedLinkOutcome> {
   const params = (input.message.params ?? {}) as { name?: unknown; arguments?: unknown };
   const app = found.entry.name;
-  const action = found.actions.find((one) => offeredName(found.entry.key, one.name) === params.name);
-  if (!action) return said(id, `${app} no longer offers this, so nothing was done.`);
+  const matches = found.actions.filter((one) => offeredName(found.entry.key, one.name, one.nameVersion) === params.name);
+  const action = matches[0];
+  if (matches.length !== 1) return said(id, `${app} no longer offers this, so nothing was done.`);
   if (!input.callId) return { status: 'refused' };
   // A call that already ran is said to be that, paused or not: "not done" would have it asked, and charged, again
   if (await prisma.addedAppUse.findUnique({ where: { botId_callId: { botId: input.botId, callId: input.callId } }, select: { id: true } })) return { status: 'already_asked' };
@@ -245,6 +249,8 @@ async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<Retu
 
   // Anything cut off earlier is finished first, so it never counts against this use
   await sweepAddedUses(new Date(), 5).catch((error) => console.error('[AddedApps] Could not finish earlier uses:', whyNot(error)));
+
+  if (input.signal?.aborted || Date.now() >= deadline) return said(id, `${app} didn’t answer.${price > 0 ? ' Nothing was charged.' : ''}`);
 
   // The record comes first: a call id runs once, here or on any other Orbit server, and after a restart
   const useId = randomUUID();
@@ -280,10 +286,14 @@ async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<Retu
     await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'held' } });
   }
 
-  const timeoutMs = Math.min(MAX_CALL_MS, Math.max(1_000, input.waitMs ? input.waitMs - RETURN_MARGIN_MS : DEFAULT_CALL_MS));
+  const timeoutMs = deadline - Date.now();
   let result: Record<string, unknown> | null = null;
+  let dispatched = false;
   try {
-    result = await withAppServer(found.server, { timeoutMs, signal: input.signal }, (session) => session.request('tools/call', { name: action.name, arguments: args }));
+    if (timeoutMs > 0 && !input.signal?.aborted) {
+      const onDispatch = () => { dispatched = true; };
+      result = await withAppServer(found.server, { timeoutMs, deadline, signal: input.signal, onDispatch }, (session) => session.request('tools/call', { name: action.name, arguments: args }));
+    }
   } catch (error) {
     if (!(error instanceof McpCallError)) console.error('[AddedApps] A call could not be made:', whyNot(error));
   }
@@ -298,11 +308,19 @@ async function callAction(input: AddedLinkInput, found: NonNullable<Awaited<Retu
       if (worked) {
         await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: 'answered' } });
       } else {
-        await giveBack(use.id);
+        if (dispatched) {
+          use.state = 'returning';
+          await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: use.state } });
+        }
+        await giveBack(use);
       }
     } catch (error) {
       console.error('[AddedApps] A use is left for the sweep to finish:', whyNot(error));
     }
+  } else if (dispatched) {
+    // Older "free" rows were created before dispatch, so only a recorded result counts as a step.
+    await prisma.addedAppUse.update({ where: { id: use.id }, data: { state: worked ? 'freeWorked' : 'failed' } });
+    if (input.taskKey) await settleReceipt(use);
   }
   const nothing = price > 0 ? ' Nothing was charged.' : '';
   if (!result) return said(id, `${app} didn’t answer.${nothing}`);

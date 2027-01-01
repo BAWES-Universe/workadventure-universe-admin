@@ -202,13 +202,13 @@ const receiptLock = (tx: Tx, botId: string, taskKey: string) => tx.$executeRaw`S
 const runRecordsOf = (tx: Tx, task: Task) =>
   tx.instantRun.findMany({ where: { botId: task.botId, personId: task.personId, taskKey: task.taskKey }, select: { id: true, state: true, toolkit: true, reason: true, detail: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
 
-/** What a task came to: its Instant runs, and its paid uses of Apps added in Orbit that went through. */
+/** What a task came to: its Instant runs, and the actions dispatched to Apps added in Orbit. */
 const viewOf = async (tx: Tx, task: Task) => {
   const runs = await runRecordsOf(tx, task);
-  const uses = await tx.addedAppUse.findMany({ where: { botId: task.botId, personId: task.personId, taskKey: task.taskKey, state: { in: ['worked', 'charged'] } }, select: { id: true, entryKey: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+  const uses = await tx.addedAppUse.findMany({ where: { botId: task.botId, personId: task.personId, taskKey: task.taskKey, state: { in: ['worked', 'charged', 'freeWorked', 'returning', 'failed'] } }, select: { id: true, entryKey: true, state: true }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
   if (uses.length === 0) return outcomeOfRuns(runs);
   const names = new Map((await tx.appCatalogEntry.findMany({ where: { key: { in: uses.map((use) => use.entryKey) } }, select: { key: true, name: true } })).map((entry) => [entry.key, entry.name]));
-  return withUses(outcomeOfRuns(runs), uses.map((use): ReceiptAction => ({ run: use.id, label: names.get(use.entryKey) ?? use.entryKey, outcome: 'worked' })));
+  return withUses(outcomeOfRuns(runs), uses.map((use): ReceiptAction => ({ run: use.id, label: names.get(use.entryKey) ?? use.entryKey, outcome: use.state === 'failed' || use.state === 'returning' ? 'failed' : 'worked' })));
 };
 
 const leaseLapsed = (row: Pick<Row, 'leaseUntil'>, now: Date): boolean => row.leaseUntil !== null && row.leaseUntil.getTime() <= now.getTime();

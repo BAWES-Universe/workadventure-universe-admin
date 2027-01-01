@@ -1,4 +1,5 @@
 import { findSignIn, issuerTokenAddress, registerClient, type DiscoveryFetch, type FoundSignIn } from '@/lib/mcp/oauth-discovery';
+import { issuerForEndpoints } from '@/lib/mcp/oauth-token';
 import { sameSite } from '@/lib/mcp/sites';
 
 /** The issuer an address names for its sign-in, and the page it names for developers. */
@@ -12,6 +13,16 @@ const at = (said: Record<string, unknown>): DiscoveryFetch => async (url) => {
   return new Response('', { status: 401 });
 };
 const find = (said: Record<string, unknown>) => findSignIn('https://mcp.acme.com/mcp', at(said));
+
+it('keeps looking for a sign-in when an earlier entry is not an address', async () => {
+  const result = await findSignIn('https://app.example/rpc', async (url) => {
+    if (url === 'https://app.example/rpc') return new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer resource_metadata="https://app.example/resource"' } });
+    if (url.endsWith('/resource')) return json({ authorization_servers: [null, 5, {}, 'https://accounts.example'] });
+    if (url === 'https://accounts.example/.well-known/oauth-authorization-server') return json({ authorization_endpoint: 'https://accounts.example/login', token_endpoint: 'https://accounts.example/token' });
+    return new Response('', { status: 404 });
+  });
+  expect(result?.tokenUrl).toBe('https://accounts.example/token');
+});
 
 describe('an issuer’s own page', () => {
   it('that arrives whole and says nothing counts as an answer, not as one that was cut off', async () => {
@@ -214,7 +225,16 @@ describe('registering at an App', () => {
   });
 
   it('takes the way the App gave the client over the one asked for', async () => {
-    expect((await register({ authMethodsSupported: ['client_secret_post'] }, { token_endpoint_auth_method: 'client_secret_basic' })).client?.authMethod).toBe('client_secret_basic');
+    expect((await register({ authMethodsSupported: ['client_secret_post'] }, { token_endpoint_auth_method: 'client_secret_basic', client_secret: 'example' })).client?.authMethod).toBe('client_secret_basic');
+  });
+
+  it('asks for a method Universe supports and checks the answer before saving', async () => {
+    expect(await register({ authMethodsSupported: ['private_key_jwt'] })).toEqual({ client: null, sent: [] });
+    for (const method of ['private_key_jwt', 'unknown', '', 23]) {
+      expect((await register({}, { token_endpoint_auth_method: method })).client).toBeNull();
+    }
+    expect((await register({ authMethodsSupported: ['client_secret_post'] })).client).toBeNull();
+    expect((await register({}, { client_secret: 'unused' })).client).toMatchObject({ authMethod: 'none', clientSecret: null });
   });
 
   it('is not done over plain http', async () => {
@@ -281,4 +301,11 @@ describe('a server that keeps sessions', () => {
     expect(told).toEqual([['https://mcp.acme.com/mcp', { 'mcp-session-id': 'looked' }]]);
     expect(found?.tokenUrl).toBe('https://acme.com/token');
   });
+});
+
+it('saves a discovered issuer only with the two addresses it supplied', () => {
+  const discovered = { issuer: 'https://id.example', authorizeUrl: 'https://id.example/a', tokenUrl: 'https://id.example/t' };
+  expect(issuerForEndpoints(discovered, ' https://id.example/a ', discovered.tokenUrl)).toBe(discovered.issuer);
+  expect(issuerForEndpoints(discovered, 'https://old.example/a', discovered.tokenUrl)).toBeUndefined();
+  expect(issuerForEndpoints(discovered, discovered.authorizeUrl, 'https://old.example/t')).toBeUndefined();
 });

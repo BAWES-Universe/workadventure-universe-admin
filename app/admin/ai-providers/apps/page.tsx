@@ -100,6 +100,7 @@ export default function AppsDemandPage() {
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<{ q: string; apps: AppRow[] | null } | null>(null);
   const latestFind = useRef(0);
+  const [findRevision, refreshFind] = useState(0);
   const q = query.trim();
   useEffect(() => {
     const mine = ++latestFind.current;
@@ -116,17 +117,30 @@ export default function AppsDemandPage() {
       if (mine === latestFind.current) setFound({ q, apps });
     }, 250);
     return () => clearTimeout(timer);
-  }, [q]);
+  }, [q, findRevision]);
 
   // A save can finish after the days were changed: it must read the days now shown, not the days it started with
   const loadRef = useRef(load);
   loadRef.current = load;
 
   // An App that was used in these days is shown with its figures, also when it was found by search
-  const results = q && found?.q === q && found.apps ? found.apps.map((row) => report?.apps.find((used) => used.key === row.key) ?? row) : null;
+  const results = q && found?.q === q && found.apps ? found.apps.map((row) => {
+    const used = report?.apps.find((item) => item.key === row.key);
+    if (!used) return row;
+    const { kind, added, uses, people, costMicros, unpriced, ended, failed, refundedMicros, allFailedRefunded, byRoute } = used;
+    const price = row.own.topPriceMicros;
+    return { ...row, kind, added, uses, people, costMicros, unpriced, ended, failed, refundedMicros, allFailedRefunded, byRoute, onOwnVersionAtMostMicros: price === null ? null : price * byRoute.composio.uses };
+  }) : null;
   const searchFailed = !!q && found?.q === q && found.apps === null;
   const shownApps = q ? (results ?? []) : (report?.apps ?? []);
-  const app = report?.apps.find((row) => row.key === open) ?? found?.apps?.find((row) => row.key === open) ?? null;
+  const app = results?.find((row) => row.key === open) ?? report?.apps.find((row) => row.key === open) ?? null;
+  const reloadAfterSave = async () => {
+    // Ignore an outstanding search that started before this write, even if the query is unchanged.
+    latestFind.current += 1;
+    setFound(null);
+    refreshFind((n) => n + 1);
+    return loadRef.current();
+  };
   const thisOpening = opening.current;
 
   return (
@@ -237,7 +251,7 @@ export default function AppsDemandPage() {
 
       <Sheet open={app !== null} onOpenChange={(next) => !next && setOpen(null)}>
         <SheetContent side="bottom" className="max-h-[92dvh] overflow-y-auto" data-testid="apps-sheet">
-          {app && report && <RouteSheet key={`${app.key}:${app.routeVersion}`} app={app} githubApp={githubApp} days={report.days} note={note} onNote={(words) => opening.current === thisOpening && setNote(words)} onClose={() => opening.current === thisOpening && setOpen(null)} onSaved={() => loadRef.current()} />}
+          {app && report && <RouteSheet key={`${app.key}:${app.routeVersion}`} app={app} githubApp={githubApp} days={report.days} note={note} onNote={(words) => opening.current === thisOpening && setNote(words)} onClose={() => opening.current === thisOpening && setOpen(null)} onSaved={reloadAfterSave} />}
         </SheetContent>
       </Sheet>
     </div>

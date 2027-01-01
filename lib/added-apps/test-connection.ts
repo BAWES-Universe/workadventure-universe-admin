@@ -6,9 +6,10 @@ import { offeredName, readActions } from '@/lib/added-apps/values';
  * to try. It answers with what the App is set up to do; a super admin checks the address itself on the Apps page.
  */
 export async function testAddedApp(catalogKey: string | null) {
-  const entry = catalogKey ? await prisma.appCatalogEntry.findFirst({ where: { key: catalogKey, access: 'universe' }, select: { actions: true } }) : null;
-  const toolNames = entry && catalogKey ? readActions(entry.actions).map((action) => offeredName(catalogKey, action.name)) : [];
+  const entry = catalogKey ? await prisma.appCatalogEntry.findFirst({ where: { key: catalogKey, access: 'universe', enabled: true }, select: { actions: true } }) : null;
+  const toolNames = entry && catalogKey ? readActions(entry.actions).map((action) => offeredName(catalogKey, action.name, action.nameVersion)) : [];
   return {
+    checkKind: 'catalog' as const,
     success: !!entry,
     toolCount: toolNames.length,
     toolNames,

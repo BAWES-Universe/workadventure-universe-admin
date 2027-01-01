@@ -64,7 +64,7 @@ export const addedWords = {
     return actions.some((action) => action.priceMicros > 0) ? 'Universe’s key · paid per use' : 'Universe’s key · free';
   },
   /** Under the address, once it answered. */
-  reached: (access: AddedAccess, found: { actions: readonly unknown[]; signIn: boolean; needsKey: boolean }): string => {
+  reached: (access: AddedAccess | 'none', found: { actions: readonly unknown[]; signIn: boolean; needsKey: boolean }): string => {
     if (found.signIn) return 'Reached. People sign in on its page.';
     if (found.needsKey) return 'Reached. It asks for a key.';
     const count = found.actions.length;

@@ -9,6 +9,21 @@ const mockUser: { current: { id: string; email?: string | null; isGuest?: boolea
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => mockUser.current) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => !!email?.startsWith('boss-'), superAdminEmails: () => (process.env.SUPER_ADMINS ?? '').split(',').filter(Boolean) }));
 const mockApp = jest.fn();
+const mockCleanup = { fail: '' };
+jest.mock('@/lib/app-codes-ended', () => {
+  const real = jest.requireActual<typeof import('@/lib/app-codes-ended')>('@/lib/app-codes-ended');
+  return {
+    ...real,
+    forgetCodesEndedBefore: async (...args: Parameters<typeof real.forgetCodesEndedBefore>) => {
+      await real.forgetCodesEndedBefore(...args);
+      if (mockCleanup.fail === 'save') throw new Error('Save interrupted');
+    },
+    forgetCodesEndedFor: async (...args: Parameters<typeof real.forgetCodesEndedFor>) => {
+      await real.forgetCodesEndedFor(...args);
+      if (mockCleanup.fail === 'remove') throw new Error('Removal interrupted');
+    },
+  };
+});
 // The faked App's name does not resolve: the test that returns from its sign-in page says its token address may be asked
 const mockOutbound = { allow: false };
 jest.mock('@/lib/mcp/outbound-guard', () => {
@@ -23,7 +38,7 @@ jest.mock('@/lib/mcp/sign-in-of', () => {
     signInOf: (serverUrl: string, ...rest: unknown[]) => {
       if (!serverUrl.startsWith('https://legacy-')) return real.signInOf(serverUrl, ...rest);
       const { origin } = new URL(serverUrl);
-      return Promise.resolve({ authorizeUrl: `${origin}/authorize`, tokenUrl: `${origin}/token`, scopesSupported: null, authMethodsSupported: [], documentationUrl: null });
+      return Promise.resolve({ authorizeUrl: `${origin}/authorize`, tokenUrl: `${origin}/token`, scopesSupported: null, authMethodsSupported: ["none", "client_secret_basic", "client_secret_post"], documentationUrl: null });
     },
   };
 });
@@ -43,12 +58,16 @@ import { GET as brickApps } from '@/app/api/bots/[id]/mcp-servers/route';
 import { GET as brickTools, PUT as syncTools } from '@/app/api/bots/[id]/mcp-servers/[serverId]/tools/route';
 import { POST as link } from '@/app/api/ready-made/link/route';
 import { POST as connect } from '@/app/api/me/apps/route';
+import { POST as checkGrant } from '@/app/api/bots/[id]/mcp-servers/[serverId]/test/route';
+import { createConnection, listConnections, readConnection } from '@/lib/app-connections';
 import { GET as catalog } from '@/app/api/me/apps/catalog/route';
 import { offerableForBrick } from '@/lib/app-offerable';
 import { checkAppUse, disconnect, removeGrant } from '@/lib/app-connections';
 import { sweepAddedUses } from '@/lib/added-apps/link';
 import { toolPrice } from '@/lib/tool-price';
-import { offeredName } from '@/lib/added-apps/values';
+import { offeredName, readActions } from '@/lib/added-apps/values';
+import { withAppServer } from '@/lib/added-apps/mcp';
+import { receiptLines } from '@/lib/task-receipts-values';
 import { findMcpLink } from '@/lib/mcp/find-link';
 import { tellCodesEnded } from '@/lib/app-codes-ended';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
@@ -321,6 +340,26 @@ run('Apps added from Orbit, in a real database', () => {
     expect(textOf(unknown)).toContain('no longer offers this');
   });
 
+  test('only actions sent to the App contribute failed steps, even on a receipt already closed', async () => {
+    const grant = await grantOf();
+    const paid = (await recordOf(`ok-${tag}`))!;
+    const where = { botId_taskKey: { botId: brick, taskKey: paid.taskKey } };
+    const before = await money();
+    await askSong(grant.id, `refused-price-${tag}`, { priceMicros: 0, taskKey: paid.taskKey });
+    mockApp.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await askSong(grant.id, `before-call-${tag}`, { priceMicros: 400_000, taskKey: paid.taskKey });
+    expect(await prisma.taskReceipt.findUniqueOrThrow({ where })).toMatchObject({ outcome: 'done' });
+    app.fail = 'isError';
+    try {
+      await askSong(grant.id, `dispatched-${tag}`, { priceMicros: 400_000, taskKey: paid.taskKey });
+    } finally {
+      app.fail = false;
+    }
+    expect((await recordOf(`dispatched-${tag}`))?.state).toBe('failed');
+    expect(await prisma.taskReceipt.findUniqueOrThrow({ where })).toMatchObject({ outcome: 'partial', actions: [{ outcome: 'worked' }, { outcome: 'failed' }] });
+    expect(await money()).toEqual(before);
+  });
+
   test('a price higher than their credit runs nothing', async () => {
     const grant = await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
     asBoss();
@@ -363,6 +402,56 @@ run('Apps added from Orbit, in a real database', () => {
   };
   const recordOf = (callId: string) => prisma.addedAppUse.findFirst({ where: { callId } });
 
+  test('a hold that used up the wait is released without opening a session', async () => {
+    const grant = await grantOf();
+    const before = await money();
+    const real = createInstantFunds();
+    const now = Date.now;
+    let elapsed = 0;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => now() + elapsed);
+    setInstantFunds({ ...real, reserve: async (input) => {
+      const reserved = await real.reserve(input);
+      elapsed = 60_000;
+      return reserved;
+    } });
+    app.calls = [];
+    try {
+      await askSong(grant.id, `late-hold-${tag}`);
+    } finally {
+      clock.mockRestore();
+      wireInstantFunds();
+    }
+    expect(app.calls).toEqual([]);
+    expect((await recordOf(`late-hold-${tag}`))?.state).toBe('released');
+    expect(await money()).toEqual(before);
+  });
+
+  test('a normalized action cannot take the same offered name as a literal one on add, recheck or dispatch', async () => {
+    asBoss();
+    const grant = await grantOf();
+    const names = ['a.b', offeredName('ours-demo', 'a.b').slice('demo_'.length)];
+    const tools = names.map((name) => ({ name, inputSchema: { type: 'object' }, priceMicros: 0 }));
+    const prices = Object.fromEntries(names.map((name) => [name, 0]));
+    const respond = (id: string, result: unknown) => new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), { headers: { 'content-type': 'application/json' } });
+    const offer = () => mockApp.mockResolvedValueOnce(respond('init', {})).mockResolvedValueOnce(new Response(null, { status: 202 })).mockResolvedValueOnce(respond('orbit-1', { tools }));
+    offer();
+    const body = { requestId: randomUUID(), name: `Duplicate ${tag}`, blurb: 'Example', serverUrl: ADDRESS, access: 'universe', key: SECRET, prices };
+    expect((await addAdded(request('/api/admin/added-apps', { method: 'POST', body }))).status).toBe(422);
+    offer();
+    expect((await change({ recheck: true, prices })).status).toBe(422);
+    const original = await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: appId } });
+    app.calls = [];
+    try {
+      await prisma.appCatalogEntry.update({ where: { id: appId }, data: { actions: tools } });
+      const name = offeredName(appKey, 'a.b', 1);
+      const result = await send(grant.id, { method: 'tools/call', params: { name } }, `duplicate-${tag}`);
+      expect(textOf(result)).toContain('no longer offers this');
+      expect(app.calls).toEqual([]);
+    } finally {
+      await prisma.appCatalogEntry.update({ where: { id: appId }, data: { actions: original.actions! } });
+    }
+  });
+
   test('never charged more than the price that was shown', async () => {
     const grant = await grantOf();
     const listed = await send(grant.id, { jsonrpc: '2.0', id: 'l', method: 'tools/list' });
@@ -401,7 +490,7 @@ run('Apps added from Orbit, in a real database', () => {
     const rule = await proposeRule({ botId: brick, speakerId: sara, scope: 'person', period: 'task', capMicros: 500_000 });
     expect(rule.ok).toBe(true);
     // A receipt the task already ended with nothing taken is put right
-    await openReceipt({ botId: brick, personId: sara, taskKey, title: 'Exa search', category: 'apps' });
+    await openReceipt({ botId: brick, personId: sara, taskKey, title: 'Exa search', category: 'apps', payer: { kind: 'sponsor', name: 'Existing payer' } });
     await closeReceipt({ botId: brick, personId: sara, taskKey, state: 'refunded' });
 
     const before = await money();
@@ -416,14 +505,15 @@ run('Apps added from Orbit, in a real database', () => {
     const use = (await recordOf(`one-${tag}`))!;
     expect(await prisma.meterEvent.findUnique({ where: { eventId: `added:${use.id}` } })).toMatchObject({ kind: 'app_use', route: 'added_app', payerKind: 'universe', costMicros: null, detail: { customerMicros: 400_000, taskKey } });
     const receipt = await prisma.taskReceipt.findUniqueOrThrow({ where: { botId_taskKey: { botId: brick, taskKey } } });
-    expect(receipt.state).toBe('done');
+    expect(receipt).toMatchObject({ state: 'done', outcome: 'done', payerKind: 'sponsor', payerName: 'Existing payer' });
     const shown = (await activityFor(sara)).find((item) => item.title === 'Exa search');
     expect(shown?.lines).toContainEqual({ label: `${APP_NAME}, 1 use`, amountMicros: 400_000 });
 
     // With no task from the bot server, the use has a receipt of its own
     expect(textOf(await callSong(grant.id, `alone-${tag}`))).toContain('Here is your song');
     const alone = (await recordOf(`alone-${tag}`))!;
-    expect((await prisma.taskReceipt.findUniqueOrThrow({ where: { botId_taskKey: { botId: brick, taskKey: alone.taskKey } } })).state).toBe('done');
+    const standalone = { botId_taskKey: { botId: brick, taskKey: alone.taskKey } };
+    expect(await prisma.taskReceipt.findUniqueOrThrow({ where: standalone })).toMatchObject({ state: 'done', payerKind: 'person', payerPersonId: sara });
     expect((await activityFor(sara)).find((item) => item.title === 'Make a song')).toMatchObject({ state: 'done', lines: [{ label: `${APP_NAME}, 1 use`, amountMicros: 400_000 }] });
   });
 
@@ -490,6 +580,29 @@ run('Apps added from Orbit, in a real database', () => {
     expect(await money()).toEqual(before);
   });
 
+  test('the App list and the catalog check agree when the App is turned off', async () => {
+    const grant = await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
+    const read = () => readConnection(grant.connectionId!, sara);
+    const check = async () => {
+      mockUser.current = null;
+      const answer = await checkGrant(request('/test', { method: 'POST', token: ADMIN }), params({ id: brick, serverId: grant.id }));
+      return answer.json();
+    };
+    mockApp.mockClear();
+    expect(await read()).toMatchObject({ switchedOff: false });
+    expect(await check()).toMatchObject({ checkKind: 'catalog', success: true, toolCount: 2 });
+    expect((await prisma.botMcpServer.findUniqueOrThrow({ where: { id: grant.id } })).lastTestResult).toMatchObject({ checkKind: 'catalog' });
+    await prisma.appCatalogEntry.update({ where: { id: appId }, data: { enabled: false } });
+    try {
+      expect(await read()).toMatchObject({ switchedOff: true });
+      expect((await listConnections(sara)).find((one) => one.id === grant.connectionId)).toMatchObject({ switchedOff: true });
+      expect(await check()).toMatchObject({ checkKind: 'catalog', success: false, toolCount: 0 });
+      expect(mockApp).not.toHaveBeenCalled();
+    } finally {
+      await prisma.appCatalogEntry.update({ where: { id: appId }, data: { enabled: true } });
+    }
+  });
+
   test('an App with each person’s own key is connected with it', async () => {
     asBoss();
     const added = await addAdded(request('/api/admin/added-apps', { method: 'POST', body: { requestId: randomUUID(), name: `My image maker ${tag}`, blurb: 'Posters', serverUrl: ADDRESS, access: 'own_key' } }));
@@ -506,6 +619,34 @@ run('Apps added from Orbit, in a real database', () => {
     expect(connection.authConfig).not.toContain(SECRET);
     // Never given to a Brick on its own: it is their account
     expect((await served()).some((one) => one.name === `My image maker ${tag}`)).toBe(false);
+  });
+
+  test('a personal key uses the accepted header and a move during the check requires a new check', async () => {
+    const key = `own-api-${tag}`;
+    const entry = await prisma.appCatalogEntry.create({ data: { key, name: key, blurb: 'Pictures', serverUrl: ADDRESS, authType: 'bearer', access: 'own_key' } });
+    const answer = mockApp.getMockImplementation()!;
+    let move = true;
+    mockApp.mockImplementation(async (url: string, init: { method: string; headers: Record<string, string> }) => {
+      if (init.headers['X-API-Key'] !== SECRET) return new Response(null, { status: 401 });
+      if (move) {
+        move = false;
+        await prisma.appCatalogEntry.update({ where: { id: entry.id }, data: { serverUrl: ADDRESS + '/new', updatedAt: new Date(entry.updatedAt.getTime() + 1000) } });
+      }
+      return answer(url, { ...init, headers: { ...init.headers, Authorization: `Bearer ${SECRET}` } });
+    });
+    asSara();
+    try {
+      const add = () => connect(request('/api/me/apps', { method: 'POST', body: { catalogKey: key, key: SECRET } }));
+      const first = await add();
+      expect([first.status, (await first.json()).error]).toEqual([409, 'key_needed']);
+      expect(await prisma.appConnection.count({ where: { catalogKey: key } })).toBe(0);
+      expect((await add()).status).toBe(201);
+      const row = await prisma.appConnection.findFirstOrThrow({ where: { catalogKey: key } });
+      expect(row).toMatchObject({ authType: 'api-key', serverUrl: ADDRESS + '/new', ownerId: sara });
+      expect(decryptApiKey(row.authConfig!)).toBe(SECRET);
+    } finally {
+      mockApp.mockImplementation(answer);
+    }
   });
 
   test('the address of an App on Universe’s key is never given out by looking for its website', async () => {
@@ -676,16 +817,77 @@ run('Apps added from Orbit, in a real database', () => {
     const address = `https://legacy-${tag}.example/mcp`;
     const old = JSON.stringify({ clientId: 'old', authorizeUrl: `https://legacy-${tag}.example/authorize`, tokenUrl: `https://legacy-${tag}.example/token` });
     const legacy = await prisma.appCatalogEntry.create({ data: { key: `legacy-${tag}`, name: `Legacy ${tag}`, blurb: 'Signs in', serverUrl: address, authType: 'oauth', authConfig: encryptApiKey(old) } });
+    expect((await change({ clientSecret: 'secret' }, legacy.id)).status).toBe(400);
+    mockCleanup.fail = 'save';
+    try {
+      expect((await change({ clientId: 'new', clientSecret: 'secret' }, legacy.id)).status).toBe(500);
+      expect((await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: legacy.id } })).authConfig).toBe(legacy.authConfig);
+    } finally {
+      mockCleanup.fail = '';
+    }
     expect((await change({ clientId: 'new', clientSecret: 'secret' }, legacy.id)).status).toBe(200);
     const saved = await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: legacy.id } });
     expect(JSON.parse(decryptApiKey(saved.authConfig!))).toMatchObject({ clientId: 'new', clientSecret: 'secret' });
     expect(saved.access).toBe('signin');
 
     const open = await prisma.appCatalogEntry.create({ data: { key: `open-${tag}`, name: `Open ${tag}`, blurb: 'No sign-in', serverUrl: ADDRESS, authType: 'none' } });
+    const name = 'A'.repeat(255);
+    await prisma.appCatalogEntry.update({ where: { id: open.id }, data: { name } });
+    expect((await change({ name, blurb: 'New description' }, open.id)).status).toBe(200);
+    expect((await change({ name: name + 'a' }, open.id)).status).toBe(400);
+    const check = (id: string) => checkAdded(request('/api/admin/added-apps/check', { method: 'POST', body: { id, access: 'none', serverUrl: ADDRESS } }));
+    expect((await check(legacy.id)).status).toBe(422);
+    const answers = mockApp.getMockImplementation()!;
+    mockApp.mockImplementation((url: string, init: RequestInit) => {
+      expect(new Headers(init.headers).has('Authorization')).toBe(false);
+      return answers(url, { ...init, headers: { Authorization: `Bearer ${SECRET}` } });
+    });
+    try {
+      const checked = await check(open.id);
+      expect(checked.status).toBe(200);
+      expect(await checked.json()).toMatchObject({ signIn: false, needsKey: false });
+    } finally {
+      mockApp.mockImplementation(answers);
+    }
     const refused = await change({ clientId: 'new' }, open.id);
     expect(refused.status).toBe(422);
     expect((await prisma.appCatalogEntry.findUniqueOrThrow({ where: { id: open.id } })).authConfig).toBeNull();
     await prisma.appCatalogEntry.deleteMany({ where: { id: { in: [legacy.id, open.id] } } });
+  });
+
+  test('removal includes a connection completed while the catalog lock was waiting', async () => {
+    const key = `waiting-${tag}`;
+    const entry = await prisma.appCatalogEntry.create({ data: { key, name: key, blurb: key, serverUrl: ADDRESS, access: 'universe', authType: 'none' } });
+    asBoss();
+    const remove = () => removeAdded(request('/remove', { method: 'DELETE' }), params({ id: entry.id }));
+    let removing!: ReturnType<typeof remove>;
+    const id = await prisma.$transaction(async (tx) => {
+      const [held] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid FROM app_catalog_entries WHERE id = ${entry.id} FOR SHARE`;
+      removing = remove();
+      const started = Date.now();
+      while (!(await prisma.$queryRaw<unknown[]>`SELECT 1 FROM pg_stat_activity WHERE ${held.pid}::int = ANY(pg_blocking_pids(pid))`).length) {
+        if (Date.now() - started > 3000) throw new Error('Removal never waited for the catalog');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const created = await createConnection(sara, { name: key, serverUrl: ADDRESS, source: 'universe', authType: 'none', catalogKey: key }, tx);
+      return created.id;
+    });
+    expect((await removing).status).toBe(204);
+    expect(await prisma.appConnection.findUnique({ where: { id } })).toBeNull();
+  });
+
+  test('a failed cleanup leaves the entry, connection and grant together for a retry', async () => {
+    const grant = await prisma.botMcpServer.findFirstOrThrow({ where: { botId: brick, connection: { catalogKey: appKey } } });
+    asBoss();
+    mockCleanup.fail = 'remove';
+    try {
+      expect((await removeAdded(request('/remove', { method: 'DELETE' }), params({ id: appId }))).status).toBe(500);
+    } finally {
+      mockCleanup.fail = '';
+    }
+    expect(await prisma.appCatalogEntry.findUnique({ where: { id: appId } })).not.toBeNull();
+    expect(await prisma.appConnection.findUnique({ where: { id: grant.connectionId! } })).toMatchObject({ catalogKey: appKey });
+    expect(await prisma.botMcpServer.findUnique({ where: { id: grant.id } })).not.toBeNull();
   });
 
   test('removing a paid App takes it from everyone', async () => {
@@ -695,5 +897,57 @@ run('Apps added from Orbit, in a real database', () => {
     expect(await prisma.appConnection.count({ where: { ownerId: sara, source: 'universe' } })).toBe(0);
     expect(await prisma.botMcpServer.findUnique({ where: { id: grant.id } })).toBeNull();
     expect((await served()).some((one) => one.name === APP_NAME)).toBe(false);
+  });
+});
+
+describe('Added App names and sessions', () => {
+  test('long keys and their suffixes stay distinct while an existing action keeps its approved name', () => {
+    const prefix = 'ours-' + 'x'.repeat(24);
+    const keys = [prefix, prefix + 'a', prefix + 'b', prefix + 'a-2'];
+    expect(new Set(keys.map((key) => offeredName(key, 'play'))).size).toBe(keys.length);
+    const [legacy] = readActions([{ name: 'play', priceMicros: 1, inputSchema: {} }]);
+    expect(offeredName(keys[1], legacy.name, legacy.nameVersion)).toBe(offeredName(prefix, 'play'));
+    expect(offeredName(keys[1], 'play')).not.toBe(offeredName(prefix, 'play'));
+  });
+
+  test.each([40, 41, 60, 61])('a %i character App name uses the added-App receipt limit', (length) => {
+    const name = 'A'.repeat(length);
+    const lines = receiptLines([{ kind: 'app_use', route: 'added_app', quantity: 1, costMicros: null, detail: { app: name, customerMicros: 300 } }], 'Brick');
+    expect(lines).toEqual([{ label: `${length > 60 ? 'Apps' : name}, 1 use`, amountMicros: 300 }]);
+  });
+
+  const answer = (id: string, result: unknown) => new Response(JSON.stringify({ jsonrpc: '2.0', id, result }), { headers: { 'content-type': 'application/json', 'mcp-session-id': 'test' } });
+  const server = { url: ADDRESS, authType: 'bearer' as const, key: '2' };
+  beforeEach(() => mockApp.mockReset());
+  afterEach(() => appAnswers());
+
+  test('a numeric key is cleaned from text without breaking JSON numbers, error controls or version headers', async () => {
+    mockApp.mockResolvedValueOnce(answer('init', { protocolVersion: '2025-06-18' }))
+      .mockResolvedValueOnce(new Response(null, { status: 202 }))
+      .mockResolvedValueOnce(answer('orbit-1', { isError: true, content: [{ type: 'text', text: 'key: 2' }], structuredContent: { count: 123, nested: [{ two: '2' }] } }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const result = await withAppServer(server, { timeoutMs: 1000 }, (session) => session.request('tools/call'));
+    expect(result).toEqual({ isError: true, content: [{ type: 'text', text: 'key: [removed]' }], structuredContent: { count: 123, nested: [{ two: '[removed]' }] } });
+    expect(mockApp.mock.calls[2][1].headers['MCP-Protocol-Version']).toBe('2025-06-18');
+  });
+
+  test.each(['init', 'notify'])('closes an allocated session on a failed %s', async (step) => {
+    mockApp.mockResolvedValueOnce(answer('init', step === 'init' ? null : {}));
+    if (step === 'notify') mockApp.mockRejectedValueOnce(new Error('notified failed'));
+    mockApp.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const work = jest.fn();
+    await expect(withAppServer(server, { timeoutMs: 1000 }, work)).rejects.toThrow();
+    expect(work).not.toHaveBeenCalled();
+    expect(mockApp).toHaveBeenLastCalledWith(ADDRESS, expect.objectContaining({ method: 'DELETE', headers: expect.objectContaining({ 'Mcp-Session-Id': 'test' }) }));
+  });
+
+  test('a stalled close is bounded by the remaining budget', async () => {
+    mockApp.mockResolvedValueOnce(answer('init', {}))
+      .mockResolvedValueOnce(new Response(null, { status: 202 }))
+      .mockImplementationOnce(() => new Promise(() => undefined));
+    const started = Date.now();
+    await expect(withAppServer(server, { timeoutMs: 1000, deadline: started + 150 }, async () => 42)).resolves.toBe(42);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(mockApp.mock.calls[2][1].signal.aborted).toBe(true);
   });
 });

@@ -31,6 +31,7 @@ interface OAuthConfig {
   reconnectRequired?: { at: string; reason: string } | null;
   /** Where the app takes a sign-in back (RFC 7009), kept so Disconnect can use it (game #2001). */
   revocationUrl?: string;
+  revocationAuthMethod?: string;
   /** Who the sign-in said it is when it was looked up (RFC 8414). */
   issuer?: string | null;
   /** Set when the App takes the client's secret only as a Basic header. */
@@ -291,6 +292,7 @@ export async function GET(request: NextRequest) {
       expiresAt: tokenResponse.expires_in ? Math.floor(Date.now() / 1000) + tokenResponse.expires_in : undefined,
       scopesSupported: oauthConfig.scopesSupported ?? undefined,
       revocationUrl: oauthConfig.revocationUrl,
+      revocationAuthMethod: oauthConfig.revocationAuthMethod,
       // Kept, so that the next sign-in on this connection is checked too
       issuer: oauthConfig.issuer,
       // A fresh authorization clears any previous reconnect-required verdict.
@@ -394,6 +396,7 @@ async function storeAuthorizedTokens(
       return 'changed';
     }
     const sameIssuer =
+      (current.issuer ?? null) === (authorized.issuer ?? null) &&
       (current.tokenUrl ?? null) === (authorized.tokenUrl ?? null) &&
       (current.authorizeUrl ?? null) === (authorized.authorizeUrl ?? null) &&
       (current.clientId ?? null) === (authorized.clientId ?? null) &&

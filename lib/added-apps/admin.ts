@@ -6,17 +6,16 @@ import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { isAllowedServerUrl, pinnedFetch } from '@/lib/mcp/outbound-guard';
 import { headerProblem } from '@/lib/mcp/header-text';
 import { signInOf } from '@/lib/mcp/sign-in-of';
-import { forgetCodesEndedBefore, forgetCodesEndedFor, forgetCodesEndedOf, type UsedClient } from '@/lib/app-codes-ended';
+import { forgetCodesEndedBefore, forgetCodesEndedOf, type UsedClient } from '@/lib/app-codes-ended';
 import { connectWords } from '@/lib/app-demand-words';
 import { addedWords } from '@/lib/added-apps/words';
 import { sameSite } from '@/lib/mcp/sites';
 import { prepareSignIn, type PreparedSignIn } from '@/lib/app-own-sign-in';
-import { disconnect } from '@/lib/app-connections';
 import { removeCatalogEntry } from '@/lib/app-catalog';
 import { endApprovalsForServers } from '@/lib/bot-actions';
 import { looseName } from '@/lib/app-same';
 import { listAppTools, McpCallError, type ListedTool, type ServerAuth } from '@/lib/added-apps/mcp';
-import { ADDED_ACCESS, MAX_ACTIONS, MAX_PRICE_MICROS, readActions, type AddedAccess, type AddedAction } from '@/lib/added-apps/values';
+import { ADDED_ACCESS, MAX_ACTIONS, MAX_PRICE_MICROS, distinctOffers, readActions, type AddedAccess, type AddedAction } from '@/lib/added-apps/values';
 
 /**
  * Apps a super admin adds on the Apps page, with no code change: an address, who makes it, what it is best for, how people use it and,
@@ -35,7 +34,8 @@ const words = {
   blurb: z.string().trim().min(1).max(200),
 };
 
-export const checkSchema = z.object({ serverUrl: address, access: z.enum(ADDED_ACCESS), key: key.optional(), id: z.string().max(64).optional() }).strict();
+export const checkSchema = z.object({ serverUrl: address, access: z.enum([...ADDED_ACCESS, 'none'] as const), key: key.optional(), id: z.string().max(64).optional() }).strict()
+  .refine((input) => input.access !== 'none' || (!!input.id && !input.key));
 
 export const addSchema = z
   .object({
@@ -52,12 +52,13 @@ export const addSchema = z
     /** This Add's own id, made when the sheet opens: sent again, it is answered with the App it made and nothing more is made. */
     requestId: z.string().trim().min(8).max(64),
   })
-  .strict();
+  .strict()
+  .refine((input) => !input.clientSecret || !!input.clientId, { path: ['clientId'] });
 
 /** How people use an App is chosen when it is added: people's connections are made that way, so changing it is removing and adding. */
 export const changeSchema = z
   .object({
-    name: words.name.optional(),
+    name: z.string().trim().min(1).max(255).optional(),
     company: words.company.optional(),
     blurb: words.blurb.optional(),
     serverUrl: address.optional(),
@@ -71,7 +72,8 @@ export const changeSchema = z
     /** The App as the super admin was shown it: a change to an App that has changed since is refused, never written over it. */
     revision: z.string().max(40),
   })
-  .strict();
+  .strict()
+  .refine((input) => !input.clientSecret || !!input.clientId, { path: ['clientId'] });
 
 export interface CheckedAction {
   name: string;
@@ -202,6 +204,11 @@ function whyNot(prepared: Exclude<PreparedSignIn, { status: 'ok' }>, name: strin
 export async function checkApp(input: z.infer<typeof checkSchema>): Promise<CheckOutcome> {
   const problem = addressProblem(input.serverUrl) ?? (input.access === 'universe' ? universeAddressProblem(input.serverUrl) : null);
   if (problem) return refused(problem);
+  // Only existing entries from the older list may be checked without credentials.
+  if (input.access === 'none') {
+    const entry = await prisma.appCatalogEntry.findUnique({ where: { id: input.id }, select: { access: true, authType: true } });
+    if (!entry || accessOf(entry) !== 'none') return refused(addedWords.changed);
+  }
   if (input.access === 'signin') {
     let found = null;
     // An address that cannot be asked just now is not said to have no sign-in
@@ -239,12 +246,14 @@ export async function checkApp(input: z.infer<typeof checkSchema>): Promise<Chec
 }
 
 /** What the App can do now, with the price set for each. Every action needs one: a new one is never offered as free without being seen. */
-function priced(tools: ListedTool[], set: Record<string, number>): AddedAction[] | string {
+function priced(tools: ListedTool[], set: Record<string, number>, previous: AddedAction[] = []): AddedAction[] | string {
   if (tools.length === 0) return 'It doesn’t say it can do anything yet.';
   if (tools.length > MAX_ACTIONS) return `It can do more than ${MAX_ACTIONS} things, which is more than can be priced here.`;
   if (tools.some((tool) => !Object.prototype.hasOwnProperty.call(set, tool.name))) return 'What it can do has changed. Check it again and set each price.';
+  const versions = new Map(previous.map((action) => [action.name, action.nameVersion]));
   return tools.map((tool) => ({
     name: tool.name,
+    nameVersion: versions.get(tool.name) ?? 2,
     title: tool.title ?? tool.name,
     description: tool.description,
     inputSchema: tool.inputSchema,
@@ -293,7 +302,9 @@ export async function addApp(input: z.infer<typeof addSchema>): Promise<SaveOutc
   }
   for (let attempt = 0; attempt < 20; attempt++) {
     try {
-      const entry = await prisma.appCatalogEntry.create({ data: { ...data, key: keyFor(input.name, attempt) } });
+      const catalogKey = keyFor(input.name, attempt);
+      if (!distinctOffers(catalogKey, readActions(data.actions))) return refused(addedWords.saveFailed);
+      const entry = await prisma.appCatalogEntry.create({ data: { ...data, key: catalogKey } });
       return { status: 'saved', app: view(entry) };
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) throw error;
@@ -347,7 +358,7 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
       const secret = typed ?? (entry.universeKey ? decryptApiKey(entry.universeKey) : null);
       const read = await readWithKey(serverUrl, secret);
       if ('message' in read) return refused(read.message);
-      actions = priced(read.tools, set);
+      actions = priced(read.tools, set, before);
       data.authType = read.authType;
       if (typed) data.universeKey = encryptApiKey(typed);
     } else {
@@ -355,6 +366,7 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
       actions = before.map((action) => ({ ...action, priceMicros: set[action.name] ?? action.priceMicros }));
     }
     if (typeof actions === 'string') return refused(actions);
+    if (!distinctOffers(entry.key, actions)) return refused(addedWords.saveFailed);
     data.actions = json(actions);
   }
 
@@ -367,12 +379,14 @@ export async function changeApp(id: string, input: z.infer<typeof changeSchema>)
     // A higher price, or a new paid action, is something nobody said yes to yet
     const was = new Map(readActions(current.actions).map((action) => [action.name, action.priceMicros]));
     if (updated.access === 'universe' && readActions(updated.actions).some((action) => action.priceMicros > (was.get(action.name) ?? 0))) await askAgain(tx, updated.key);
-    if (typedCodes) await forgetCodesEndedOf(updated.key, typedCodes, tx);
+    if (typedCodes) {
+      await forgetCodesEndedOf(updated.key, typedCodes, tx);
+      await forgetCodesEndedBefore(updated.key, typedCodes, tx);
+    }
     return updated;
   });
   if (saved === 'gone') return { status: 'gone' };
   if (saved === 'changed') return changed;
-  if (typedCodes) await forgetCodesEndedBefore(saved.key, typedCodes);
   return { status: 'saved', app: view(saved) };
 }
 
@@ -390,14 +404,5 @@ async function askAgain(tx: Prisma.TransactionClient, entryKey: string): Promise
  * in to with their own account or key stays theirs, as a removed entry of the list always did.
  */
 export async function removeApp(id: string): Promise<boolean> {
-  const entry = await prisma.appCatalogEntry.findFirst({ where: { id, ownSignIn: false }, select: { key: true, access: true } });
-  if (!entry) return false;
-  const paid = entry.access === 'universe' ? await prisma.appConnection.findMany({ where: { catalogKey: entry.key, source: 'universe' }, select: { id: true, ownerId: true } }) : [];
-  if (!(await removeCatalogEntry(id))) return false;
-  if (entry.key) await forgetCodesEndedFor(entry.key);
-  // A new App that later takes the same name is given afresh
-  await prisma.addedAppGiven.deleteMany({ where: { entryKey: entry.key } });
-  // The entry is gone first, so nothing new can be connected to it while the connections are taken away
-  for (const connection of paid) if (connection.ownerId) await disconnect(connection.ownerId, connection.id);
-  return true;
+  return removeCatalogEntry(id);
 }

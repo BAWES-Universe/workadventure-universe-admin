@@ -414,6 +414,27 @@ describe('Apps: search, and how an App’s accounts connect', () => {
     return screen.findByTestId('apps-sheet');
   };
 
+  it('keeps the latest search settings, overlays report usage, and reads the new version after a save', async () => {
+    let saved = false;
+    let queries = 0;
+    const current = () => unused({ routeVersion: saved ? 8 : 7, route: saved ? 'composio' : 'universe', own: { ready: true, why: [], passedChecksOn: null, topPriceMicros: 10 } });
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => {
+      if (init?.method === 'PUT') { saved = true; return reply({}); }
+      if (url.startsWith('/api/admin/apps-find')) { queries += 1; return reply({ apps: [current()] }); }
+      return reply(report({ apps: [app({ key: 'calendly', name: 'Earlier', ...(saved ? current() : {}) })] }));
+    });
+    const sheet = await openCalendly();
+    expect(sheet).toHaveTextContent('Calendly');
+    expect(sheet).toHaveTextContent('412 uses');
+    expect(screen.getByTestId('apps-route-universe')).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('apps-route-composio')).toHaveTextContent('Ready-made connection');
+    fireEvent.click(screen.getByTestId('apps-route-composio'));
+    fireEvent.click(screen.getByTestId('apps-route-save'));
+    await waitFor(() => expect(queries).toBe(2));
+    expect(JSON.parse(fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')![1].body)).toEqual({ route: 'composio', expectedVersion: 7 });
+    expect(await screen.findByTestId('apps-runs-on-calendly')).toHaveTextContent('Uses a ready-made connection');
+  });
+
   it('finds an App nobody has used, and says so when there is none', async () => {
     serve();
     render(<AppsDemandPage />);

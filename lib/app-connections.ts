@@ -444,7 +444,7 @@ const GRANTS = { grants: { include: { bot: { select: { id: true, name: true, del
 /** Every app the person connected, oldest first, with the Bricks of theirs that use each. Only theirs. */
 export async function listConnections(ownerId: string): Promise<ConnectionView[]> {
   const rows = await prisma.appConnection.findMany({ where: { ownerId }, include: GRANTS, orderBy: { createdAt: 'asc' } });
-  const off = await appsSwitchedOff();
+  const off = await appsSwitchedOff(rows);
   const confirmed = await Promise.all(rows.map(confirmIfPending));
   const logos = await keysWithLogo(confirmed);
   return confirmed.map((row) => toView(row, off, logos));
@@ -456,10 +456,16 @@ type SwitchedOff = (connection: Pick<AppConnection, 'source' | 'providerToolkit'
  * Which connections are of an App a super admin turned off (one small setting, kept in memory for a few seconds): a ready-made one, and one
  * made with that App's own sign-in.
  */
-async function appsSwitchedOff(): Promise<SwitchedOff> {
+async function appsSwitchedOff(connections: readonly AppConnection[]): Promise<SwitchedOff> {
+  const keys = connections.flatMap((row) => row.source === 'universe' && row.catalogKey ? [row.catalogKey] : []);
+  const enabled = new Set(keys.length ? (await prisma.appCatalogEntry.findMany({
+    where: { key: { in: keys }, access: 'universe', enabled: true },
+    select: { key: true },
+  })).map((row) => row.key) : []);
   const off = new Set([...(await readOverrides())].filter(([, override]) => override.enabled === false).map(([key]) => key));
   const own = off.size > 0 ? await ownSignInAppKeys() : new Set<string>();
   return (connection) =>
+    (connection.source === 'universe' && !enabled.has(connection.catalogKey ?? '')) ||
     off.has(connection.providerToolkit ?? '') || (connection.source === 'listed' && own.has(connection.catalogKey ?? '') && off.has(connection.catalogKey ?? ''));
 }
 
@@ -467,7 +473,7 @@ export async function readConnection(connectionId: string, ownerId: string): Pro
   const row = await prisma.appConnection.findFirst({ where: { id: connectionId, ownerId }, include: GRANTS });
   if (!row) return null;
   const confirmed = await confirmIfPending(row);
-  return toView(confirmed, await appsSwitchedOff(), await keysWithLogo([confirmed]));
+  return toView(confirmed, await appsSwitchedOff([confirmed]), await keysWithLogo([confirmed]));
 }
 
 /** The Bricks the person has, so the app's page can offer "Let it use Gmail" for each one that does not use it yet. */
@@ -542,6 +548,16 @@ export async function removeGrant(ownerId: string, connectionId: string, botId: 
   return removed;
 }
 
+/** The caller holds each connection FOR UPDATE. Remove the grants, references and approvals in the same transaction. */
+export async function disconnectLockedConnections(tx: Prisma.TransactionClient, ids: string[]): Promise<string[]> {
+  if (!ids.length) return [];
+  const rows = await tx.botMcpServer.findMany({ where: { connectionId: { in: ids } }, select: { id: true, botId: true } });
+  await clearAppCheckReferences(tx, rows);
+  await endApprovalsForServers(tx, rows.map((row) => row.id));
+  await tx.appConnection.deleteMany({ where: { id: { in: ids } } });
+  return [...new Set(rows.map((row) => row.botId))];
+}
+
 /**
  * "Disconnect": the app is taken away from every Brick at once. The connection and every grant of it are deleted, and every
  * approval for them ends. Nothing in the person's account at the app is touched. False when it is not theirs.
@@ -559,12 +575,7 @@ export async function disconnect(ownerId: string, connectionId: string): Promise
     bots = await prisma.$transaction(async (tx) => {
       // A concurrent grant must finish before we list the references to erase, or wait until its App is gone.
       await tx.$queryRaw`SELECT id FROM app_connections WHERE id = ${connectionId} FOR UPDATE`;
-      const rows = await tx.botMcpServer.findMany({ where: { connectionId }, select: { id: true, botId: true } });
-      await clearAppCheckReferences(tx, rows);
-      await endApprovalsForServers(tx, rows.map((row) => row.id));
-      // The rows go with it (onDelete cascade); the connection is gone in the same statement as the rows are
-      await tx.appConnection.delete({ where: { id: connectionId } });
-      return [...new Set(rows.map((row) => row.botId))];
+      return disconnectLockedConnections(tx, [connectionId]);
     });
   } finally {
     await letGo();

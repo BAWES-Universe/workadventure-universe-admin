@@ -271,7 +271,7 @@ async function paidAsksFirst(db: Prisma.TransactionClient, server: ServerRow, to
   if (server.connection?.source !== 'universe' || !server.connection.catalogKey) return tools;
   const key = server.connection.catalogKey;
   const entry = await db.appCatalogEntry.findUnique({ where: { key }, select: { actions: true } });
-  const paid = new Set(readActions(entry?.actions).flatMap((action) => (action.priceMicros > 0 ? [offeredName(key, action.name)] : [])));
+  const paid = new Set(readActions(entry?.actions).flatMap((action) => (action.priceMicros > 0 ? [offeredName(key, action.name, action.nameVersion)] : [])));
   const settings = settingsOf(server);
   return tools.map((tool) => (paid.has(tool.name) ? { ...tool, setting: settings[tool.heading ?? 'deletesOrSends'] === 'off' ? 'off' : 'asksFirst' } : tool));
 }

@@ -94,8 +94,8 @@ export function outcomeOfRuns(runs: readonly RunRecord[]): { open: boolean; outc
 }
 
 /**
- * A task's actions with its paid uses of Apps added in Orbit that went through (lib/added-apps): each took credit, so the task
- * never reads as "nothing taken" over one, whatever its Instant runs came to.
+ * Include dispatched actions of Apps added in Orbit. A failure beside a success makes the task partial,
+ * even when the failed action's hold has already been returned.
  */
 export function withUses(view: ReturnType<typeof outcomeOfRuns>, uses: readonly ReceiptAction[]): ReturnType<typeof outcomeOfRuns> {
   if (uses.length === 0) return view;
@@ -183,9 +183,9 @@ export function settlingForRun(events: readonly LineEvent[], runId: string): boo
 }
 
 /** The name of an App an Instant use was for, when the event carries it. Only a short name; never anything a person wrote. */
-function appName(detail: unknown): string | null {
+function appName(detail: unknown, limit = 40): string | null {
   const app = isRecord(detail) && typeof detail.app === 'string' ? detail.app.trim() : '';
-  return app && app.length <= 40 ? app : null;
+  return app && app.length <= limit ? app : null;
 }
 
 /** What the model's own thinking ran on, for the note. */
@@ -246,7 +246,7 @@ export function receiptLines(events: readonly LineEvent[], botName: string): Rec
   };
   for (const event of events) {
     if (event.kind === 'app_use' && event.route === 'added_app') {
-      const name = appName(event.detail) ?? 'Apps';
+      const name = appName(event.detail, 60) ?? 'Apps';
       const found = group(`added:${name}`, 0, name, true);
       found.count += event.quantity;
       const taken = instantTaken(event);

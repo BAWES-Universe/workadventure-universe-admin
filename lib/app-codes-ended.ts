@@ -105,11 +105,11 @@ export async function forgetCodesEndedOf(key: string, saved: UsedClient, db: Pic
 }
 
 /** The App is gone: nothing said about its codes is left. */
-export async function forgetCodesEndedFor(key: string): Promise<void> {
-  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key) } } });
+export async function forgetCodesEndedFor(key: string, db: Pick<Prisma.TransactionClient, 'userNotice'>): Promise<void> {
+  await db.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key) } } });
 }
 
 /** New codes are saved: what was said about older ones is over. What may already have been said about the new ones stays. */
-export async function forgetCodesEndedBefore(key: string, saved: UsedClient): Promise<void> {
-  await prisma.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key), not: dedupeKey(key, saved) } } });
+export async function forgetCodesEndedBefore(key: string, saved: UsedClient, db: Pick<Prisma.TransactionClient, 'userNotice'> = prisma): Promise<void> {
+  await db.userNotice.deleteMany({ where: { kind: KIND, dedupeKey: { startsWith: ofApp(key), not: dedupeKey(key, saved) } } });
 }

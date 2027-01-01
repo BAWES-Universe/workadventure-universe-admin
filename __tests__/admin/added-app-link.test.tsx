@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 
 import React from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 /** "Add an App": "App website or MCP link". Universe's key only goes to an address the admin has seen. */
 
@@ -198,4 +198,33 @@ it('shows the App sheet, address checks and price fields in Arabic while links a
   } finally {
     language.mockRestore();
   }
+});
+
+it('requires the client ID before submitting a new secret on a saved App', async () => {
+  cleanup();
+  const app = { id: 'saved', key: 'ours-a', name: 'Music', company: '', blurb: 'Songs', serverUrl: website.serverUrl, revision: 'one', hasKey: true, actions: [] };
+  render(<AddedAppSheet open app={{ ...app, access: 'signin' }} onClose={jest.fn()} onSaved={jest.fn()} />);
+  fireEvent.click(screen.getByText('Advanced'));
+  type('apps-added-client-secret', 'replacement');
+  expect(screen.getByTestId('apps-added-client-id')).toHaveAttribute('aria-invalid', 'true');
+  expect(screen.getByTestId('apps-added-save')).toBeDisabled();
+  type('apps-added-client-id', 'id');
+  await settle();
+  await act(async () => { fireEvent.click(screen.getByTestId('apps-added-save')); });
+  expect(sent('/api/admin/added-apps/saved')).toEqual([expect.objectContaining({ clientId: 'id', clientSecret: 'replacement' })]);
+});
+
+it('checks a changed link without sign-in for a legacy App and keeps its full name', async () => {
+  cleanup();
+  const app = { id: 'open', key: 'ours-open', name: 'A'.repeat(255), company: '', blurb: 'Songs', serverUrl: 'https://old.example/mcp', revision: 'one', hasKey: false, actions: [] };
+  render(<AddedAppSheet open app={{ ...app, access: 'none' }} onClose={jest.fn()} onSaved={jest.fn()} />);
+  expect(screen.queryByTestId('apps-added-way-signin')).toBeNull();
+  expect(screen.getByTestId('apps-added-name')).toHaveAttribute('maxlength', '255');
+  found = { ...website, foundBy: 'given' };
+  type('apps-added-address', website.serverUrl);
+  await settle();
+  await settle();
+  expect(sent('/api/admin/added-apps/check')).toEqual([{ id: 'open', access: 'none', serverUrl: website.serverUrl }]);
+  await act(async () => { fireEvent.click(screen.getByTestId('apps-added-save')); });
+  expect(sent('/api/admin/added-apps/open')).toEqual([{ serverUrl: website.serverUrl, revision: 'one', name: app.name, company: '', blurb: 'Songs' }]);
 });

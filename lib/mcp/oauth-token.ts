@@ -258,3 +258,14 @@ export function resolveRequestedScopes(
   const deduped = Array.from(new Set(requested));
   return deduped.length > 0 ? deduped.join(' ') : null;
 }
+
+/** Only the pair of endpoints returned together belongs to the discovered issuer. */
+export function issuerForEndpoints(
+  discovery: { issuer: string | null; authorizeUrl: string; tokenUrl: string },
+  authorizeUrl?: string,
+  tokenUrl?: string,
+): string | undefined {
+  return discovery.issuer && discovery.authorizeUrl && discovery.tokenUrl &&
+    authorizeUrl?.trim() === discovery.authorizeUrl && tokenUrl?.trim() === discovery.tokenUrl
+    ? discovery.issuer : undefined;
+}

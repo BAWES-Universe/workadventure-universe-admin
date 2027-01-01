@@ -168,7 +168,7 @@ function asLink(typed: string): string | null {
 }
 
 /** What is at the address: asked a moment after the address, the way people use it or the key was last changed. */
-function useCheck(address: string, access: AddedAccess, key: string, id: string | null, skip: boolean): [Checked, () => void] {
+function useCheck(address: string, access: AddedAppView['access'], key: string, id: string | null, skip: boolean): [Checked, () => void] {
   const [checked, setChecked] = useState<Checked>({ state: 'idle' });
   const [again, setAgain] = useState(0);
   const latest = useRef(0);
@@ -250,7 +250,7 @@ function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy:
   const [requestId] = useState(newRequestId);
   const [company, setCompany] = useState(app?.company ?? '');
   const [blurb, setBlurb] = useState(app?.blurb ?? '');
-  const [access, setAccess] = useState<AddedAccess>(app && app.access !== 'none' ? app.access : 'signin');
+  const [access, setAccess] = useState<AddedAppView['access']>(app?.access ?? 'signin');
   // The way people use it is filled in from what the address says, until the admin picks one
   const picked = useRef(!!app);
   const filledName = useRef('');
@@ -319,7 +319,8 @@ function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy:
   // Leaving a field empty keeps Save unavailable. Show a format error only for an amount the owner entered.
   const invalidPrices = new Set(priced.filter(([name, price]) => price === null && prices[name]?.trim()).map(([name]) => name));
   const reached = skip || checked.state === 'reached';
-  const ready = !!name.trim() && !!blurb.trim() && !!address && reached && allPriced && (access !== 'universe' || actions.length > 0);
+  const needsClientId = access === 'signin' && !!clientSecret.trim() && !clientId.trim();
+  const ready = !needsClientId && !!name.trim() && !!blurb.trim() && !!address && reached && allPriced && (access !== 'universe' || actions.length > 0);
 
   const finishes = access === 'signin' && checked.state === 'reached' ? checked : null;
   const tokenHost = finishes?.tokenHost;
@@ -476,13 +477,13 @@ function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy:
         )}
       </div>
 
-      {field('apps-added-name', words.name, name, setName, { maxLength: 60 })}
+      {field('apps-added-name', words.name, name, setName, { maxLength: app ? 255 : 60 })}
       {field('apps-added-company', words.company, company, setCompany, { maxLength: 120 })}
       {field('apps-added-blurb', words.blurb, blurb, setBlurb, { maxLength: 200 })}
 
-      <div className="grid gap-2" role="radiogroup" aria-label={words.how}>
+      <div className="grid gap-2" role={access === 'none' ? 'group' : 'radiogroup'} aria-label={words.how}>
         <h3 className="text-sm font-semibold">{words.how}</h3>
-        {ACCESS.map((way) => (
+        {access !== 'none' && ACCESS.map((way) => (
           <PickCard
             key={way}
             role="radio"
@@ -499,7 +500,7 @@ function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy:
             data-testid={`apps-added-way-${way}`}
           />
         ))}
-        {app && <p className="text-xs text-muted-foreground">{words.wayFixed}</p>}
+        {app && <p className="text-xs text-muted-foreground">{access === 'none' ? words.used(access, []) : words.wayFixed}</p>}
       </div>
 
       {access === 'signin' && (
@@ -517,7 +518,7 @@ function Form({ app, busy, onClose, onSaved }: { app: AddedAppView | null; busy:
           {advanced && (
             <>
               {tokenHost && !finishes?.tokenElsewhere && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{words.finishes(tokenHost)}</p>}
-              {field('apps-added-client-id', words.clientId, clientId, setClientId)}
+              {field('apps-added-client-id', words.clientId, clientId, setClientId, { required: !!clientSecret.trim(), 'aria-invalid': needsClientId })}
               {field('apps-added-client-secret', words.clientSecret, clientSecret, setClientSecret, { type: 'password' })}
             </>
           )}

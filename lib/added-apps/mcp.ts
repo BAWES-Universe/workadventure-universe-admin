@@ -44,6 +44,9 @@ const CLOSE_MS = 3_000;
 export interface McpOptions {
   /** The whole of the exchange, the call included. */
   timeoutMs: number;
+  /** For a call, time spent preparing it comes out of the same budget. */
+  deadline?: number;
+  onDispatch?: () => void;
   signal?: AbortSignal;
 }
 
@@ -53,28 +56,60 @@ interface Session {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** Clean decoded values and property names without altering JSON syntax or the fields used to interpret the result. */
+function cleanedResult(result: Record<string, unknown>, secret: string): Record<string, unknown> {
+  const fields = new Set(['protocolVersion', 'isError', 'tools', 'nextCursor', 'content', 'structuredContent', 'type', 'text', 'name', 'title', 'description', 'inputSchema', 'annotations']);
+  const clean = (value: unknown, field?: string): unknown => {
+    if (typeof value === 'string') {
+      if (field === 'protocolVersion' && KNOWN_VERSIONS.has(value)) return value;
+      if (field === 'type' && ['text', 'image', 'audio', 'resource', 'resource_link'].includes(value)) return value;
+      return withoutSecrets(value, [secret]);
+    }
+    if (Array.isArray(value)) return value.map((v) => clean(v));
+    if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [fields.has(key) ? key : withoutSecrets(key, [secret]), clean(item, key)]));
+    return value;
+  };
+  return clean(result) as Record<string, unknown>;
+}
+
+/** Also bounds body parsing and cleanup when a transport does not settle promptly on abort. */
+function bounded<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(new McpCallError('unreached'));
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
 /** Opens a session, runs `work` in it and closes it. */
 export async function withAppServer<T>(server: AppServer, options: McpOptions, work: (session: Session) => Promise<T>): Promise<T> {
   if (!isAllowedServerUrl(server.url) || new URL(server.url).protocol !== 'https:') throw new McpCallError('unreached');
   const origin = new URL(server.url).origin;
-  const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)]) : AbortSignal.timeout(options.timeoutMs);
+  const deadline = options.deadline ?? Date.now() + options.timeoutMs;
+  const remaining = deadline - Date.now();
+  if (remaining <= 0 || options.signal?.aborted) throw new McpCallError('unreached');
+  const timeout = AbortSignal.timeout(remaining);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
   if (server.key && server.authType === 'bearer') headers.Authorization = `Bearer ${server.key}`;
   if (server.key && server.authType === 'api-key') headers['X-API-Key'] = server.key;
   let address = server.url;
   let next = 0;
 
-  const post = async (body: string): Promise<Response> => {
+  const post = async (body: string, action = false): Promise<Response> => {
     for (let hop = 0; hop <= 3; hop++) {
       let response: Response;
       try {
-        response = await pinnedFetch(address, { method: 'POST', headers, body, signal });
+        if (signal.aborted || Date.now() >= deadline) throw new McpCallError('unreached');
+        if (action && hop === 0) options.onDispatch?.();
+        response = await bounded(pinnedFetch(address, { method: 'POST', headers, body, signal }), signal);
       } catch {
         throw new McpCallError('unreached');
       }
       if (response.status < 300 || response.status >= 400) return response;
       const location = response.headers.get('location');
-      await response.body?.cancel().catch(() => undefined);
+      if (response.body) await bounded(response.body.cancel().catch(() => undefined), signal);
       const target = location ? new URL(location, address) : null;
       // Only on the same origin: the key never follows a redirect anywhere else
       if (!target || target.origin !== origin) throw new McpCallError('not_mcp');
@@ -84,26 +119,26 @@ export async function withAppServer<T>(server: AppServer, options: McpOptions, w
   };
 
   const refuse = async (response: Response): Promise<never> => {
-    await response.body?.cancel().catch(() => undefined);
+    if (response.body) await bounded(response.body.cancel().catch(() => undefined), signal);
     throw new McpCallError(response.status === 401 || response.status === 403 ? 'unauthorized' : response.status === 404 || response.status === 405 ? 'not_mcp' : 'error');
   };
 
   const read = async (response: Response, id: string): Promise<Record<string, unknown>> => {
     let message: Record<string, unknown>;
     try {
-      message = await parseMcpResponseBody(response, id, MAX_ANSWER_BYTES);
+      message = await bounded(parseMcpResponseBody(response, id, MAX_ANSWER_BYTES), signal);
     } catch {
       // Cut off or too large after the request was sent: it may have run, which only the caller can decide about
       throw new McpCallError(signal.aborted ? 'unreached' : 'not_mcp');
     }
     if (message.error !== undefined) throw new McpCallError('error');
     if (!isRecord(message.result)) throw new McpCallError('not_mcp');
-    return server.key ? (JSON.parse(withoutSecrets(JSON.stringify(message.result), [server.key])) as Record<string, unknown>) : message.result;
+    return server.key ? cleanedResult(message.result, server.key) : message.result;
   };
 
   const request: Session['request'] = async (method, params) => {
     const id = `orbit-${++next}`;
-    const response = await post(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }));
+    const response = await post(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) }), method === 'tools/call');
     if (!response.ok) return refuse(response);
     return read(response, id);
   };
@@ -112,23 +147,24 @@ export async function withAppServer<T>(server: AppServer, options: McpOptions, w
   const opening = await post(
     JSON.stringify({ jsonrpc: '2.0', id: 'init', method: 'initialize', params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'universe-orbit', version: '1.0.0' } } }),
   );
-  if (!opening.ok) await refuse(opening);
   const sessionId = opening.headers.get('mcp-session-id');
-  const opened = await read(opening, 'init');
   if (sessionId) headers['Mcp-Session-Id'] = sessionId;
-  if (typeof opened.protocolVersion === 'string' && KNOWN_VERSIONS.has(opened.protocolVersion)) headers['MCP-Protocol-Version'] = opened.protocolVersion;
-  const notified = await post(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
-  await notified.body?.cancel().catch(() => undefined);
-
   try {
+    if (!opening.ok) await refuse(opening);
+    const opened = await read(opening, 'init');
+    if (typeof opened.protocolVersion === 'string' && KNOWN_VERSIONS.has(opened.protocolVersion)) headers['MCP-Protocol-Version'] = opened.protocolVersion;
+    const notified = await post(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
+    if (!notified.ok) await refuse(notified);
+    if (notified.body) await bounded(notified.body.cancel().catch(() => undefined), signal);
+    if (signal.aborted || Date.now() >= deadline) throw new McpCallError('unreached');
     return await work({ request });
   } finally {
-    if (sessionId) {
-      // Best effort: a finished call is never held up by it
-      await pinnedFetch(address, { method: 'DELETE', headers, signal: AbortSignal.timeout(CLOSE_MS) }).then(
-        (response) => response.body?.cancel().catch(() => undefined),
-        () => undefined,
-      );
+    const left = Math.min(CLOSE_MS, deadline - Date.now());
+    if (sessionId && left > 0) {
+      // Cleanup is best effort and does not get another budget after the call.
+      const close = AbortSignal.timeout(left);
+      const remove = pinnedFetch(address, { method: 'DELETE', headers, signal: close }).then((response) => response.body?.cancel());
+      await bounded(remove, close).catch(() => undefined);
     }
   }
 }
