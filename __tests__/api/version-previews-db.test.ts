@@ -54,7 +54,7 @@ const files: ArtifactFiles = {
     return key;
   },
   async read(key) {
-    return new TextEncoder().encode(bucket.get(key) ?? '');
+    return drawn.get(key) ?? new TextEncoder().encode(bucket.get(key) ?? '');
   },
   async copy(from, to) {
     const no = [...refuses].find(([key]) => key === from)?.[1];
@@ -314,8 +314,9 @@ run('pictures and origins, in a real database', () => {
   }, 30000);
 
   it('a page that is pictured again but not in time keeps its picture, and one that has only its title gets a new title', async () => {
-    for (const blank of [false, true]) {
-      const { id, pictures } = await page(['card', 'link'], { blank });
+    for (const [blank, slots] of [[false, ['card', 'link']], [false, ['card']], [true, ['card', 'link']]] as [boolean, string[]][]) {
+      const { id, pictures } = await page(slots, { blank });
+      if (!pictures.link) drawn.set(pictures.card, await sharp({ create: { width: 740, height: 444, channels: 3, background: 'red' } }).webp().toBuffer());
       const target = (await version(id)).id;
       // One colour all over is no picture either, so the last try ends in the title
       bucket.set((await version(id)).fileKey, `<p>Empty ${id}</p>`);
@@ -330,7 +331,9 @@ run('pictures and origins, in a real database', () => {
       const after = await version(id);
       expect(after.blank).toBe(blank);
       if (blank) expect((after.pictures as Record<string, string>).card).not.toBe(pictures.card);
-      else expect(after.pictures).toEqual(pictures);
+      else expect(after.pictures).toEqual({ ...pictures, link: expect.any(String) });
+      if (pictures.link && !blank) expect(after.pictures).toEqual(pictures);
+      if (!pictures.link) expect((await sharp(drawn.get((after.pictures as Record<string, string>).link)!).stats()).dominant.r).toBeGreaterThan(200);
     }
   }, 40000);
 

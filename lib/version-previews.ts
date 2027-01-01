@@ -221,10 +221,15 @@ async function work(job: PreviewJob, files: ArtifactFiles): Promise<boolean | 'd
   if (!(await serviceUp(service))) return 'down';
   const result = await renderStill(service, subject, job.tries > 1, files);
   if (!result) return false;
-  // Pictured again and not in time: the picture it has stays. Only a title is changed for a title, whose words may be new
+  // Pictured again and not in time: the picture it has stays, for its link too if that one is missing. Only a title is changed for a
+  // title, whose words may be new
   const { row } = subject;
-  const pictured = keys(row.pictures).card?.includes(`/preview-${METHOD}-`) && !('blank' in row && row.blank);
-  if (result.blank && pictured) return true;
+  const { card, link } = keys(row.pictures);
+  const ours = (key?: string) => key?.includes(`/preview-${METHOD}-`);
+  if (result.blank && card && ours(card) && !('blank' in row && row.blank)) {
+    if (!ours(link)) await persist(job, subject, files, { link: await encoded(await bytesOf(files, card), 'link') });
+    return true;
+  }
   await persist(job, subject, files, result.made, result.blank);
   return true;
 }
