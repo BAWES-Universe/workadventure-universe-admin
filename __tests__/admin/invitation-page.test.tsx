@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MembersCards } from '@/app/admin/invitations/members-cards';
 import InvitationPage from '@/app/admin/invitations/[id]/page';
 import PendingInvitationsAlert from '@/app/admin/components/pending-invitations-alert';
 import { WorkAdventureContext, type WorkAdventureContextValue } from '@/app/admin/workadventure-context';
@@ -106,6 +107,32 @@ describe('The invitation page', () => {
     const faces = within(row).getAllByRole('button');
     expect(faces.map((face) => face.getAttribute('aria-label'))).toEqual(['Sara, Owner', 'Omar, Editor', 'Lina, Member']);
     expect(row.textContent).toContain('+9 more members');
+  });
+
+  it.each([false, true])('keeps the selected face clear of both row fades (Arabic %s)', (arabic) => {
+    const lang = document.documentElement.lang;
+    document.documentElement.lang = arabic ? 'ar' : 'en';
+    try {
+      const members = ['Sara', 'Omar', 'Noor'].map(name => ({ name, id: name, tags: ['member'], woka: [], bio: null, links: [] }));
+      render(<MembersCards members={members} total={3} worldHref={null} />);
+      const row = screen.getByTestId('invitation-members').querySelector('ul')!;
+      Object.defineProperties(row, { clientWidth: { value: 320 }, scrollWidth: { value: 800 } });
+      row.scrollLeft = arabic ? -160 : 160;
+      row.scrollTo = jest.fn();
+      const rect = (left: number, width: number) => ({ left, right: left + width, width } as DOMRect);
+      row.getBoundingClientRect = () => rect(0, 320);
+      const sign = arabic ? -1 : 1;
+      [12, 120, 244].forEach((start, index) => {
+        row.children[index].getBoundingClientRect = () => rect(arabic ? 320 - start - 64 : start, 64);
+      });
+      fireEvent.scroll(row);
+      for (const child of Array.from(row.children)) fireEvent.click(child.querySelector('button')!);
+      expect(row.scrollTo).toHaveBeenCalledTimes(2);
+      expect(row.scrollTo).toHaveBeenNthCalledWith(1, { left: sign * 116, behavior: 'smooth' });
+      expect(row.scrollTo).toHaveBeenNthCalledWith(2, { left: sign * 204, behavior: 'smooth' });
+    } finally {
+      document.documentElement.lang = lang;
+    }
   });
 
   it('opens a member’s visit card over the page, goes through members, and closes from outside or with Escape', async () => {

@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { ArrowRight, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { RolePill, roleNameAr } from '../components/ds';
-import { useScrollRow } from '../components/orbit/scroll-row';
+import { FADE, useScrollRow } from '../components/orbit/scroll-row';
 import { ProfileLinks, WokaAvatar } from '../components/profile-card';
 
 export interface InvitationMember {
@@ -111,10 +111,16 @@ export function MembersCards({
     };
     const bounds = row.getBoundingClientRect();
     const rect = face.getBoundingClientRect();
-    if (rect.left < bounds.left || rect.right > bounds.right) {
-      const delta = arabic ? rect.right - bounds.right + 8 : rect.left - bounds.left - 8;
-      row.scrollTo({ left: row.scrollLeft + delta, behavior: 'smooth' });
-    }
+    // Use the same reading edge and fade threshold as the row arrows.
+    const offset = Math.abs(row.scrollLeft);
+    const max = Math.max(0, row.scrollWidth - row.clientWidth);
+    const start = arabic ? bounds.right - rect.right : rect.left - bounds.left;
+    const end = start + rect.width;
+    const clearStart = offset > 4 ? FADE : 0;
+    const clearEnd = row.clientWidth - (max - offset > 4 ? FADE : 0);
+    const delta = start < clearStart ? start - clearStart : Math.max(0, end - clearEnd);
+    const target = Math.max(0, Math.min(max, offset + delta));
+    if (target !== offset) row.scrollTo({ left: arabic ? -target : target, behavior: 'smooth' });
     place();
     row.addEventListener('scroll', place, { passive: true });
     return () => row.removeEventListener('scroll', place);
