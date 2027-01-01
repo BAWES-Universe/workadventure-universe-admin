@@ -10,6 +10,7 @@ datasource db {
 model User {
   ownerFacts OwnerFact[]
   brickCorrections BrickCorrection[]
+  brickHandovers BrickHandover[]
   id           String   @id @default(uuid())
   appSetupAsks AppSetupAsk[] @relation("AppSetupAskPerson")
   uuid         String   @unique // WorkAdventure user identifier
@@ -114,6 +115,7 @@ model User {
   limitExtras LimitExtra[]
   brickDevices        BrickDevice[]
   brickDevicePairings BrickDevicePairing[]
+  computerTimeWarnings ComputerTimeWarning[]
 
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
@@ -1310,9 +1312,13 @@ model Bot {
   // The Brick of the same owner that made this Brick when its owner asked for it in their chat with it ("made by" in its hello). Written only by makeBrickFromChat, from the Brick that asked, never from a request body. Null for every
   // other Brick, and null again when the maker is gone.
   madeByBrickId       String?  @map("made_by_brick_id")
+  // The saved handover note this Brick was started from (universe-ux #145). Only its owner's own chat with it reads the note; the
+  // Brick carries none of its words, so a visit or a template copies nothing
+  startHandoverId     String?  @map("start_handover_id")
 
   room Room? @relation(fields: [roomId], references: [id], onDelete: Cascade)
   madeByBrick Bot? @relation("BrickMadeBy", fields: [madeByBrickId], references: [id], onDelete: SetNull)
+  startHandover BrickHandover? @relation(fields: [startHandoverId], references: [id], onDelete: SetNull)
   madeBricks  Bot[] @relation("BrickMadeBy")
   owner User? @relation("BotOwner", fields: [ownerId], references: [id], onDelete: Cascade)
   createdBy User? @relation("BotCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
@@ -1356,6 +1362,7 @@ model Bot {
   @@index([ownerId])
   @@index([goneAt])
   @@index([madeByBrickId])
+  @@index([startHandoverId])
   @@map("bots")
 }
 
@@ -1673,6 +1680,10 @@ model BrickItem {
   // Set while a run waits because the person's Universe AI usage for goals and tasks is used up (it carries on when it is back), and
   // when Brick was last asked to say so (asked again after a while until it confirms) and when it confirmed: told once per wait
   heldSince   DateTime?   @map("held_since")
+  // The owner's yes for this goal or task to use the computer (asked per goal, never assumed)
+  computer      Boolean   @default(false)
+  // Since when a due check waits because the owner has control of the computer
+  computerWaitSince DateTime? @map("computer_wait_since")
   heldToldAt  DateTime?   @map("held_told_at")
   heldNoticeAt  DateTime? @map("held_notice_at")
   // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
@@ -1721,6 +1732,8 @@ model BrickItemRun {
   late       Boolean   @default(false)
   // A watch or goal check run after an outage: one fresh check, never the missed ones
   fresh      Boolean   @default(false)
+  // It waited for the owner to hand the computer back
+  waitedComputer Boolean  @default(false) @map("waited_computer")
   // queued (Run now was asked and the bot server has not been handed it yet), claimed, done, failed, dropped (the item changed before it ran)
   state      String    @default("claimed") @db.VarChar(8)
   // Run now: an extra run the owner asked for, outside the recurrence. It never moves the item's next due time, and `requestKey` is its
@@ -1750,6 +1763,8 @@ model BrickItemRun {
   headline         String?   @db.VarChar(120)
   /// Set when that message left news for the next one, to the report's own outcome. Kept beside the report, which an older Orbit reads strictly.
   deliveredMore    String?   @map("delivered_more") @db.VarChar(10)
+  // What a run that went over the owner's chats at night left for them (universe-ux #135): [{ text, kind, fact? }]
+  notes            Json?
   /// Whether the check saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time forward.
   complete         Boolean   @default(false)
 
@@ -4495,6 +4510,10 @@ model ComputerJob {
   startDecidedAt DateTime? @map("start_decided_at")
   // The run of a goal or task that started it (game #2002), so a run handed out again finds its job and never starts a second
   runId          String?   @map("run_id") @db.VarChar(36)
+  // What a job a check started answered with, for that check to read
+  runAnswer     String?   @map("run_answer") @db.VarChar(4000)
+  // When that check was given the answer. The ending is told only once the check has also finished or sent its message
+  checkReadAt   DateTime? @map("check_read_at")
   // The caller's own key for ONE start the person asked for (the bot server makes a uuid per start and sends it with the start and with every look for it): a start repeating a key finds the job that key made and never
   // makes a second one, and "did my start reach Orbit" is read by this key alone. Null for a start that sent none. Unique per Brick and person (Postgres lets many rows have none).
   startKey       String?   @map("start_key") @db.VarChar(64)
@@ -6368,6 +6387,20 @@ model DecisionReceipt {
   @@map("decision_receipts")
 }
 
+// The once-a-month "most of this month's computer time is used": one row a person a month. `jobId` is the job whose report carries it,
+// `toldAt` when that report reached them.
+model ComputerTimeWarning {
+  personId String    @map("person_id")
+  month    String    @db.VarChar(7)
+  jobId    String    @map("job_id")
+  toldAt   DateTime? @map("told_at")
+
+  person User @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@id([personId, month])
+  @@map("computer_time_warnings")
+}
+
 // A one-hop request from the owner's DM. One row is the job, the two-message
 // record and its delivery outbox. jobKey survives a retry and content deletion.
 // pairKey is occupied only while open. A database trigger removes every trace
@@ -6436,4 +6469,24 @@ model DisconnectedAppSignIn {
 
   @@index([origin, nextAttempt])
   @@map("disconnected_app_sign_ins")
+}
+
+// Handover notes are kept for their owners even after the original Brick has gone.
+model BrickHandover {
+  id                 String   @id @default(uuid())
+  ownerId            String   @map("owner_id")
+  // The Brick it is about. No relation: the note outlives the Brick
+  botId              String   @map("bot_id")
+  name               String
+  characterTextureId String?  @map("character_texture_id")
+  // { did: string[], learned: string[], open: string[], goodbye: string | null }: only what they ticked
+  note               Json
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  startedBricks Bot[]
+
+  @@unique([ownerId, botId])
+  @@map("brick_handovers")
 }

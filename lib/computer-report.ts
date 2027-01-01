@@ -1,7 +1,6 @@
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
-import { nextMonthStart } from '@/lib/meter-values';
 import { ORBIT_SOURCE, OWN_KEY_CALL_MARK, RELAY_UNREACHABLE, hasOwnKeyCall } from '@/lib/computer-faults';
 import { UNREACHABLE_WORDS, appLabel } from '@/lib/task-receipt-words';
 import { isSearchToolkit } from '@/lib/search-apps';
@@ -9,10 +8,13 @@ import { hasMachineDetail, hasSecretShape } from '@/lib/computer-redact';
 import { readFilesList } from '@/lib/computer-files';
 import { refundStatesFor, type RefundState } from '@/lib/computer-refunds';
 import { markLateTold, tagLateBatch } from '@/lib/instant/executor';
-import { outwardWait, screenHeldByPerson, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
+import { goalStopOf, type GoalStop, outwardWait, screenHeldByPerson, silentEnding, type UndeliverableWhy, type WaitingFor } from '@/lib/computer-values';
 import { HOLD_IN_LAST_STRETCH } from '@/lib/computer-stretch';
 import { TELLING_KINDS, keepTellingTold, tellingsToTell, type TellingKind } from '@/lib/computer-tellings';
 import { cardsOfJobs, handedPathsOf, HAND_OVER_ALIVE_MS, HAND_OVER_LATEST_MS, madeInJob, type Card } from '@/lib/computer-file-cards';
+import { monthOf, nextMonthStart } from '@/lib/meter-values';
+import { markTimeWarnings, settleTimeWarning } from '@/lib/computer-time-warning';
+import { markCheckTold, runsHoldingReports } from '@/lib/computer-run-answer';
 
 /**
  * Brick tells the person how a computer job went (the report back), in their own chat with it. Orbit never speaks in a chat: the bot server asks
@@ -33,9 +35,9 @@ export type ReportKind = 'done' | 'failed' | 'needs' | 'unanswered' | 'month' | 
  * Kinds a reader must say it understands before it is sent one (a reader that does not, an older game, is never sent them). `paused`, `carried_on` and `can_carry_on` are about a job the person's month or a limit
  * paused (lib/computer-tellings): each said once, under its own number (`seq`), confirmed by that number.
  */
-export type OptInKind = 'late' | 'screen_yours' | TellingKind;
+export type OptInKind = 'late' | 'screen_yours' | 'time_warning' | TellingKind;
 /** `screen_yours` is no kind of report: a reader that says it understands it is also told a wait whose screen is already the person's (`screenYours`), and says what to do on that screen. An older reader keeps today's behaviour: it is told a wait only while Brick holds the screen. */
-export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', ...TELLING_KINDS];
+export const OPT_IN_KINDS: readonly OptInKind[] = ['late', 'screen_yours', 'time_warning', ...TELLING_KINDS];
 
 export interface ReportEffect {
   kind: string;
@@ -99,8 +101,14 @@ export interface Report {
   screenYours?: true;
   /** Only on `paused`, and only when it is so: the month or the limit was reached while the person held the screen, so it was taken back (Brick says the held-screen line, and asks before it carries on). */
   heldScreen?: true;
-  /** The current allowance period's end for the owner's original conversation. */
+  /** Carried once a month by one report: most of this month's computer time is used. Never a number. */
+  timeWarning?: true;
+  /** On a job the month's computer time paused or stopped: when the time starts again. */
   renewsAt?: string;
+  /** Only on `rule`: a goal or task's job Orbit stopped by its own rules, not by a limit the person set. */
+  goalStop?: GoalStop;
+  /** Only on `done`: what a goal or task's job answered, when its check ended before it did. */
+  answer?: string;
 }
 
 /**
@@ -305,7 +313,7 @@ export async function endingFacts(ended: readonly EndingRow[]): Promise<Map<stri
       const pendingRefund = kind === 'failed' && givenBack ? (owedBack.get(job.id)?.pendingMicros ?? 0) : 0;
       const why = kind === 'failed' && givenBack && pendingRefund === 0 && unreachable.has(job.id)
         ? UNREACHABLE_WORDS
-        : kind === 'failed' || kind === 'rule' ? plainFailureNote(job.endNote) : null;
+        : kind === 'failed' || (kind === 'rule' && !goalStopOf(job)) ? plainFailureNote(job.endNote) : null;
       facts.set(job.id, { why, givenBack, pendingRefund });
     }
     return facts;
@@ -593,6 +601,10 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
   const unfinishedBefore = new Date(now.getTime() - UNFINISHED_ENDING_MS);
   const staleClaimBefore = new Date(now.getTime() - HAND_OVER_LATEST_MS);
   const staleAliveBefore = new Date(now.getTime() - HAND_OVER_ALIVE_MS);
+  // A job a goal or task's check started is that check's to tell while the check has its run; held back before the batch is filled.
+  // The held runs are read first: a check that finishes between the two is still held in this look, and its answer is marked told
+  const heldRuns = await runsHoldingReports(now);
+  await markCheckTold(now);
   const ended = await prisma.computerJob.findMany({
     where: {
       status: { in: ['done', 'stopped', 'failed'] },
@@ -600,6 +612,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       endUndeliverableAt: null,
       bot: { deletedAt: null },
       AND: [
+        { OR: [{ runId: null }, { runId: { notIn: heldRuns } }] },
         // A job that never began is only reported when a rule stopped it while it waited in line (nobody else says so); one the caller was told "a rule stopped this" at the
         // moment of asking is deleted by that call, so it is given a moment before it is listed
         { OR: [{ startedAt: { not: null } }, { endedBy: 'rule', endedAt: { lte: new Date(now.getTime() - NEVER_STARTED_GRACE_MS) } }] },
@@ -693,6 +706,8 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       givenBack,
       ...(pendingRefund > 0 ? { refundPendingMicros: pendingRefund } : {}),
       ...(kind === 'month' ? reportRenewal(job, job.endedAt, now) : {}),
+      ...(kind === 'rule' && goalStopOf(job) ? { goalStop: goalStopOf(job)! } : {}),
+      ...(kind === 'done' && job.runId && job.runAnswer ? { answer: job.runAnswer } : {}),
     });
   }
   for (const job of waiting) {
@@ -719,10 +734,15 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       ...(screenIsPersons.has(job.id) ? { screenYours: true as const } : {}),
     });
   }
+  // Only a reader that says it says the line (`time_warning`) is given it, so it is never marked as said by one that drops it
+  // Only a job that ended this month takes the line: an earlier one's message may already sit in the chat from last month, and a repeat of it is that same message
+  const thisMonth = jobs.filter((job) => job.endedAt && job.endedAt >= monthOf(now).start);
+  if (options.accepts?.includes('time_warning')) await markTimeWarnings(reports, new Map(thisMonth.map((job) => [job.id, job.personId])), now);
   return [...reports, ...late];
 }
 
-export type ReportOutcome = { delivered: true } | { delivered: false; why: UndeliverableWhy };
+/** `warned`: the message that reached them carried the once-a-month computer time line. */
+export type ReportOutcome = { delivered: true; warned?: boolean } | { delivered: false; why: UndeliverableWhy };
 
 /**
  * The bot server says what became of a report. Only a DELIVERED report is "told" (ending: `ended_told_at`; wait: its own wait only, by `seq`, so a later
@@ -759,7 +779,17 @@ export async function keepReportTold(jobId: string, kind: ReportKind, seq?: numb
   const found = await prisma.computerJob.findUnique({ where: { id: jobId }, select: { id: true } });
   if (!found) return false;
   const over = { status: { in: ['done', 'stopped', 'failed'] } };
-  if (outcome.delivered) await prisma.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endToldAt: now } });
-  else await prisma.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endUndeliverableAt: now, endUndeliverableWhy: outcome.why } });
+  // The ending and its time warning are settled together: a confirmation that fails half way can be sent again
+  await prisma.$transaction(async (tx) => {
+    if (outcome.delivered) {
+      const told = await tx.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endToldAt: now } });
+      // The line counts as said only when the confirmation that told the job says its message carried it. A later one is no proof: the chat keeps the first
+      // message of a transaction id. One that says nothing leaves the line owed, and the next job's report takes it
+      if (outcome.warned && told.count > 0) await settleTimeWarning(jobId, true, now, tx);
+    } else {
+      await tx.computerJob.updateMany({ where: { id: jobId, endToldAt: null, endUndeliverableAt: null, ...over }, data: { endUndeliverableAt: now, endUndeliverableWhy: outcome.why } });
+      await settleTimeWarning(jobId, false, now, tx);
+    }
+  });
   return true;
 }

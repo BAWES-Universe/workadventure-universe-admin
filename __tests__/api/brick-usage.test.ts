@@ -63,6 +63,29 @@ it('removes only its own unanswered insert if extra usage arrived, and leaves ex
   expect(inspect).toHaveBeenCalledTimes(5);
 });
 
+it.each(['tasks', 'replies'])('rechecks a change from %s to the other shortage after inserting', async (before) => {
+  const tasks = { chat: { words: 'plenty' }, goals: { state: 'share_full' } };
+  const replies = { chat: { ...out, words: 'out' } };
+  const target = before === 'tasks' ? 'replies' : 'tasks';
+  inspect.mockResolvedValueOnce(before === 'tasks' ? tasks : replies).mockResolvedValueOnce(before === 'tasks' ? replies : tasks);
+  erase.mockResolvedValueOnce({ count: 1 });
+  insert.mockResolvedValueOnce(record).mockResolvedValueOnce({ ...record, created: false });
+  expect(await requestExtraUsage('owner', 'replies', 'brick')).toMatchObject({ status: 'asked', created: false });
+  expect(erase).toHaveBeenCalledWith({ where: { id: record.request.id, answeredAt: null } });
+  expect(insert).toHaveBeenLastCalledWith('owner', expect.any(Date), target, 'brick');
+});
+
+it('never removes a pre-existing request or rewrites a request answered during a change of category', async () => {
+  const tasks = { chat: { words: 'plenty' }, goals: { state: 'share_full' } };
+  inspect.mockResolvedValueOnce(tasks).mockResolvedValueOnce({ chat: { ...out, words: 'out' } }).mockResolvedValueOnce(tasks);
+  erase.mockResolvedValueOnce({ count: 0 });
+  insert.mockResolvedValueOnce(record).mockResolvedValueOnce({ ...record, created: false });
+  expect(await requestExtraUsage('owner', 'replies')).toMatchObject({ status: 'asked', created: true });
+  expect(await requestExtraUsage('owner', 'replies')).toMatchObject({ status: 'asked', created: false });
+  expect(erase).toHaveBeenCalledTimes(1);
+  expect(insert).toHaveBeenCalledTimes(2);
+});
+
 it('keeps exactly the original tap responses without allowing a tap to attribute itself to a Brick', async () => {
   const first = await tap(request({ askedByBrickId: 'forged' }));
   expect(insert).toHaveBeenCalledWith('owner', expect.any(Date), 'computer', null);

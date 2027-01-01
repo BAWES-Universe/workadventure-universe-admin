@@ -155,6 +155,11 @@ run('rooms a Brick may show, in a real database', () => {
         },
       });
       expect((await ask()).slice(0, 2)).toEqual(['Den yours', 'Attic yours']);
+      // The most visited match must still win when its name sorts beyond the first read.
+      await prisma.room.createMany({
+        data: Array.from({ length: 501 }, (_, index) => ({ worldId: home.id, name: `A ${index}`, slug: `a-${index}` })),
+      });
+      expect((await ask())[0]).toBe('Den yours');
       // A guest is told nothing is theirs
       expect((await findPlaces(brickId, saraUuid, { query: '' }))!.some((place) => place.yours || place.member)).toBe(false);
     } finally {

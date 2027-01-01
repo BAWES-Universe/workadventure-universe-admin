@@ -45,6 +45,8 @@ jest.mock('@/lib/db', () => ({
     botsTestResult: { deleteMany: jest.fn() },
     driveTrash: { findMany: jest.fn() },
     brickPurge: { count: jest.fn() },
+    brickItem: { updateMany: jest.fn() },
+    brickItemRun: { updateMany: jest.fn() },
     brickCorrection: { deleteMany: jest.fn() },
   },
 }));

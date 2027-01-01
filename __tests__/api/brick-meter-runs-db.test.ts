@@ -42,6 +42,8 @@ async function goalRun(who: { uuid: string; brickId: string }) {
   const goal = await createItem(who.brickId, { userId: who.uuid, kind: 'goal', words: 'Get my visa', outcome: 'Visa issued', cadence: { type: 'every', minutes: 60 } }, NOW);
   if (!goal.ok) throw new Error(goal.error);
   const [started] = (await claimDueRuns(minutes(61))).filter((one) => one.itemId === goal.item.id);
+  // The owner said yes to this goal using the computer
+  await prisma.brickItem.update({ where: { id: goal.item.id }, data: { computer: true } });
   return { itemId: goal.item.id, runId: started.runId };
 }
 
