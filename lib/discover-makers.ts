@@ -310,8 +310,9 @@ export async function makers(viewer: Viewer, input: unknown) {
   if (command.action === 'yours') return { yours: await yours(self, command) };
   // The preview is what a visitor sees, so it carries nobody's stars
   if (command.action === 'preview') return { maker: await page({ userId: self }, true, viewer) };
-  // A page cannot be hidden, so the Hide of an older game is refused
-  if (command.action === 'disable') throw new GalleryError('always_on', 410);
+  // A page cannot be hidden, so the Hide of an older game is refused. So is a save that says the page is off: an older Orbit filled that
+  // form, and what it holds may be older than the profile
+  if (command.action === 'disable' || (command.action === 'save' && command.enabled === false)) throw new GalleryError('always_on', 410);
   return prisma.$transaction(async tx => {
     const userId = await signedIn(tx, viewer);
     if (command.action === 'save') {
@@ -329,7 +330,7 @@ export async function makers(viewer: Viewer, input: unknown) {
  */
 async function saveWords(tx: Tx, userId: string, sent: { name?: string; bio?: string }) {
   const account = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: PROFILE });
-  const page = await tx.discoverMaker.findUniqueOrThrow({ where: { userId }, select: { name: true, enabled: true } });
+  const page = await tx.discoverMaker.findUniqueOrThrow({ where: { userId }, select: { name: true, bio: true, enabled: true } });
   const name = sent.name?.trim();
   if (name !== undefined && name !== (penName(page, account.name) ?? shownName(account.name) ?? '')) {
     const parsed = displayName.safeParse(name);
@@ -337,7 +338,8 @@ async function saveWords(tx: Tx, userId: string, sent: { name?: string; bio?: st
     await tx.discoverMaker.update({ where: { userId }, data: { name: parsed.data, enabled: parsed.data !== shownName(account.name)?.slice(0, 100).trim() } });
   }
   const bio = sent.bio?.trim();
-  if (bio !== undefined && bio !== (account.visitCard?.bio ?? '').trim()) {
+  // A line that is the one kept on the page is a form an older Orbit filled, not a change of the profile
+  if (bio !== undefined && bio !== (account.visitCard?.bio ?? '').trim() && !(bio && bio === page.bio.trim())) {
     await tx.visitCard.upsert({ where: { userId }, create: { userId, bio: bio || null, links: [] }, update: { bio: bio || null } });
   }
 }

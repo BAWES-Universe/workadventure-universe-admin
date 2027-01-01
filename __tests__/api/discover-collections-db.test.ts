@@ -1380,7 +1380,7 @@ run('Discover collections and makers', () => {
     const { author, id } = await listedAuthor('Form Owner');
     const address = 'form-' + tag;
     await answer(saveProfile(author, { address, bio: 'First line\nSecond line' }));
-    const save = (name: string, bio: string, handle = address) => maker({ action: 'save', handle, name, bio, enabled: false }, author);
+    const save = (name: string, bio: string, handle = address) => maker({ action: 'save', handle, name, bio, enabled: true }, author);
     const card = () => prisma.visitCard.findUniqueOrThrow({ where: { userId: author.id } });
     const row = () => prisma.discoverMaker.findUniqueOrThrow({ where: { userId: author.id } });
     const untouched = await card();
@@ -1398,6 +1398,15 @@ run('Discover collections and makers', () => {
     await namedAs(author, id, address, 'Form Owner');
     expect(await row()).toMatchObject({ enabled: false });
     expect((await card()).bio).toBeNull();
+    // A form an older Orbit filled: one that says the page is off is refused whole, and a line kept on the page is not written over the profile
+    await answer(maker({ action: 'save', handle: 'other-' + tag, name: 'Stale', bio: 'Stale', enabled: false }, author), 410);
+    expect(await row()).toMatchObject({ handle: address, name: 'Form Owner' });
+    await answer(saveProfile(author, { bio: 'Newer' }));
+    await prisma.discoverMaker.update({ where: { userId: author.id }, data: { bio: 'Kept on the page' } });
+    await answer(saveProfile(author, { bio: 'Newest' }));
+    await answer(save('Form Owner', 'Kept on the page'));
+    expect((await card()).bio).toBe('Newest');
+    await answer(save('Form Owner', ''));
     // A name it cannot take saves nothing, the address included
     await answer(save('n'.repeat(101), 'Kept out', 'other-' + tag), 400);
     expect(await row()).toMatchObject({ handle: address });
@@ -1429,6 +1438,10 @@ run('Discover collections and makers', () => {
     // A rename by either Orbit takes a page that shows the account's name with it
     await prisma.user.update({ where: { id: author.id }, data: { name: 'New Writer' } });
     await namedAs(author, id, address, 'New Writer');
+    // Still on for the older Orbit, under the new name
+    expect(await prisma.discoverMaker.findUniqueOrThrow({ where: { userId: author.id } })).toMatchObject({ name: 'New Writer', enabled: true });
+    await prisma.user.update({ where: { id: author.id }, data: { name: 'writer.private@example.test' } });
+    expect(await prisma.discoverMaker.findUniqueOrThrow({ where: { userId: author.id } })).toMatchObject({ name: 'New Writer', enabled: false });
   });
 
   it('keeps the words of a page that is off out of the profile when an older Orbit saves them', async () => {
@@ -1439,6 +1452,35 @@ run('Discover collections and makers', () => {
     await prisma.visitCard.create({ data: { userId: author.id, bio: 'Own line', links: [] } });
     await olderSave(author.id, 'Pen', '', false);
     expect(await lineOf(author.id)).toBe('Own line');
+  });
+
+  it('takes the line of a page an older Orbit turns on into a profile that says nothing', async () => {
+    const author = await makePerson('Turned On');
+    await prisma.discoverMaker.create({ data: { userId: author.id, handle: 'turned-' + tag, name: 'Owl', bio: '' } });
+    await olderSave(author.id, 'Owl', 'Saved while off', false);
+    expect(await lineOf(author.id)).toBeNull();
+    await olderSave(author.id, 'Owl', 'Saved while off', true);
+    expect(await lineOf(author.id)).toBe('Saved while off');
+    // Turned on again with the same line, it leaves a line the profile has by then
+    await answer(saveProfile(author, { bio: 'In the profile' }));
+    await olderSave(author.id, 'Owl', 'Saved while off', false);
+    await olderSave(author.id, 'Owl', 'Saved while off', true);
+    expect(await lineOf(author.id)).toBe('In the profile');
+  });
+
+  it('keeps a first line and pen name typed where the older Orbit shows an unnamed page as off', async () => {
+    for (const [account, shown, address] of [['Auto Row', '', 'auto-' + tag], ['Own Row', 'Own Row', 'own-' + tag]] as const) {
+      const author = await makePerson(account);
+      await prisma.discoverMaker.create({ data: { userId: author.id, handle: address, name: shown } });
+      await olderSave(author.id, 'Pen of ' + account, 'First line', false);
+      expect(await lineOf(author.id)).toBe('First line');
+      expect((await answer(maker({ action: 'me' }, author))).profile).toMatchObject({ name: 'Pen of ' + account, bio: 'First line' });
+    }
+    const own = await makePerson('Own Words');
+    await prisma.discoverMaker.create({ data: { userId: own.id, handle: 'words-' + tag, name: 'Own Words' } });
+    await prisma.visitCard.create({ data: { userId: own.id, bio: 'Already said', links: [] } });
+    await olderSave(own.id, 'Own Words', 'Typed on the page', false);
+    expect(await lineOf(own.id)).toBe('Already said');
   });
 
   it('saves neither name, line, links nor address when the address is taken', async () => {
@@ -1477,10 +1519,10 @@ run('Discover collections and makers', () => {
     await prisma.visitCard.create({ data: { userId: written.id, bio: 'In the profile', links: [] } });
     const rollback = new Error('rollback');
     await expect(prisma.$transaction(async tx => {
+      // These rows are from before the copy, and from before the trigger that carries an older Orbit's later saves
+      await tx.$executeRaw`ALTER TABLE discover_makers DISABLE TRIGGER discover_makers_older_words`;
       for (const [person, name, enabled] of [[bare, bare.name, true], [empty, 'Nightowl', true], [written, written.name, true], [off, off.name, false]] as const) {
-        await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, bio, enabled) VALUES (${person.id}, ${person.name.toLowerCase() + tag}, ${name}, ${'Line of ' + person.name}, false)`;
-        // Turned on by itself, which the trigger for an older Orbit's later saves leaves alone: these rows are from before the copy
-        await tx.$executeRaw`UPDATE discover_makers SET enabled = ${enabled} WHERE user_id = ${person.id}`;
+        await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, bio, enabled) VALUES (${person.id}, ${person.name.toLowerCase() + tag}, ${name}, ${'Line of ' + person.name}, ${enabled})`;
       }
       for (const statement of sql.split(';').filter(part => part.trim())) await tx.$executeRawUnsafe(statement);
       const after = async (person: Person) => ({

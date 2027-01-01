@@ -11,7 +11,7 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 
 ## Cutover for 0.5.15: in this order
 
-No server has to stop first and there is no new server setting. Only Orbit is deployed: the game has no change in this release. The 6 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261231102000_discover_reason_causes`, `20261231103000_library_follows`, `20261231105500_maker_words_from_older_orbit`, `20261231110000_discover_maker_pages_always_on`, `20261231132000_profile_pin_order` and `20270101080000_picture_heavy_games_again`.
+No server has to stop first and there is no new server setting. Deploy Orbit first; the game's release follows it. The 6 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261231102000_discover_reason_causes`, `20261231103000_library_follows`, `20261231105500_maker_words_from_older_orbit`, `20261231110000_discover_maker_pages_always_on`, `20261231132000_profile_pin_order` and `20270101080000_picture_heavy_games_again`.
 
 1. Take a database backup.
 2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
