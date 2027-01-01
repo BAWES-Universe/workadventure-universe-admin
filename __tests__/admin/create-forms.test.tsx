@@ -29,11 +29,20 @@ jest.mock('@/lib/client-auth', () => ({
   authenticatedFetch: (...args: unknown[]) => fetchMock(...args),
 }));
 
-jest.mock('@/components/templates/TemplateLibrary', () => ({
-  TemplateLibrary: () => <div data-testid="template-library" />,
-}));
-jest.mock('@/components/templates/TemplateDetail', () => ({
-  TemplateDetail: () => <div data-testid="template-detail" />,
+jest.mock('@/components/templates/MapGallery', () => ({
+  ...jest.requireActual('@/components/templates/MapGallery'),
+  MapGallery: ({ onBack, onOwnMap, onUse }: { onBack: () => void; onOwnMap: () => void; onUse: (map: unknown) => void }) => (
+    <div data-testid="map-gallery">
+      <button type="button" onClick={onBack}>New room</button>
+      <button type="button" onClick={onOwnMap}>Your own map</button>
+      <button
+        type="button"
+        onClick={() => onUse({ id: '11111111-2222-3333-4444-555555555555', name: 'Tea Garden', mapUrl: 'https://maps.example.com/tea.tmj', previewImageUrl: null })}
+      >
+        Use Tea Garden
+      </button>
+    </div>
+  ),
 }));
 
 // Radix's checkbox measures itself; jsdom has no ResizeObserver.
@@ -283,6 +292,55 @@ describe('New room waits for its world', () => {
   });
 });
 
+describe('New room starts from a map', () => {
+  const WORLD = { id: 'w1', name: 'Office', slug: 'office', universe: { id: 'ua', name: 'Alpha', slug: 'alpha' } };
+
+  it('opens "Pick a map", and the room made from the chosen one starts with only invited people', async () => {
+    search = new URLSearchParams('worldId=w1');
+    route({ '/api/admin/worlds/w1': WORLD });
+    render(<NewRoomPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Use Tea Garden' }));
+    expect(screen.getByText('Tea Garden')).toBeTruthy();
+    expect(screen.getByRole('switch', { name: 'Public' }).getAttribute('aria-checked')).toBe('false');
+    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Lounge' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create room' }));
+    await waitFor(() => expect(posted('/api/admin/rooms')).not.toBeNull());
+    expect(posted('/api/admin/rooms')).toMatchObject({ isPublic: false, templateMapId: '11111111-2222-3333-4444-555555555555' });
+  });
+
+  it('keeps a room public when its maker switched that on', async () => {
+    search = new URLSearchParams('worldId=w1');
+    route({ '/api/admin/worlds/w1': WORLD });
+    const { unmount } = render(<NewRoomPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Your own map' }));
+    fireEvent.click(screen.getByRole('switch', { name: 'Public' }));
+    await waitFor(() => expect(readDraft<{ isPublic: boolean }>('room.new:w1')?.isPublic).toBe(true));
+    unmount();
+    render(<NewRoomPage />);
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Public' }).getAttribute('aria-checked')).toBe('true'));
+  });
+
+  it('looking again and backing out keeps the chosen map', async () => {
+    search = new URLSearchParams('worldId=w1');
+    route({ '/api/admin/worlds/w1': WORLD });
+    render(<NewRoomPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Use Tea Garden' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Change map' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New room' }));
+    expect(screen.getByText('Tea Garden')).toBeTruthy();
+  });
+
+  it('backing out of "Pick a map" leaves the page with a way back to it', async () => {
+    search = new URLSearchParams('worldId=w1');
+    route({ '/api/admin/worlds/w1': WORLD });
+    render(<NewRoomPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'New room' }));
+    expect(screen.queryByTestId('map-gallery')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Pick a map' }));
+    expect(screen.getByTestId('map-gallery')).toBeTruthy();
+  });
+});
+
 describe('Creation drafts', () => {
   const WORLD = { id: 'w1', name: 'Office', slug: 'office', universe: { id: 'ua', name: 'Alpha', slug: 'alpha' } };
 
@@ -306,8 +364,9 @@ describe('Creation drafts', () => {
     route({ '/api/admin/worlds/w1': WORLD });
     render(<NewRoomPage />);
     expect(await screen.findByTestId('draft-notice')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Custom map (advanced)' }).getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByRole('button', { name: 'Use a template' }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.queryByTestId('map-gallery')).toBeNull();
+    // A draft kept from when rooms started public never held that as a choice.
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Public' }).getAttribute('aria-checked')).toBe('false'));
     expect((screen.getByLabelText(/Map URL/) as HTMLInputElement).value).toBe('https://maps.example.com/lobby.tmj');
     const slug = screen.getByLabelText(/Address/) as HTMLInputElement;
     expect(slug.value).toBe('front-desk');
@@ -332,7 +391,8 @@ describe('Creation drafts', () => {
     });
     render(<NewRoomPage />);
     expect(await screen.findByText('Small office')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Use a template' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('map-gallery')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Change map' })).toBeTruthy();
     expect((screen.getByLabelText(/Name/) as HTMLInputElement).value).toBe('Lobby');
     expect(readDraft<{ templateMapId: string }>('room.new:w1')?.templateMapId).toBe(mapId);
   });
@@ -383,7 +443,7 @@ describe('Cancel on a create form', () => {
     search = new URLSearchParams('worldId=w1');
     route({ '/api/admin/worlds/w1': WORLD });
     render(<NewRoomPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Custom map (advanced)' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Your own map' }));
     await typeThenCancel('room.new:w1');
   });
 

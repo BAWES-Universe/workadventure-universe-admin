@@ -14,6 +14,7 @@ import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { unverifiedGuestId } from '@/lib/player-id';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { findTryMap, parseTryRoom, tryTag } from '@/lib/try-map';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
@@ -277,12 +278,22 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error, { status: 404 });
       }
       
-      const roomData = await prisma.room.findFirst({
+      let roomData: { id: string; isPublic: boolean } | null = await prisma.room.findFirst({
         where: {
           slug: room,
           worldId: worldData.id,
         },
       });
+      // "Walk through it first": no room is behind the address. Only the person it was made for gets in, and it is
+      // then a members-only room of this world that is nowhere written down.
+      let walkingThrough = false;
+      const tried = !roomData ? parseTryRoom(room) : null;
+      if (tried && user && isAuthenticated && !unverifiedAccount && tried.who === tryTag(tried.from, tried.mapId, user.id)) {
+        if (await findTryMap(tried.mapId, tried.from, isSuperAdmin(user.email))) {
+          roomData = { id: `walk-through:${room}`, isPublic: false };
+          walkingThrough = true;
+        }
+      }
       
       if (!roomData) {
         const error: ErrorApiData = {
@@ -572,7 +583,7 @@ export async function GET(request: NextRequest) {
       const actualIsGuestForAnalytics = !account || (account.isGuest && membershipTags.length === 0);
       
       // Bots join rooms through this same check. Their joins are reconnects, not visits, so they aren't recorded.
-      if (recordVisit && !isBotIdentifier(finalUuid)) {
+      if (recordVisit && !isBotIdentifier(finalUuid) && !walkingThrough) {
         await prisma.roomAccess.create({
           data: {
             userUuid: visitorUuid,

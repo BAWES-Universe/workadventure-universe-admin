@@ -1,85 +1,36 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
-import { useReplacePage } from '@/app/admin/orbit-frame-context';
-import { LoadError, LoadingRows } from '../components/ds';
-import type { Inbox, ReportTab } from '@/lib/brick-reports';
-import { CaseSummary, useArabic } from './CaseSummary';
-import { figure, screenWords, states } from './brick-reports-words';
+import React, { useCallback, useState } from 'react';
+import { ReportList } from './ReportList';
+import { ProblemView } from './ProblemView';
+import { useInbox, useListView, useWide } from './list-data';
+import { inOrder, keeps } from './row-words';
+import { useArabic } from './shared';
 import styles from './brick-reports.module.css';
 
-const TABS: ReportTab[] = ['new', 'working', 'fixed'];
-
-/**
- * Brick reports (mock "Brick reports inbox", screen 1): what Bricks hit, counted across every Brick and ranked by priority. Super admins
- * only, under Admin next to Bots. Counts only: no names and no chat words, and no screen says which Brick, owner, world or room sent a note.
- */
+/** Brick reports. On a wide screen the first problem of the list is open beside it, so they can be gone through one by one. */
 export default function BrickReportsPage() {
-  const replacePage = useReplacePage();
-  const [tab, setTab] = useState<ReportTab>('new');
-  const [loaded, setLoaded] = useState<Inbox | null>(null);
-  // Rows are shown only for the tab now selected: a slower read of another tab is never shown under it
-  const inbox = loaded && loaded.state === tab ? loaded : null;
-  const [failed, setFailed] = useState(false);
-  const latest = useRef(0);
-
-  const load = useCallback(async () => {
-    const mine = ++latest.current;
-    setFailed(false);
-    try {
-      const { authenticatedFetch } = await import('@/lib/client-auth');
-      const response = await authenticatedFetch(`/api/admin/brick-reports?state=${tab}`);
-      if (mine !== latest.current) return;
-      if (response.status === 401 || response.status === 403) {
-        replacePage('/admin');
-        return;
-      }
-      if (!response.ok) throw new Error('load');
-      const next = (await response.json()) as Inbox;
-      if (mine === latest.current) setLoaded(next);
-    } catch {
-      if (mine === latest.current) setFailed(true);
-    }
-  }, [tab, replacePage]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const counts = loaded?.counts;
   const ar = useArabic();
-  const t = screenWords(ar);
+  const wide = useWide();
+  const box = useInbox(true);
+  const [view] = useListView();
+  const { inbox } = box;
+  const { tab, part, kind, way, newSince } = view;
+  // Chosen once for a tab and its filters, so what is open stays open while it is read and acted on
+  const key = [tab, part, kind, way, newSince].join('|');
+  const [picked, setPicked] = useState<{ key: string; id: string | null }>({ key: '', id: null });
+  if (wide && inbox && (picked.key !== key || !picked.id)) {
+    const id = inOrder(inbox.problems.filter((row) => row.tab === tab && keeps(row, { tab, part, kind, way, newSince })), tab)[0]?.id ?? null;
+    if (picked.key !== key || picked.id !== id) setPicked({ key, id });
+  }
+  const shown = picked.key === key ? picked.id : null;
+  const follow = useCallback((into: string) => setPicked((now) => ({ ...now, id: into })), []);
+  const reload = box.reload;
+  const changed = useCallback(() => void reload(), [reload]);
   return (
-    <div dir={ar ? 'rtl' : 'ltr'} lang={ar ? 'ar-SA' : 'en-US'} className="grid min-w-0 gap-1"  data-testid="brick-reports-page">
-      <div className={styles.eyebrow}>{t.admin}</div>
-      <h1 className="orbit-display text-2xl font-bold leading-tight">{t.brickReports}</h1>
-      <p className={styles.sub}>{t.reportsThatStoppedWork}</p>
-      <div className={styles.tabs} role="group" aria-label={t.show}>
-        {TABS.map((state) => (
-          <button key={state} type="button" className={styles.tab} aria-pressed={tab === state} onClick={() => setTab(state)} data-testid={`brick-reports-tab-${state}`}>
-            {states(ar)[state]}
-            {counts ? ` ${figure(counts[state], ar)}` : ''}
-          </button>
-        ))}
-      </div>
-      {failed ? (
-        <LoadError label={t.brickReports} retry={() => void load()} />
-      ) : !inbox ? (
-        <LoadingRows label={t.brickReports} rows={4} />
-      ) : inbox.problems.length === 0 ? (
-        <p className={styles.empty} data-testid="brick-reports-empty">
-          {t.empty[tab]}
-        </p>
-      ) : (
-        <div className={styles.list}>
-          {inbox.problems.map((problem) => (
-            <Link key={problem.id} href={`/admin/brick-reports/${problem.id}`} className={styles.row} data-testid="brick-reports-row">
-              <CaseSummary p={problem} ar={ar} />
-            </Link>
-          ))}
-        </div>
-      )}
+    <div className={styles.panes} data-at="list" dir={ar ? 'rtl' : 'ltr'} lang={ar ? 'ar-SA' : 'en-US'}>
+      <div className={styles.side}><ReportList box={box} ar={ar} selected={wide ? shown : null} /></div>
+      {wide && <div className={styles.main}>{shown && <ProblemView key={shown} id={shown} onChanged={changed} onGrouped={follow} />}</div>}
     </div>
   );
 }
