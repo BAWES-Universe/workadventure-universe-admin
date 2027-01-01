@@ -89,7 +89,19 @@ export async function giveExtra(input: { grantKey: string; personId: string; wha
  * "End it now": the extra stops counting from this moment, and the row keeps the day it was to end, when it was ended and by whom.
  * What was used stays used. Answers false when there is nothing running under that key.
  */
-export async function endExtra(personId: string, grantKey: string, endedById: string, now: Date = new Date()): Promise<boolean> {
-  const { count } = await prisma.limitExtra.updateMany({ where: { grantKey, personId, endedAt: null, endsAt: { gt: now } }, data: { endedAt: now, endedById } });
-  return count === 1;
+export async function endExtra(
+  personId: string,
+  grantKey: string,
+  endedById: string,
+  now: Date = new Date(),
+  /** Saved together with the ending, or not at all. */
+  alongside?: (tx: Prisma.TransactionClient, what: ExtraKind) => Promise<unknown>,
+): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    const { count } = await tx.limitExtra.updateMany({ where: { grantKey, personId, endedAt: null, endsAt: { gt: now } }, data: { endedAt: now, endedById } });
+    if (count !== 1) return false;
+    const { what } = await tx.limitExtra.findFirstOrThrow({ where: { grantKey, personId }, select: { what: true } });
+    await alongside?.(tx, what as ExtraKind);
+    return true;
+  });
 }

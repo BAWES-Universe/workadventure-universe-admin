@@ -5,27 +5,11 @@ import { getAdapter } from '@/lib/app-adapter';
 import { prisma } from '@/lib/db';
 import { readCodeJobsBudget } from '@/lib/workbench/budget';
 import { getCodeJobLimits, getCodeJobPause, saveCodeJobLimits } from '@/lib/workbench/state';
-import { CODE_JOB_LIMIT_LABELS, CODE_JOB_LIMIT_RANGES, CODE_JOB_LIMITS_RECOMMENDED, CODE_JOB_NEEDED, checkCodeJobLimits, missingCodeJobLimits, type CodeJobLimits } from '@/lib/workbench/values';
+import { checkCodeJobLimits, codeJobLimitViews, missingCodeJobLimits } from '@/lib/workbench/values';
 
 export const runtime = 'nodejs';
 
 const refused = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
-
-/** Every Limit with its value (null when empty), range, suggested value and words. */
-function shape(limits: CodeJobLimits) {
-  return Object.fromEntries(
-    (Object.keys(CODE_JOB_LIMIT_RANGES) as (keyof CodeJobLimits)[]).map((key) => [
-      key,
-      {
-        value: limits[key],
-        range: CODE_JOB_LIMIT_RANGES[key],
-        recommended: CODE_JOB_LIMITS_RECOMMENDED[key] ?? null,
-        ...CODE_JOB_LIMIT_LABELS[key],
-        required: CODE_JOB_NEEDED.includes(key),
-      },
-    ]),
-  );
-}
 
 async function answer() {
   const limits = await getCodeJobLimits();
@@ -36,7 +20,7 @@ async function answer() {
     readCodeJobsBudget(),
   ]);
   return {
-    limits: shape(limits),
+    limits: codeJobLimitViews(limits),
     missing: missingCodeJobLimits(limits),
     pause,
     // The third Apps line of the Budget page: what code jobs count against their monthly ceiling, and what is owed while a workspace is not confirmed deleted

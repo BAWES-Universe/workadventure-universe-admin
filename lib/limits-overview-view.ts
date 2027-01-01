@@ -14,6 +14,8 @@ export interface SharedLimit {
   /** As saved: millionths of a dollar, or seconds for voice. Null when nobody has set one. */
   limit: number | null;
   used: number;
+  /** No room for one more use, though the sum may say a little is left. */
+  full?: boolean;
   /** Only the funding account can edit this budget. */
   accountBudget?: boolean;
 }
@@ -59,7 +61,7 @@ export const SHARED_NAME: Record<SharedKey, string> = { apps: 'Apps', computers:
 export function sharedState(row: SharedLimit, ar = false): { words: string; share: number | null } {
   if (row.limit === null) return { words: ar ? 'غير محدد' : 'Not set', share: null };
   if (row.limit === 0) return { words: ar ? 'محدد بصفر' : 'Set to 0', share: null };
-  const share = Math.min(1, Math.max(0, row.used / row.limit));
+  const share = row.full ? 1 : Math.min(1, Math.max(0, row.used / row.limit));
   // Rounded down, so it never reads 100% while something is left, and agrees with the warnings
   const percent = Math.floor(share * 100);
   return { words: ar ? `استُخدم ${percent}٪` : `${percent}% used`, share };

@@ -69,6 +69,14 @@ async function stoppedBy(tx: Tx | typeof prisma, personId: string | null, price:
   return null;
 }
 
+/** Whether paid App use is off for this person, not merely used up: a Limit is nothing or not set, so next month brings none. */
+export async function appUseIsOff(personId: string, now: Date = new Date()): Promise<boolean> {
+  const settings = await getMeterSettings(prisma);
+  if (!settings.appUseCeilingMicros) return true;
+  if (settings.appUseMemberCeilingMicros === null) return true;
+  return settings.appUseMemberCeilingMicros + (await extraFor(personId, 'apps', monthOf(now).end, prisma)) === 0;
+}
+
 /**
  * Whether a paid App step for this person would be let through now, so a job is not sent to an App that the spending stop would refuse
  * (the call itself still takes its room under the lock; this only reads). A free step always fits. A read that fails counts as no room.

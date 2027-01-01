@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { askForMore, type AskedFor } from '@/lib/meter-requests';
+import { askForMore, type AskedFor, type AskedFrom } from '@/lib/meter-requests';
 import { memberUsage } from '@/lib/meter-usage';
 
 type Standing = 'ask' | 'not_used_up' | 'unreadable';
@@ -13,10 +13,12 @@ function standing(usage: Awaited<ReturnType<typeof memberUsage>>, category: Runs
 }
 
 /** One decision for an owner's own tap and their Brick's request. Never return any part of the usage report. */
-export async function requestExtraUsage(personId: string, category: RunsOut, viaBrickId: string | null = null) {
+export async function requestExtraUsage(personId: string, category: RunsOut, viaBrickId: string | null = null, from: AskedFrom = {}) {
   const before = standing(await memberUsage(personId), category);
   if (before !== 'ask') return { status: before } as const;
-  const { request: open, created } = await askForMore(personId, new Date(), category, viaBrickId);
+  // Passed on only when something is known about where they asked
+  const where: [] | [AskedFrom] = from.chatBotId || from.timeZone ? [from] : [];
+  const { request: open, created } = await askForMore(personId, new Date(), category, viaBrickId, ...where);
   // Extra usage landed during this insert. Never erase another request, an answered request, or one whose new standing is unknown.
   if (created && standing(await memberUsage(personId), category) === 'not_used_up') {
     await prisma.meterRequest.deleteMany({ where: { id: open.id, answeredAt: null } });

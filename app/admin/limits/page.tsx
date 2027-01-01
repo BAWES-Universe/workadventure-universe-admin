@@ -275,6 +275,7 @@ export default function LimitsPage() {
                 const state = sharedState(row, ar);
                 return <Row key={row.key} label={sharedNames[row.key]} readOnly={row.accountBudget} value={state.words} share={state.share} onOpen={() => editShared(row.key)} />;
               })}
+              <p className="border-t border-border pt-3.5 text-sm text-muted-foreground">{ar ? 'يصلك تنبيه عند بلوغ 50% و75% و100%.' : "You're told at 50%, 75% and 100%."}</p>
             </Card>
           </div>
           <Link href="/admin/limits/safety" className="flex min-w-0 items-center gap-4 rounded-[22px] border border-border bg-card p-5" data-testid="limits-safety">
