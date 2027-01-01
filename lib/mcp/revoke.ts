@@ -1,6 +1,6 @@
 import { decryptApiKey } from '@/lib/encryption';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
-import { addClientAuth, parseOAuthConfig } from '@/lib/mcp/oauth-token';
+import { parseOAuthConfig } from '@/lib/mcp/oauth-token';
 
 /**
  * Takes a person's sign-in back at the app when they disconnect it (RFC 7009), best effort and only when the app said where
@@ -34,15 +34,16 @@ export async function revokeAtApp(connection: { authType: string; authConfig: st
         redirect: 'error',
         signal: deadline,
       });
-    // The client the token was issued to, said the way it is said at the token address: in the form body for most apps
-    const client = config;
+    // First the client in the form body, as most apps take it
     const form = new URLSearchParams({ token, token_type_hint: hint });
-    const response = await send(addClientAuth(form, client), form);
+    if (config.clientId) form.set('client_id', config.clientId);
+    if (config.clientSecret) form.set('client_secret', config.clientSecret);
+    const response = await send({}, form);
     if (response.ok) return true;
     // Some apps take the client's secret only in a Basic header (RFC 6749 2.3.1) and refuse the form with a 400 or 401: once more that way,
     // inside the same deadline. The secret is never sent twice in one request
-    if ((response.status === 400 || response.status === 401) && client.tokenAuthMethod !== 'client_secret_basic' && client.clientId && client.clientSecret) {
-      const basic = Buffer.from(`${encodeURIComponent(client.clientId)}:${encodeURIComponent(client.clientSecret)}`).toString('base64');
+    if ((response.status === 400 || response.status === 401) && config.clientId && config.clientSecret) {
+      const basic = Buffer.from(`${encodeURIComponent(config.clientId)}:${encodeURIComponent(config.clientSecret)}`).toString('base64');
       const again = await send({ Authorization: `Basic ${basic}` }, new URLSearchParams({ token, token_type_hint: hint }));
       return again.ok;
     }

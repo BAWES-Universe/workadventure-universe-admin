@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
 import { brickOwner } from '@/lib/brick-api';
-import { requireServiceToken } from '@/lib/service-tokens';
 import { getSessionId, getSessionData } from '@/lib/auth-token';
 import { getClientIp } from '@/lib/utils';
 import { sameText } from './crypto';
@@ -77,19 +76,3 @@ export async function gatewayRoute(request: NextRequest, what: string, handle: (
 }
 
 export const addressFrom = (body: Record<string, unknown>): string | null => (typeof body.address === 'string' && body.address.length <= 64 ? body.address : null);
-
-/** A route of the bot server's: the service token, a JSON body of at most what an app's text can take, and nothing of it in any report. */
-export async function botRoute(request: NextRequest, what: string, handle: (body: Record<string, unknown>) => Promise<{ ok: true } | Refusal>): Promise<NextResponse> {
-  try {
-    requireServiceToken(request);
-  } catch {
-    return answer({ error: 'Unauthorized' }, 401);
-  }
-  try {
-    const body = (await request.json().catch(() => null)) as unknown;
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return refuse(badRequest);
-    return answerOf(await handle(body as Record<string, unknown>));
-  } catch (error) {
-    return failed(what, error);
-  }
-}

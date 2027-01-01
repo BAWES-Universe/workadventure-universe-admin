@@ -355,7 +355,7 @@ type CheckoutJob = Prisma.AppPageJobGetPayload<{ include: typeof CHECKOUT_JOB }>
 function checkoutTerms(job: CheckoutJob | null, seesLatest: boolean, displayed: number | null | 'order_made') {
   const connection = job?.connection;
   if (!job || job.status !== 'active' || !connection || connection.kind !== 'direct') return null;
-  // A key marked as stopped is not a reason to refuse here: the call itself finds out, and a good call is what clears the mark
+  if (connection.signInLostAt) return null;
   if (job.artifact.expiresAt && job.artifact.expiresAt.getTime() <= Date.now()) return null;
   const definition = definitionOf(connection);
   // An app with test and live keys needs to know which one this key is: a payment is never taken with a key of a kind it could not tell
@@ -524,6 +524,7 @@ async function runStart(
     await moveOrder(order.id, { from: 'creating', to: 'creating', reason, lease, data: { checkedAt: new Date(Date.now() - heldFor) } }).catch(() => undefined);
     return { status: 'unavailable', unsure: true } as const;
   };
+  if (connection.signInLostAt) return unsure('key_rejected');
   const { create } = payment;
   const operation = definition.operations.find((candidate) => candidate.id === create.operation);
   if (!operation) return fail('not_paid', 'start_no_operation');
@@ -906,6 +907,8 @@ export async function verifyOrder(orderId: string, deps: GuardDeps = {}, trace?:
     await retrySoon();
     return (await endIfOutOfTime()) ?? later(view(order.status));
   };
+  // A refused key is known before a lookup is claimed. Defer it without spending a service call.
+  if (connection.signInLostAt) return (await endIfOutOfTime()) ?? putOff();
   const { lookup } = definition.payment;
   let key: string | null;
   try {

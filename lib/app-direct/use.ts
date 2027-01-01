@@ -83,7 +83,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`key-calls:${ownerId}`}, 0))`;
     // What was read before the lock may have moved: the request was built from that key and that definition, and the grant may have been
     // switched off since the check. Read all of it again under the lock, so nothing is sent that a committed change has already ended
-    const held = await tx.$queryRaw<{ id: string; keyVersion: number; definitionHash: string | null }[]>`SELECT "id", "key_version" AS "keyVersion", "definition_hash" AS "definitionHash" FROM "app_connections" WHERE "id" = ${connection.id} FOR SHARE`;
+    const held = await tx.$queryRaw<{ id: string; keyVersion: number; definitionHash: string | null; refused: Date | null }[]>`SELECT "id", "sign_in_lost_at" AS "refused", "key_version" AS "keyVersion", "definition_hash" AS "definitionHash" FROM "app_connections" WHERE "id" = ${connection.id} FOR SHARE`;
     if (held.length === 0) return 'gone' as const;
     const stillThere = await tx.$queryRaw<{ id: string; enabled: boolean }[]>`SELECT "id", "enabled" FROM "bot_mcp_servers" WHERE "id" = ${row.id} AND "bot_id" = ${input.botId} FOR SHARE`;
     if (stillThere.length === 0) return 'gone' as const;
@@ -92,6 +92,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
     if (held[0].keyVersion !== connection.keyVersion) return 'stale' as const;
     const already = await tx.appKeyCall.findUnique({ where: { botId_callId: { botId: input.botId, callId: input.callId } }, select: { id: true } });
     if (already) return 'again' as const;
+    if (held[0].refused) return 'refused' as const;
     await tx.appKeyCall.create({ data: { connectionId: connection.id, ownerId, botId: input.botId, callId: input.callId, operation: operation.id } });
     // Old rows are kept long enough for a retry to be recognised, and no longer
     const old = await tx.appKeyCall.findMany({ where: { createdAt: { lt: new Date(Date.now() - 2 * DAY_MS) } }, select: { id: true }, take: 100 });
@@ -103,6 +104,7 @@ export async function runKeyApp(input: RunKeyApp, deps: GuardDeps = {}, again = 
   if (taken === 'changed') return { status: 'changed' };
   // The key was replaced while this call was being set up: build it again once with the new key, never send the old one
   if (taken === 'stale') return again ? { status: 'refused', reason: 'gone' } : runKeyApp(input, deps, true);
+  if (taken === 'refused') return { status: 'key_rejected', httpStatus: connection.signInLostStatus ?? 401 };
   if (taken === 'again') return { status: 'already_asked' };
 
   // The books: one logical use, paid for by the person (their own key, their own bill at the service), never a cost to Universe

@@ -1,3 +1,5 @@
+import { headerStandsIn, keyHeaderFor } from '@/lib/mcp/key-header';
+import { credentialStamp } from '@/lib/mcp/credential-stamp';
 import { AppsFull, claimAppSlot } from '@/lib/bot-limits';
 import { botUniverseId } from '@/lib/app-uses';
 import { NextRequest, NextResponse } from 'next/server';
@@ -6,6 +8,7 @@ import { isReconnectRequired, parseOAuthConfig, refreshBlockedReason } from '@/l
 import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
 import { getSessionUser } from '@/lib/auth-session';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
+import { managesConnection } from '@/lib/app-team-access';
 import { encryptApiKey, decryptApiKey } from '@/lib/encryption';
 import { z } from 'zod';
 import { corsHeaders } from '@/lib/cors';
@@ -13,7 +16,6 @@ import { createMcpServerSchema, unsendableIssueMessage } from '@/lib/mcp/server-
 import { WITH_CONNECTION, connectedState, effectiveServer } from '@/lib/app-connections';
 import { sharedJobsOf } from '@/lib/app-share';
 import { isReadyMade, ownCopyOf, ownGrantsOf } from '@/lib/app-same';
-import { giveAddedApps } from '@/lib/added-apps/give';
 
 export const runtime = 'nodejs';
 
@@ -81,10 +83,6 @@ export async function GET(
       }
     }
 
-    // Apps with Universe's key have nothing to connect: a person's Brick is given them as its Apps are read (lib/added-apps/give.ts). A
-    // failure here never hides the Apps the Brick already has
-    await giveAddedApps(botId).catch((error) => console.error('[AddedApps] Could not give a Brick its Apps:', error instanceof Error ? error.name : 'unknown'));
-
     // A grant on a person's connection (game #2001) is read together with it: the link, the way in and the sign-in lost
     // fields are the connection's, never copies on the row. A bot's own server is read as before.
     const servers = (
@@ -109,12 +107,14 @@ export async function GET(
     // A grant on someone else's connection (lent to this universe, or the universe's own) shows its manager the app's name and state,
     // never its address or headers: the address can carry a key, and the lender never agreed to show it to everyone who manages bots.
     // A ready-made app's address is the provider's and is never shown to a person. Only the bot server (admin token) is handed them.
-    const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || (s.connection.ownerId === userId && s.connection.source !== 'ready_made' && s.connection.source !== 'universe');
+    const seesWay = (s: (typeof servers)[number]) => isAdminToken || !s.connection || (s.connection.ownerId === userId && s.connection.source !== 'ready_made');
     const lendOf = new Map(lends.map((lend) => [lend.connectionId, lend]));
     // A ready-made App this bot also has its own copy of (switched on) gives way to it (lib/app-same.ts): only read when there is one to ask about
     const ownGrants = servers.some((row) => isReadyMade(row.connection)) ? await ownGrantsOf(botId, (own) => connectedState(own).connected) : [];
     const transformed = await Promise.all(
       servers.map(async (s) => {
+        // Lent by someone else: the page then says who can put it right. Not for the bot server, which is nobody
+        const borrowed = !isAdminToken && !!s.connection && !(await managesConnection(userId!, s.connection));
         let oauthConnected = false;
         let oauthReconnectReason: string | null = null;
         // The access token's expiry, exposed to the UI so a stored green result can
@@ -169,6 +169,8 @@ export async function GET(
             authType: s.authType,
             // A person's GitHub (game #2041) is answered by Orbit itself: its token is never handed out, not even to the bot server
             ...(isAdminToken && s.connection?.source !== 'github' ? { authConfig: authConfigToServe } : {}),
+            // For the bot server only: which key or sign-in it was handed, said back with what a call with it met
+            ...(isAdminToken ? { credential: credentialStamp({ ...s, authConfig: authConfigToServe }) } : {}),
             oauthConnected,
             oauthExpiresAt,
             // Set when refreshing is impossible and only a human can fix it (#187).
@@ -179,9 +181,7 @@ export async function GET(
             connectionId: s.connectionId,
             // A ready-made app: the bot server never calls its link itself (it needs the provider key, which stays in Orbit), it goes through
             // POST /api/ready-made/link. False for every other server.
-            readyMade: s.connection?.source === 'ready_made' || s.connection?.source === 'github' || s.connection?.source === 'universe',
-            // An App Universe pays for may take minutes (a song, a video): the bot server says how long it will wait and waits that long
-            ...(s.connection?.source === 'universe' ? { takesWait: true } : {}),
+            readyMade: s.connection?.source === 'ready_made' || s.connection?.source === 'github',
             // On a ready-made App: the id of this bot's own copy of the same App, switched on (a link App's server id, or a key App's id as
             // GET .../key-apps gives it). When set, the bot server offers nothing of this ready-made App: the person's own account comes first and
             // is never paid for, counted or limited by Universe. Null when there is none, and on every other row.
@@ -195,11 +195,22 @@ export async function GET(
             notCheckedYet: s.legacyText === true,
             policyRevision: s.policyRevision ?? 1,
             headers: seesWay(s) ? s.headers : null,
+            ...(borrowed ? { borrowed: true } : {}),
+            // Whether extra headers are sent, also for someone who may not see them: it decides what the page says about a refusal
+            hasHeaders: Object.keys((s.headers as Record<string, string> | null) ?? {}).length > 0,
+            // One of them goes in the saved key's place: a refusal is the header's, and the key was never tried
+            ...(headerStandsIn(s) ? { headerStandsIn: true } : {}),
             lastTestedAt: s.lastTestedAt,
             lastTestResult: s.lastTestResult,
             // What the bot server saw when it really used the server, not only the last Test (game #1819)
             signInLostAt: s.signInLostAt,
             signInLostStatus: s.signInLostStatus,
+            // A refusal met on a real call: the bot server does not take a list that opens as proof it is over
+            signInLostOnCall: !!s.signInLostAt && s.signInLostOnCall === true,
+            // When a real call with the current key or sign-in last worked
+            lastWorkedAt: s.lastWorkedAt,
+            // The header the key goes under: the one the person chose, else the address's own. The address is not told to those who may not see it
+            ...(s.authType === 'api-key' && seesWay(s) ? { keyHeader: keyHeaderFor(s.serverUrl, s.keyHeader) } : {}),
             noAnswerAt: s.noAnswerAt,
             reconnectedAt: s.reconnectedAt,
             createdAt: s.createdAt,

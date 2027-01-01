@@ -23,7 +23,6 @@
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import {
-  addClientAuth,
   applyRefreshResult,
   isAccessTokenStale,
   isReconnectRequired,
@@ -36,7 +35,6 @@ import {
   type RefreshTokenResponse,
 } from '@/lib/mcp/oauth-token';
 import { checkOutboundUrl } from '@/lib/mcp/outbound-guard';
-import { tellCodesEnded } from '@/lib/app-codes-ended';
 import { postToTokenEndpoint } from '@/lib/mcp/token-request';
 
 export type RefreshStatus = 'fresh' | 'refreshed' | 'reconnect_required' | 'unavailable';
@@ -72,7 +70,7 @@ const inFlight = new Map<string, Promise<RefreshOutcome>>();
  * Where a token is kept: on a bot's own server row as before, or on a person's connection (#2001), which every Brick that was
  * let use it shares. A connection is refreshed once for all of them.
  */
-export type TokenHolder = { kind: 'server' | 'connection'; id: string };
+export type TokenHolder = { kind: 'server' | 'connection'; id: string; serverUrl?: string };
 const holderKey = (holder: TokenHolder) => `${holder.kind}:${holder.id}`;
 
 /** How long one request may hold a connection's refresh before another may take it over (the token endpoint times out sooner). */
@@ -143,7 +141,7 @@ async function persistIfUnchanged(
   config: McpOAuthConfig
 ): Promise<{ won: boolean; authConfig: string }> {
   const authConfig = encryptApiKey(JSON.stringify(config));
-  const where = { id: holder.id, authConfig: expectedEncrypted };
+  const where = { id: holder.id, authConfig: expectedEncrypted, ...(holder.serverUrl ? { serverUrl: holder.serverUrl } : {}) };
   const result =
     holder.kind === 'connection'
       ? await prisma.appConnection.updateMany({ where, data: { authConfig } })
@@ -185,9 +183,11 @@ async function readStoredConfig(
 ): Promise<{ encrypted: string; config: McpOAuthConfig } | null> {
   const row =
     holder.kind === 'connection'
-      ? await prisma.appConnection.findUnique({ where: { id: holder.id }, select: { authConfig: true } })
-      : await prisma.botMcpServer.findUnique({ where: { id: holder.id }, select: { authConfig: true } });
+      ? await prisma.appConnection.findUnique({ where: { id: holder.id }, select: { authConfig: true, serverUrl: true } })
+      : await prisma.botMcpServer.findUnique({ where: { id: holder.id }, select: { authConfig: true, serverUrl: true } });
   if (!row?.authConfig) return null;
+  // A row that moved to another address holds nothing for this renewal: its tokens are never adopted or added to
+  if (holder.serverUrl && row.serverUrl && row.serverUrl !== holder.serverUrl) return null;
   const config = parseOAuthConfig(safeDecrypt(row.authConfig));
   if (!config) return null;
   return { encrypted: row.authConfig, config };
@@ -206,7 +206,9 @@ export async function ensureFreshOAuthConfig(params: {
   nowMs?: number;
 }): Promise<RefreshOutcome> {
   const { serverId, connectionId = null, authConfig, serverUrl = null, nowMs = Date.now() } = params;
-  const holder: TokenHolder = connectionId ? { kind: 'connection', id: connectionId } : { kind: 'server', id: serverId };
+  // The address travels with the holder: what is renewed here is only ever read and stored while the row still has it
+  const address = serverUrl ? { serverUrl } : {};
+  const holder: TokenHolder = connectionId ? { kind: 'connection', id: connectionId, ...address } : { kind: 'server', id: serverId, ...address };
 
   if (!authConfig) {
     return {
@@ -446,8 +448,8 @@ async function performRefresh(
   const body = new URLSearchParams();
   body.set('grant_type', 'refresh_token');
   body.set('refresh_token', refreshToken);
-  // Always the client the tokens came with: a changed one waits in `next` (lib/app-own-sign-in.ts)
-  const clientHeaders = addClientAuth(body, config);
+  if (config.clientId) body.set('client_id', config.clientId);
+  if (config.clientSecret) body.set('client_secret', config.clientSecret);
   // RFC 8707 applies to token requests as well as authorization requests, and a
   // refreshed token must stay addressed to the same MCP server — otherwise a
   // connection that works when authorized stops working an hour later.
@@ -456,7 +458,6 @@ async function performRefresh(
   let response: Response;
   try {
     response = await postToTokenEndpoint(config.tokenUrl, body, {
-      headers: clientHeaders,
       // A redirect would carry the refresh token and client secret to a destination the
       // check above never saw (a 307/308 re-sends the body), so it fails the request
       // instead. It surfaces as a transport error: retryable, tokens kept (#193 review).
@@ -478,8 +479,6 @@ async function performRefresh(
   const errorCode = extractTokenErrorCode(parsedBody);
 
   if (!response.ok) {
-    // The App no longer accepts the client itself: for codes a super admin typed in, they are told (once)
-    if (errorCode === 'invalid_client') await tellCodesEnded({ clientId: config.clientId, clientSecret: config.clientSecret, tokenUrl: config.tokenUrl });
     // Terminal means the refresh token itself is dead, and only a parsed error code can
     // say that: `invalid_grant` is the specified code for invalid/expired/revoked, and
     // `invalid_token` says the same. Everything else stays retryable, because a terminal

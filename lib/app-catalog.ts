@@ -3,8 +3,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { createMcpServerSchema } from '@/lib/mcp/server-input';
-import { AppConnectionError, createConnection } from '@/lib/app-connections';
-import { addedConnectionAddress, readActions } from '@/lib/added-apps/values';
+import { createConnection } from '@/lib/app-connections';
 import { getGitHubApp } from '@/lib/github/app';
 import { connectGitHub, GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
 
@@ -20,11 +19,8 @@ import { connectGitHub, GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from 
 
 const KEY = /^[a-z0-9][a-z0-9-]{0,59}$/;
 
-/** The answer to connecting an App that needs the person's own key, without one. */
-export const KEY_NEEDED = 'key_needed';
-
 /** The only names a listed app's sign-in setup may carry: how to start a sign-in, never a token a sign-in produces. */
-const PROVIDER_SETUP_FIELDS = new Set(['clientId', 'clientSecret', 'tokenAuthMethod', 'authorizeUrl', 'tokenUrl', 'scopes', 'scopesSupported', 'revocationUrl']);
+const PROVIDER_SETUP_FIELDS = new Set(['clientId', 'clientSecret', 'authorizeUrl', 'tokenUrl', 'scopes', 'scopesSupported', 'revocationUrl']);
 
 function onlyProviderSetup(authConfig: string | null | undefined): boolean {
   if (!authConfig) return true;
@@ -99,31 +95,25 @@ const adminView = (entry: AppCatalogEntry): CatalogAdminView => ({
 });
 
 export async function listCatalogForAdmin(): Promise<CatalogAdminView[]> {
-  // An App's own sign-in is set on that App's page (lib/app-own-sign-in.ts), never on this list
-  return (await prisma.appCatalogEntry.findMany({ where: { ownSignIn: false }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })).map(adminView);
+  return (await prisma.appCatalogEntry.findMany({ orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })).map(adminView);
 }
 
 export async function addCatalogEntry(input: z.infer<typeof catalogEntrySchema>): Promise<CatalogAdminView | 'taken'> {
   try {
-    // A row of an App's own sign-in with no address is only an off choice saved before anything was set up: it is on no list, so it gives
-    // way to the entry. In one step, so that a first save still asking the address finds the key held and leaves the entry as it is
-    const [, entry] = await prisma.$transaction([
-      prisma.appCatalogEntry.deleteMany({ where: { key: input.key, ownSignIn: true, serverUrl: '' } }),
-      prisma.appCatalogEntry.create({
-        data: {
-          key: input.key,
-          name: input.name,
-          blurb: input.blurb,
-          icon: input.icon,
-          serverUrl: input.serverUrl,
-          authType: input.authType,
-          authConfig: input.authConfig ? encryptApiKey(input.authConfig) : null,
-          headers: input.headers ?? undefined,
-          enabled: input.enabled,
-          sortOrder: input.sortOrder,
-        },
-      }),
-    ]);
+    const entry = await prisma.appCatalogEntry.create({
+      data: {
+        key: input.key,
+        name: input.name,
+        blurb: input.blurb,
+        icon: input.icon,
+        serverUrl: input.serverUrl,
+        authType: input.authType,
+        authConfig: input.authConfig ? encryptApiKey(input.authConfig) : null,
+        headers: input.headers ?? undefined,
+        enabled: input.enabled,
+        sortOrder: input.sortOrder,
+      },
+    });
     return adminView(entry);
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return 'taken';
@@ -134,7 +124,7 @@ export async function addCatalogEntry(input: z.infer<typeof catalogEntrySchema>)
 export async function changeCatalogEntry(id: string, patch: z.infer<typeof catalogPatchSchema>): Promise<CatalogAdminView | null> {
   // The row that was written is the one answered (a second change between a write and a read would be someone else's)
   try {
-    return adminView(await prisma.appCatalogEntry.update({ where: { id, ownSignIn: false }, data: patch }));
+    return adminView(await prisma.appCatalogEntry.update({ where: { id }, data: patch }));
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return null;
     throw error;
@@ -150,7 +140,7 @@ export async function removeCatalogEntry(id: string): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     // The entry's row is held first, so a person's Connect that is making a connection from it (which holds the same row shared)
     // finishes before the connections are let go, and one that starts after finds the entry gone
-    const locked = await tx.$queryRaw<{ key: string }[]>`SELECT "key" FROM "app_catalog_entries" WHERE "id" = ${id} AND "own_sign_in" = false FOR UPDATE`;
+    const locked = await tx.$queryRaw<{ key: string }[]>`SELECT "key" FROM "app_catalog_entries" WHERE "id" = ${id} FOR UPDATE`;
     const entry = locked[0];
     if (!entry) return false;
     await tx.appConnection.updateMany({ where: { catalogKey: entry.key }, data: { catalogKey: null } });
@@ -166,25 +156,6 @@ export interface CatalogRow {
   icon: string;
   /** The id of their connection made from it, when they have one. */
   connectionId: string | null;
-  /** Who makes it, for an App a super admin added and said so. */
-  company?: string;
-  /** Connecting it needs their own key: `POST /api/me/apps { catalogKey, key }`. */
-  needsKey?: true;
-  /** Connecting it opens no window: there is no sign-in page to go to. */
-  noSignIn?: true;
-  /** Universe's key is used and each use is paid from their Instant Apps credit: the least and the most a paid use costs, in micros. */
-  paid?: { fromMicros: number; toMicros: number };
-}
-
-/** What a person is told about using an App a super admin added: who makes it, whether it needs their key, what a use costs. */
-export function howItIsUsed(entry: Pick<AppCatalogEntry, 'access' | 'authType' | 'company' | 'actions'>): Pick<CatalogRow, 'company' | 'needsKey' | 'noSignIn' | 'paid'> {
-  const prices = entry.access === 'universe' ? readActions(entry.actions).flatMap((action) => (action.priceMicros > 0 ? [action.priceMicros] : [])) : [];
-  return {
-    ...(entry.company ? { company: entry.company } : {}),
-    ...(entry.access === 'own_key' ? { needsKey: true as const } : {}),
-    ...(entry.access === 'universe' || (entry.access !== 'own_key' && entry.authType === 'none') ? { noSignIn: true as const } : {}),
-    ...(prices.length > 0 ? { paid: { fromMicros: Math.min(...prices), toMicros: Math.max(...prices) } } : {}),
-  };
 }
 
 /**
@@ -197,8 +168,6 @@ export async function listCatalogForPerson(ownerId: string, query?: string): Pro
     prisma.appCatalogEntry.findMany({
       where: {
         enabled: true,
-        // An App of the directory with its own sign-in is reached from its own page, never listed a second time here
-        ownSignIn: false,
         ...(q ? { OR: [{ name: { contains: q, mode: 'insensitive' } }, { blurb: { contains: q, mode: 'insensitive' } }, { key: { contains: q, mode: 'insensitive' } }] } : {}),
       },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
@@ -206,7 +175,7 @@ export async function listCatalogForPerson(ownerId: string, query?: string): Pro
     prisma.appConnection.findMany({ where: { ownerId, catalogKey: { not: null } }, select: { id: true, catalogKey: true } }),
   ]);
   const connected = new Map(mine.map((row) => [row.catalogKey as string, row.id]));
-  const rows: CatalogRow[] = entries.map((entry) => ({ key: entry.key, name: entry.name, blurb: entry.blurb, icon: entry.icon, connectionId: connected.get(entry.key) ?? null, ...howItIsUsed(entry) }));
+  const rows = entries.map((entry) => ({ key: entry.key, name: entry.name, blurb: entry.blurb, icon: entry.icon, connectionId: connected.get(entry.key) ?? null }));
   // GitHub, through Universe's own GitHub App (game #2041), once a super admin has made it: always first, for everyone
   if (!(await getGitHubApp())) return rows;
   const github: CatalogRow = { key: GITHUB_ROW_KEY, name: 'GitHub', blurb: GITHUB_BLURB, icon: 'github', connectionId: connected.get(GITHUB_CATALOG_KEY) ?? null };
@@ -216,38 +185,33 @@ export async function listCatalogForPerson(ownerId: string, query?: string): Pro
 
 /**
  * "Connect" on a listed app: a connection for this person, with the entry's link and sign-in, and no Brick using it yet. Asked
- * twice (or twice at once), the second answer is the first connection. Null when the app is not on the list or is off, and for an App's own
- * sign-in unless `ownSignIn` says the caller is its page.
+ * twice (or twice at once), the second answer is the first connection. Null when the app is not on the list or is off.
  */
-export async function connectFromCatalog(ownerId: string, key: string, options: { secret?: string; ownSignIn?: boolean } = {}): Promise<{ id: string; created: boolean } | null> {
-  const { secret } = options;
+export async function connectFromCatalog(ownerId: string, key: string): Promise<{ id: string; created: boolean } | null> {
   // The GitHub row is Universe's own GitHub App once it is made (game #2041); the person signs in next
   if (key === GITHUB_ROW_KEY && (await getGitHubApp())) return connectGitHub(ownerId);
   try {
     // The entry is read and held shared while the connection is made, so removing it at the same moment either waits for this
     // or is waited for: a connection is never made from an entry that is already gone
     return await prisma.$transaction(async (tx) => {
-      // An App's own sign-in is reached from the App's page alone, which checks the App is one the person may use (lib/app-own-sign-in.ts)
-      const own = !!options.ownSignIn;
-      const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "app_catalog_entries" WHERE "key" = ${key} AND (("own_sign_in" = false AND "enabled" = true) OR (${own} AND "own_sign_in" = true AND "own_sign_in_on" = true)) FOR SHARE`;
+      const rows = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "app_catalog_entries" WHERE "key" = ${key} AND "enabled" = true FOR SHARE`;
       if (rows.length === 0) return null;
       const entry = await tx.appCatalogEntry.findUniqueOrThrow({ where: { id: rows[0].id } });
       const existing = await tx.appConnection.findFirst({ where: { ownerId, catalogKey: key }, select: { id: true } });
       if (existing) return { id: existing.id, created: false };
-      // An App with each person's own key (lib/added-apps) can't be connected without it
-      if (entry.access === 'own_key' && !secret) throw new AppConnectionError(409, KEY_NEEDED);
-      const way =
-        entry.access === 'universe'
-          ? // Universe's key and the App's address stay in the entry: the connection holds neither, and every use goes through Orbit
-            { serverUrl: addedConnectionAddress(key), authType: 'none' as const, authConfig: null, source: 'universe' as const }
-          : {
-              serverUrl: entry.serverUrl,
-              authType: entry.authType as 'oauth' | 'none' | 'bearer',
-              authConfig: entry.access === 'own_key' ? (secret ?? null) : entry.authConfig ? decryptApiKey(entry.authConfig) : null,
-              headers: (entry.headers as Record<string, string> | null) ?? undefined,
-              source: 'listed' as const,
-            };
-      const connection = await createConnection(ownerId, { name: entry.name, ...way, catalogKey: key }, tx);
+      const connection = await createConnection(
+        ownerId,
+        {
+          name: entry.name,
+          serverUrl: entry.serverUrl,
+          authType: entry.authType as 'oauth' | 'none',
+          authConfig: entry.authConfig ? decryptApiKey(entry.authConfig) : null,
+          headers: (entry.headers as Record<string, string> | null) ?? undefined,
+          source: 'listed',
+          catalogKey: key,
+        },
+        tx,
+      );
       return { id: connection.id, created: true };
     });
   } catch (error) {

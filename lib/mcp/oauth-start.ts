@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { NextRequest } from 'next/server';
-import { movingTo, OFFLINE_ACCESS_SCOPE, resolveRequestedScopes, setupForSignIn } from '@/lib/mcp/oauth-token';
+import { OFFLINE_ACCESS_SCOPE, resolveRequestedScopes } from '@/lib/mcp/oauth-token';
 import { encryptApiKey } from '@/lib/encryption';
 import { ownOrigin } from '@/lib/origin-policy';
 import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } from '@/lib/oauth-callback';
@@ -12,11 +12,9 @@ import { getOAuthCallbackUrl, getOAuthCallbackBase, validateOAuthCallbackUrl } f
  */
 export interface OAuthStartInput {
   request: NextRequest;
-  oauthConfig: { clientId?: string; scopes?: string; authorizeUrl?: string; scopesSupported?: string[] | null; next?: unknown };
+  oauthConfig: { clientId?: string; scopes?: string; authorizeUrl?: string; scopesSupported?: string[] | null };
   /** The resource the authorization is addressed to (the app's link). */
   serverUrl: string | null;
-  /** Where to send the person back to, when it did not come in the request's query (a POST that carries it in its body). Checked the same way. */
-  redirectUrl?: string;
   /** Where to send the person back to when no allowed `redirectUrl` came with the request. */
   fallbackPath: string;
   /** What the return needs to find the connection again: carried inside the encrypted state, never in a query. */
@@ -29,10 +27,7 @@ export type OAuthStartResult = { ok: true; authorizeUrl: string } | { ok: false;
 const CONSENT_PROMPT_BLOCKS = new Set(['login.microsoftonline.com', 'login.microsoftonline.us', 'login.partner.microsoftonline.cn']);
 
 export function startOAuth(input: OAuthStartInput): OAuthStartResult {
-  const { request, fallbackPath, state } = input;
-  // A sign-in that is being made again uses the setup that waits for it, at the address that waits with it (lib/app-own-sign-in.ts)
-  const oauthConfig = setupForSignIn(input.oauthConfig);
-  const serverUrl = movingTo(input.oauthConfig) ?? input.serverUrl;
+  const { request, oauthConfig, serverUrl, fallbackPath, state } = input;
   if (!oauthConfig.clientId) {
     return {
       ok: false,
@@ -49,10 +44,10 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
   const { searchParams } = new URL(request.url);
   // Orbit's public origin, not the internal address the server listens on (https://localhost:3333 in production)
   const requestOrigin = ownOrigin(request);
-  let redirectUrl = input.redirectUrl ?? searchParams.get('redirectUrl');
+  let redirectUrl = searchParams.get('redirectUrl');
   if (redirectUrl) {
     // Validate redirectUrl against allowed origins to prevent open redirect
-    const allowedOrigins = [requestOrigin, ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean)];
+    const allowedOrigins = [requestOrigin, ...(process.env.CORS_ALLOWED_ORIGINS || '').split(',').filter(Boolean)];
     const isAllowed = allowedOrigins.some((origin) => {
       try {
         return new URL(redirectUrl!).origin === origin;
@@ -62,7 +57,7 @@ export function startOAuth(input: OAuthStartInput): OAuthStartResult {
     });
     if (!isAllowed) redirectUrl = `${requestOrigin}${fallbackPath}`;
   } else {
-    const origin = process.env.CORS_ALLOWED_ORIGINS?.split(',')[0]?.trim() || requestOrigin;
+    const origin = process.env.CORS_ALLOWED_ORIGINS?.split(',')[0] || requestOrigin;
     redirectUrl = `${origin}${fallbackPath}`;
   }
 

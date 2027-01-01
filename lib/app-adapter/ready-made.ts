@@ -5,11 +5,13 @@ import { resolveApp, resolveAppNow, resolveOnApp, pricedOwn, capExemptConnection
 import { connectKindFor } from '@/lib/provider-apps/connect-kind';
 import { connectableForPerson } from '@/lib/provider-apps/directory';
 import { providerDetail } from '@/lib/provider-apps/detail';
+import { configuredOrigin } from '@/lib/origin-policy';
+import { lockReadyMadeApp } from '@/lib/disconnected-sign-ins';
 import { createConnection } from '@/lib/app-connections';
 import { confirmReadyMade } from '@/lib/app-adapter/confirm';
 import { getMeterSettings } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
-import { personKeyOf } from '@/lib/meter-values';
+import { monthOf, personKeyOf } from '@/lib/meter-values';
 import { priceCall } from '@/lib/composio-rates';
 import { readComposioBilling } from '@/lib/composio-billing';
 import { truncateDetail, MAX_TOOL_PAGES } from '@/lib/mcp/test-result';
@@ -18,6 +20,7 @@ import { answerCodeJobCall, boundAppAnswer, isCodeJobTool, sandboxRefusal, withC
 import { touchesSandbox } from '@/lib/workbench/values';
 import { getGitHubApp } from '@/lib/github/app';
 import { appCallIsPaused } from '@/lib/capability-pause';
+import { noteStopped } from '@/lib/stops/noticed';
 import { routeForRun, type RunRoute } from '@/lib/app-routes';
 import type { OwnAppVersion } from '@/lib/app-routes/own-versions';
 import { actionJudgeFor, slugKey } from '@/lib/app-actions/grant';
@@ -68,7 +71,7 @@ export async function connectReadyMade(ownerId: string, key: string, returnUrl: 
   try {
     return await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockReadyMadeApp(tx, ownerId, key);
         // How the App connects, read again here with its row of the list of Apps held: a read of that list that changes it waits for this
         // connect to be saved (and then clears what it must, lib/provider-apps/refresh.ts), and one that changed it first is seen here.
         // So a connection is never confirmed with no account once the App needs a sign-in. (An App a super admin added by hand has no row.)
@@ -201,7 +204,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
   try {
     const outcome = await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`ready-made:${ownerId}:${key}`}, 0))`;
+        await lockReadyMadeApp(tx, ownerId, key);
         // How the App connects, read again now with its row of the list of Apps held (as connectReadyMade does): the App read above, before
         // this connect waited for its turn, may be older than a read of the list saved since. One that no longer takes a person's own key is
         // answered so before any field is sent anywhere. (An App a super admin added by hand has no row; a setup never makes an App a key App
@@ -228,7 +231,7 @@ export async function connectReadyMadeWithKey(ownerId: string, key: string, fiel
           if (existing.providerAccountId && existing.providerAccountId !== made.providerAccountId) replacedAccount = existing.providerAccountId;
           await tx.appConnection.update({
             where: { id: existing.id },
-            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind: 'key' },
+            data: { serverUrl: link.url, providerAccountId: made.providerAccountId, signInOrigin: configuredOrigin() ?? null, providerConfirmedAt: confirmedAt, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), connectKind: 'key' },
           });
           return { status: 'done' as const, id: existing.id, created: false };
         }
@@ -271,7 +274,7 @@ async function restartIfNotSignedIn(
     const link = await adapter.appLink({ person: ownerId, toolkits: [key] });
     await db.appConnection.update({
       where: { id: existing.id },
-      data: { serverUrl: link.url, providerAccountId: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+      data: { serverUrl: link.url, providerAccountId: null, signInOrigin: null, providerConfirmedAt: new Date(), signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), connectKind },
     });
     return { id: existing.id, redirectUrl: null, created: false };
   }
@@ -287,7 +290,7 @@ async function restartIfNotSignedIn(
   const link = await adapter.appLink({ person: ownerId, toolkits: [key], accounts: { [key]: start.providerAccountId } });
   await db.appConnection.update({
     where: { id: existing.id },
-    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, reconnectedAt: new Date(), connectKind },
+    data: { serverUrl: link.url, providerAccountId: start.providerAccountId, signInOrigin: configuredOrigin() ?? null, providerConfirmedAt: null, signInLostAt: null, signInLostStatus: null, noAnswerAt: null, lastWorkedAt: null, reconnectedAt: new Date(), connectKind },
   });
   return { id: existing.id, redirectUrl: start.redirectUrl, created: false };
 }
@@ -371,14 +374,29 @@ async function appIsOn(toolkit: string): Promise<boolean> {
   return (await resolveOnApp(toolkit)) !== null;
 }
 
-/** What a person is told when the month's spending stop holds a use back: plain words, and nothing was asked of the App. */
-export const APP_STOPPED_WORDS = 'Apps are resting right now: the month’s limit for using them has been reached. Nothing was done. Try again later.';
+/** Why the month's spending stop held a use back (lib/app-use-cap.ts). */
+export type AppStop = 'person' | 'month' | 'not_set';
+
+/**
+ * What a person is told when the month's spending stop holds a use back: which limit it was (their own share, the one everyone shares,
+ * or one nobody has set), when it comes back, that nothing was asked of the App, and what still works.
+ */
+export function appStoppedWords(why: AppStop | 'paused', now: Date = new Date()): string {
+  const still = 'Still working: Apps you connected with your own key, and chat with me.';
+  if (why === 'not_set') return `Apps that Universe pays for aren’t set up yet, so nothing was done. ${still}`;
+  // A Limit of nothing never comes back by itself, so no date is promised
+  if (why === 'paused') return `Apps that Universe pays for are off right now, so nothing was done. ${still}`;
+  const name = (date: Date, options: Intl.DateTimeFormatOptions) => date.toLocaleDateString('en-GB', { ...options, timeZone: 'UTC' });
+  const month = name(now, { month: 'long' });
+  const used = why === 'person' ? `Your App allowance for ${month} is used up.` : `The App allowance everyone shares is used up for ${month}.`;
+  return `${used} It comes back on ${name(monthOf(now).end, { day: 'numeric', month: 'long' })}. Nothing was done. ${still}`;
+}
 
 /** What a person is told when the check of the limits could not be made (the books did not answer): not the limit's words, since no limit was reached. Nothing was done; asking again works. */
 export const APP_BUSY_WORDS = 'Apps are busy right now. Nothing was done. Try again in a moment.';
 
 /** The words for a use that was held back, by why: the limit's own, or "busy" when the check itself failed. */
-const heldWords = (stopped: string): string => (stopped === 'busy' ? APP_BUSY_WORDS : APP_STOPPED_WORDS);
+const heldWords = (stopped: AppStop | 'busy' | 'paused'): string => (stopped === 'busy' ? APP_BUSY_WORDS : appStoppedWords(stopped));
 
 export type ReadyMadeLinkOutcome =
   | { status: 'done'; answer: LinkAnswer }
@@ -400,7 +418,10 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
   const method = typeof input.message.method === 'string' ? input.message.method : '';
   if (!LINK_METHODS.has(method)) return { status: 'refused' };
   // The team paused Apps: a call (a use) is refused before it is counted or sent. Opening a session and listing what an App can do are not uses.
-  if (method === 'tools/call' && (await appCallIsPaused(input.botId, input.callId))) return { status: 'paused' };
+  if (method === 'tools/call' && (await appCallIsPaused(input.botId, input.callId))) {
+    await noteStopped('apps', input.ownerId);
+    return { status: 'paused' };
+  }
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'ready_made' } });
   if (!connection || !connection.providerToolkit) return { status: 'gone' };
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
@@ -466,7 +487,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
     }
     callParams = { name: params.name, arguments: params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {} };
     written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: params.name, arguments: params.arguments, callId: input.callId, route, connectKind: await connectKindFor(connection) });
-    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.stopped) };
+    if (written.stopped) return { status: 'done', answer: stoppedAnswer(input.message.id, written.paused ? 'paused' : written.stopped) };
     if (!written.recorded) return { status: 'already_asked' };
   }
   try {
@@ -489,7 +510,7 @@ export async function linkReadyMade(input: { botId: string; connectionId: string
 }
 
 /** The answer of a link to a call that was held back: a tool result that says so (an error the Brick reads and tells the person), as the link itself would send one. */
-function stoppedAnswer(id: unknown, why: string): LinkAnswer {
+function stoppedAnswer(id: unknown, why: AppStop | 'busy' | 'paused'): LinkAnswer {
   const body = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null, result: { content: [{ type: 'text', text: heldWords(why) }], isError: true } };
   return { status: 200, contentType: 'application/json', sessionId: null, body: JSON.stringify(body) };
 }
@@ -589,7 +610,10 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   const adapter = getAdapter();
   if (!adapter) return { status: 'off' };
   // The team paused Apps: nothing is counted or sent
-  if (await appCallIsPaused(input.botId, input.callId)) return { status: 'paused' };
+  if (await appCallIsPaused(input.botId, input.callId)) {
+    await noteStopped('apps', input.ownerId);
+    return { status: 'paused' };
+  }
   const connection = await prisma.appConnection.findFirst({ where: { id: input.connectionId, ownerId: input.ownerId, source: 'ready_made' } });
   if (!connection || !connection.providerToolkit) return { status: 'gone' };
   if (!(await appIsOn(connection.providerToolkit))) return { status: 'off' };
@@ -632,7 +656,7 @@ export async function runReadyMade(input: { botId: string; connectionId: string;
   }
 
   const written = await meterUse({ botId: input.botId, ownerId: input.ownerId, toolkit, tool: input.tool, arguments: input.arguments, callId: input.callId, direct: true, route, connectKind: await connectKindFor(connection) });
-  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: APP_STOPPED_WORDS, stopped: true } };
+  if (written.stopped) return { status: 'done', ok: false, data: written.stopped === 'busy' ? { error: APP_BUSY_WORDS, busy: true } : { error: appStoppedWords(written.paused ? 'paused' : written.stopped), stopped: true } };
   if (!written.recorded) return { status: 'already_asked' };
 
   try {

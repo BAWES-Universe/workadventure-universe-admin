@@ -190,15 +190,15 @@ export async function bye(
   return { ok: true };
 }
 
-export type DeviceNow = { ok: true; name: string; linkNumber: number; seats: SeatView[]; appsRev: number } | Refusal;
+export type DeviceNow = { ok: true; name: string; linkNumber: number; seats: SeatView[] } | Refusal;
 
 /** What a connected device shows now, asked by the gateway with the device's token. Also says it was heard from. */
 export async function deviceByToken(token: unknown, now: Date = new Date()): Promise<DeviceNow> {
   const done = await prisma.$transaction(async (tx) => {
     const held = await holdByToken(tx, token, now);
     if (!held) return null;
-    const { name, appsRev } = await tx.brickDevice.update({ where: { id: held.deviceId }, data: { lastSeenAt: now }, select: { name: true, appsRev: true } });
-    return { name, linkNumber: held.linkNumber, seats: await seatsOf(tx, held.deviceId, held.ownerId), appsRev };
+    const { name } = await tx.brickDevice.update({ where: { id: held.deviceId }, data: { lastSeenAt: now }, select: { name: true } });
+    return { name, linkNumber: held.linkNumber, seats: await seatsOf(tx, held.deviceId, held.ownerId) };
   });
   return done ? { ok: true, ...done } : deviceRefused;
 }
