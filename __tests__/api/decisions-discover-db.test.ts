@@ -521,6 +521,41 @@ run('Discover decision handover in PostgreSQL', () => {
     expect(JSON.stringify([await p.read(), await prisma.discoverEvent.findMany(), await prisma.decisionLog.findMany()])).not.toContain('Zx9qLm4TvB7n');
   });
 
+  it.each([
+    ['in the words', '<p>' + 'coral '.repeat(20_000) + 'password: Zx9qLm4TvB7n</p>'],
+    ['in the code', '<script>/*' + ' '.repeat(250_000) + '*/const apiKey = "Zx9qLm4TvB7nQ2"</script>'],
+    ['in a comment far longer than one piece', '<script>/*' + 'coral '.repeat(40_000) + 'password: ExampleOnlySecret */</script>'],
+    ['in a long text in backticks', '<script>const note = `' + 'coral '.repeat(40_000) + 'password: ExampleOnlySecret`</script>'],
+    ['with blank space between the name and the value', '<p>password:' + ' '.repeat(250_000) + 'Zx9qLm4TvB7n</p>'],
+  ])('a key past what the model reads still keeps the page off, %s', async (_case, body) => {
+    const w = world();
+    await w.live();
+    const p = await page(body);
+    await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'secret_found' });
+  });
+
+  it('a long program that only works out its token still lists', async () => {
+    const w = world();
+    await w.live();
+    const p = await page('<script>/* a game */' + 'move(); '.repeat(30_000) + 'const token = this.nextToken();</script>');
+    await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'eligible' } });
+  });
+
+  it('a long page with no key lists, and one too big to search does not', async () => {
+    const w = world();
+    await w.live();
+    const long = await page('<p>' + 'coral '.repeat(40_000) + '</p>');
+    await w.enqueue(long.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'eligible' } });
+    const huge = await page('<p>' + 'coral '.repeat(1_000_000) + '</p>');
+    await w.enqueue(huge.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await huge.read()).toMatchObject({ state: 'cant_verify', heldReason: null });
+  });
+
   it('a later clean answer to the same question replaces a doubt', async () => {
     const w = world();
     await w.live();

@@ -67,34 +67,45 @@ function inWords(head: string, match: string): boolean {
   }
   return !!quote;
 }
+/** What a program is inside of at some point: nothing, a string or a comment. */
+export type Lexical = '' | '"' | "'" | '`' | '//' | '/*';
+
+/** Reads on from `at`, where the program stood at `open`, up to `target`: where it got to (a mark of two letters can pass it) and what it is in. */
+function readOn(text: string, at: number, target: number, open: Lexical): { at: number; open: Lexical } {
+  for (; at < target; at++) {
+    const char = text[at];
+    if (open === '') {
+      if (char === '"' || char === "'" || char === '`') open = char;
+      else if (char === '/' && (text[at + 1] === '/' || text[at + 1] === '*')) {
+        open = text[at + 1] === '/' ? '//' : '/*';
+        at += 1;
+      } else if (char === '<' && text.startsWith('<!--', at)) open = '//';
+    } else if (open === '/*') {
+      if (char === '*' && text[at + 1] === '/') {
+        open = '';
+        at += 1;
+      }
+    } else if (char === '\n' && open !== '`') open = '';
+    else if (open !== '//') {
+      if (char === '\\') at += 1;
+      else if (char === open) open = '';
+    }
+  }
+  return { at, open };
+}
+
+/** What a long program is in at `to`, read on from `from`: for a caller that looks through it a piece at a time. */
+export const lexicalAt = (text: string, from: number, to: number, open: Lexical): Lexical => readOn(text, from, to, open).open;
+
 /**
  * The same question over the whole text, however far back the comment or string opened: one pass, read forward only, so the
  * positions asked about must not go back. What `inWords` sees in the text just before a match is still counted too.
  */
-function writtenThrough(text: string): (target: number) => boolean {
-  let at = 0;
-  let open: '' | '"' | "'" | '`' | '//' | '/*' = '';
+function writtenThrough(text: string, open: Lexical = ''): (target: number) => boolean {
+  let state = { at: 0, open };
   return (target) => {
-    for (; at < target; at++) {
-      const char = text[at];
-      if (open === '') {
-        if (char === '"' || char === "'" || char === '`') open = char;
-        else if (char === '/' && (text[at + 1] === '/' || text[at + 1] === '*')) {
-          open = text[at + 1] === '/' ? '//' : '/*';
-          at += 1;
-        } else if (char === '<' && text.startsWith('<!--', at)) open = '//';
-      } else if (open === '/*') {
-        if (char === '*' && text[at + 1] === '/') {
-          open = '';
-          at += 1;
-        }
-      } else if (char === '\n' && open !== '`') open = '';
-      else if (open !== '//') {
-        if (char === '\\') at += 1;
-        else if (char === open) open = '';
-      }
-    }
-    return open !== '';
+    state = readOn(text, state.at, target, state.open);
+    return state.open !== '';
   };
 }
 /** The words a query parameter is named with when it carries a credential ("key", "access_token", "X-Amz-Signature", "apiKey"). Whole words only: "keyword" is not "key". */
@@ -157,13 +168,14 @@ function sampleOf(match: string): string {
  * What looks like a secret or a personal detail in one piece of text; the caller names the part it came from. With `code`, the
  * text is a program: a name like "token" set to something worked out is not a key, only a quoted value is.
  */
-export function findInText(text: string | null | undefined, where: string, { code = false } = {}): Finding[] {
+export function findInText(text: string | null | undefined, where: string, { code = false, open = '', secretsOnly = false }: { code?: boolean; /** What the program is already in where `text` starts. */ open?: Lexical; /** Stop at the first secret and look for nothing else: for a caller that only asks whether there is one. */ secretsOnly?: boolean } = {}): Finding[] {
   if (!text) return [];
   const found: Finding[] = [];
   const taken: [number, number][] = [];
   for (const { kind, what, pattern, accept } of PATTERNS) {
+    if (secretsOnly && kind !== 'secret') continue;
     pattern.lastIndex = 0;
-    const written = writtenThrough(text);
+    const written = writtenThrough(text, open);
     for (const match of text.matchAll(pattern)) {
       const start = match.index ?? 0;
       // In `"password": x` the quote before the name opens the name, not a string around it
@@ -174,6 +186,7 @@ export function findInText(text: string | null | undefined, where: string, { cod
       if (taken.some(([from, to]) => start < to && from < end)) continue;
       taken.push([start, end]);
       found.push({ kind, where, what, sample: sampleOf(match[0]) });
+      if (secretsOnly) return found;
     }
   }
   return found;

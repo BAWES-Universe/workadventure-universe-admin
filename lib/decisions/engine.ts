@@ -94,8 +94,8 @@ export function requiredFor(slot: DecisionSlotId): Modality[] {
   return slot === 'picture-check' ? ['image'] : ['text'];
 }
 
-/** A doubt about a Discover page passes it, unless it may hold a password or a key (see outcome.ts). */
-const doubtPasses = (slot: DecisionSlotId, subject: DecisionSubject | null) => slot === 'discover-check' && !!subject && subject.unread !== 'secret';
+/** A doubt about a Discover page passes it, unless it may hold a password or a key, or was never searched for one (see outcome.ts). */
+const doubtPasses = (slot: DecisionSlotId, subject: DecisionSubject | null) => slot === 'discover-check' && !!subject && subject.unread !== 'secret' && !subject.unscanned;
 
 const sumKnown = (a: number | null, b: number | null): number | null => (a === null || b === null ? null : a + b);
 
