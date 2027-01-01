@@ -282,7 +282,7 @@ export async function bringRoutines(tx: Prisma.TransactionClient, botId: string,
   if (routines.length === 0) return { added: 0, leftOut: 0 };
   const kept = (await tx.userPreference.findUnique({ where: { userId_key: { userId: ownerId, key: TIME_ZONE_KEY } }, select: { value: true } }))?.value;
   const timeZone = isTimeZone(kept) ? ownZone(kept) : PLACEHOLDER_ZONE;
-  const have = await tx.brickItem.count({ where: { ownerId, parentId: null, state: { in: ['on', 'paused'] } } });
+  const have = await tx.brickItem.count({ where: { ownerId, parentId: null, kind: { not: 'dream' }, state: { in: ['on', 'paused'] } } });
   const room = Math.max(0, limits.itemsPerPerson - have);
   let added = 0;
   for (const routine of routines) {

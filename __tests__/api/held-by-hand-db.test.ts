@@ -271,7 +271,7 @@ run('what was stopped by hand stays stopped until it is started again, in a real
 
     it('answers a retry of a run that already has its job with that job, even while paused, and starts no second one', async () => {
       await giveComputer(saraBrick, sara);
-      const item = await prisma.brickItem.create({ data: { ownerId: sara, botId: saraBrick, kind: 'goal', words: 'Book it', cadence: {}, timeZone: 'UTC' } });
+      const item = await prisma.brickItem.create({ data: { ownerId: sara, botId: saraBrick, kind: 'goal', words: 'Book it', cadence: {}, timeZone: 'UTC', computer: true } });
       const run = await prisma.brickItemRun.create({ data: { itemId: item.id, dueAt: NOW, revision: 1, leaseUntil: minutes(30) } });
       const first = await startJob({ botId: saraBrick, personId: sara, title: 'Book it', runId: run.id }, NOW);
       if (!first.ok) throw new Error('did not start');
