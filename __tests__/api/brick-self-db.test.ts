@@ -54,6 +54,8 @@ run('a Brick changes itself when its owner asks', () => {
       },
     });
     expect(await row(made.id)).toEqual({ name: 'Chef', characterTextureId: 'brick-teal', chatInstructions: 'Keep it short.\n\nBe playful.', updatedById: sara.id, enabled: true });
+    // Marked as the page's save marks it, so others who run a shared Brick are told
+    expect(await prisma.bot.findUniqueOrThrow({ where: { id: made.id }, select: { instructionsChangedById: true } })).toEqual({ instructionsChangedById: sara.id });
   });
 
   it('puts the old values back only while the Brick is still what was changed to', async () => {
