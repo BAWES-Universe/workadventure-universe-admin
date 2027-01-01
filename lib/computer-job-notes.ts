@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { computerView, filesStillThere, providerFor, type ComputerView } from '@/lib/computer';
 import { ownersJob } from '@/lib/computer-job-access';
-import { checkFileByNumber, type FileRefusal } from '@/lib/computer-job-files';
+import { checkFileByNumber, type FileRefusal, shownName } from '@/lib/computer-job-files';
 import { freeName } from '@/lib/computer-job-files';
 import { hasFinishIntent, hasPoolCutoff } from '@/lib/computer-faults';
 import { epochMatches, lockJob, SUPERSEDED, type EpochSaid } from '@/lib/computer-owner';
@@ -94,7 +94,7 @@ export async function addJobNote(botId: string, ownerId: string, jobId: string, 
       }
       const out = await noteIn(tx, jobId, row, kept, now);
       // With the note, in the same commit: the job is never told about a file it was not given, nor given one it is not told about
-      if (file && out.kind === 'kept') await giveFileIn(tx, jobId, file);
+      if (file && out.kind === 'kept') await giveFileIn(tx, jobId, file, out.seq);
       if (under) await keepOutcome(tx, under.command, out.kind === 'kept' ? { ok: true, note: { seq: out.seq, delivery: out.delivery } } : { ok: false, reason: out.kind }, { turnResponseId: out.kind === 'kept' ? (out.cancel?.responseId ?? null) : null });
       return out;
     },
@@ -158,18 +158,23 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
 
 /**
  * The file a note brought goes on the job's own list, to be copied onto the computer before the agent reads the note. One given already stays as it is; one whose copy failed or was taken off is tried again.
- * One taken off by itself, or being taken off (`removing`), comes back under a NEW name: a removal still on its way names the old path, and can neither delete the new copy nor settle its row.
+ * One taken off by itself, or being taken off (`removing`), comes back under a name the job has never used: a removal or a copy still on its way names an old path, and can neither touch the new copy nor settle its row.
+ * That name carries the number of the note that brought it back (`seq` only ever goes up), and once a job has one such name every file added to it is named so too, so a name left behind is never handed out again.
+ * The mark is not part of what a person reads (`shownName`): the names under the marks stay unlike one another.
  * One taken back AFTER its copy stays so: the job's folder went with it, and the job ends on it.
  */
-async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number; number: number }): Promise<void> {
+async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number; number: number }, seq: number): Promise<void> {
   const given = await tx.computerJobInput.findUnique({ where: { jobId_botFileId: { jobId, botFileId: file.id } }, select: { id: true, state: true, copiedAt: true } });
+  const others = async (): Promise<string[]> => (await tx.computerJobInput.findMany({ where: { jobId, botFileId: { not: file.id } }, select: { name: true } })).map((one) => one.name);
+  const nameAgain = (held: string[]): string => `(again ${seq}) ${freeName(file.name.slice(0, 230), held.map(shownName))}`;
   if (!given) {
     // Its name on the job is its name on the computer, chosen now, with the job held: two files of one name never write over each other, and a path is always rebuilt from the name alone (an older server does the same)
-    const others = await tx.computerJobInput.findMany({ where: { jobId }, select: { name: true } });
-    await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: freeName(file.name.slice(0, 255), others.map((one) => one.name)), bytes: file.bytes, added: true, fileNumber: file.number } });
+    const held = await others();
+    const name = held.some((one) => one !== shownName(one)) ? nameAgain(held) : freeName(file.name.slice(0, 255), held);
+    await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name, bytes: file.bytes, added: true, fileNumber: file.number } });
   } else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removing' || given.state === 'dropped' || given.state === 'removed') {
     const takenAlone = given.state === 'removing' || given.state === 'dropped';
-    const name = takenAlone ? freeName(file.name.slice(0, 255), (await tx.computerJobInput.findMany({ where: { jobId }, select: { name: true } })).map((one) => one.name)) : undefined;
+    const name = takenAlone ? nameAgain(await others()) : undefined;
     await tx.computerJobInput.update({ where: { id: given.id }, data: { ...(name ? { name } : {}), state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true, ...(given.copiedAt ? { arrivedBeforeAt: given.copiedAt } : {}) } });
   }
 }

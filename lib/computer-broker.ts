@@ -14,7 +14,7 @@ import type { TurnEvent } from '@/lib/agent37/turn-events';
 import { gitLoginCommand, jobGitAccess, NO_GIT_COMMAND, relayBase } from '@/lib/github/git-login';
 import { carriedOnFrom } from '@/lib/computer-continue';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
-import { arrivedCommand, checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, removeOneCommand, type CopyFailure, type SnapshotFile } from '@/lib/computer-job-files';
+import { arrivedCommand, checkFileById, copiedPath, copyCommand, failureOfExit, judgeSnapshotFile, linkOk, removeCommand, removeOneCommand, type CopyFailure, type SnapshotFile, shownName } from '@/lib/computer-job-files';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 
 /**
@@ -877,7 +877,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   // A copy that failed before (its answer was lost, or the runner asks again) is answered as it was: the file was never copied, and nothing says it was. So is a file taken back AFTER its copy (`copiedAt`), whichever
   // way it was given: the job's folder was taken off with it, and no path in it is given again. A file added later whose copy never worked is not this: the job goes on without it (`skipped`, below)
   const failedBefore = rows.find((row) => row.state === 'failed' && (!row.added || row.copiedAt !== null));
-  if (failedBefore) return { ok: false, reason: 'file_failed', file: failedBefore.name, why: (failedBefore.failWhy as CopyFailure | null) ?? 'machine' };
+  if (failedBefore) return { ok: false, reason: 'file_failed', file: shownName(failedBefore.name), why: (failedBefore.failWhy as CopyFailure | null) ?? 'machine' };
   const markFailed = async (id: string, from: string[], why: CopyFailure) => prisma.computerJobInput.updateMany({ where: { id, state: { in: from } }, data: { state: 'failed', failWhy: why, copyingAt: null, claimId: null } });
   // A copy taken back takes the job's whole folder with it: the others that were on the computer are not there any more either, and say so
   const othersGone = async (id: string) => prisma.computerJobInput.updateMany({ where: { jobId, id: { not: id }, state: 'copied' }, data: { state: 'removed' } });
@@ -895,7 +895,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       await othersGone(row.id);
       await live.provider.exec(live.job.ref, removeCommand(jobId), { timeoutMs: 30_000 }).catch(() => null);
     }
-    return { ok: false, reason: 'file_failed', file: row.name, why };
+    return { ok: false, reason: 'file_failed', file: shownName(row.name), why };
   };
   // A carried file that was taken back is `removing` until the computer says its copy is gone, then `dropped`: the job goes on without it. Not made sure of: it is a file taken back like any other (`failed`). `copiedAt` stays
   // in every case, since the file did arrive and the job's record says so. 'look': another request settled it first, and what it decided stands
@@ -970,14 +970,14 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const changed = await copiesStillGood(copiedRows.map((row) => row.id));
     if (changed) return changed;
   }
-  const readyOf = (row: { name: string; added: boolean }) => ({ name: row.name, path: copiedPath(jobId, row.name), ...(row.added ? { added: true as const } : {}) });
+  const readyOf = (row: { name: string; added: boolean }) => ({ name: shownName(row.name), path: copiedPath(jobId, row.name), ...(row.added ? { added: true as const } : {}) });
   const ready = copiedRows.map(readyOf);
   const readyIds = copiedRows.map((row) => row.id);
   const copying: string[] = [];
   const copyingAdded: string[] = [];
   const underWay = (row: { name: string; added: boolean }) => {
-    copying.push(row.name);
-    if (row.added) copyingAdded.push(row.name);
+    copying.push(shownName(row.name));
+    if (row.added) copyingAdded.push(shownName(row.name));
   };
   rows.filter((row) => row.state === 'copying').forEach(underWay);
   const pending: Extract<Brought, { ok: true }>['pending'] = [];
@@ -988,7 +988,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     return !row_ || isOver(row_.status);
   };
   for (const row of rows.filter((candidate) => candidate.state === 'pending')) {
-    const notCopied = (why: CopyFailure): Brought => ({ ok: false, reason: 'file_failed', file: row.name, why, ...(row.added ? { added: true as const } : {}) });
+    const notCopied = (why: CopyFailure): Brought => ({ ok: false, reason: 'file_failed', file: shownName(row.name), why, ...(row.added ? { added: true as const } : {}) });
     // The file is looked at again here, from Orbit's own record: removed since, or no longer this person's, it is not copied
     const checked = await checkFileById(job.botId, job.personId, row.botFileId, now);
     if (!checked.ok) {
@@ -999,7 +999,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const link = input.links?.[row.id];
     // No link for this file in this ask (the runner sends a few at a time, or could make none for it): it is still to be copied, never failed
     if (link === undefined) {
-      pending.push({ id: row.id, name: row.name, bytes: row.bytes, store: checked.file.store, ...(row.added ? { added: true as const } : {}) });
+      pending.push({ id: row.id, name: shownName(row.name), bytes: row.bytes, store: checked.file.store, ...(row.added ? { added: true as const } : {}) });
       continue;
     }
     // Where the row stands now, for a request that does not own it: copied is ready, failed is the failure, anything else is a copy under way (told as such; the next ask finds it done)
@@ -1017,7 +1017,7 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
       } else if (now_?.state === 'failed') {
         const why = (now_.failWhy as CopyFailure | null) ?? 'machine';
         // Taken back after its copy: the folder went with it, so this is no file the job can go on without
-        return now_.copiedAt ? { ok: false, reason: 'file_failed', file: row.name, why } : notCopied(why);
+        return now_.copiedAt ? { ok: false, reason: 'file_failed', file: shownName(row.name), why } : notCopied(why);
         // (a `dropped` one is nothing to wait for: the next ask names it among the files the job goes on without)
       } else if (now_?.state !== 'dropped') underWay(row);
       return null;
@@ -1172,6 +1172,6 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
     const changed = await copiesStillGood(readyIds);
     if (changed) return changed;
   }
-  const skipped = rows.filter((row) => row.state === 'dropped' || (row.state === 'failed' && row.added && row.copiedAt === null)).map((row) => row.name);
+  const skipped = rows.filter((row) => row.state === 'dropped' || (row.state === 'failed' && row.added && row.copiedAt === null)).map((row) => shownName(row.name));
   return { ok: true, ready, pending, copying, ...(copyingAdded.length ? { copyingAdded } : {}), ...(skipped.length ? { skipped } : {}), ...(incomplete ? { cleanup: 'incomplete' as const } : {}) };
 }

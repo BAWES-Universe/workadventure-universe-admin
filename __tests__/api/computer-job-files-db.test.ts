@@ -25,7 +25,7 @@ import { bringJobFiles } from '@/lib/computer-broker';
 import { jobsNow } from '@/lib/computer-jobs-now';
 import { sweepLeftoverInputs, sweepStrayInputs } from '@/lib/computer-inputs';
 import { FILES_LIST_COMMAND, parseFilesList } from '@/lib/computer-files';
-import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, removeOneCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK } from '@/lib/computer-job-files';
+import { HANDOFF_MAX_BYTES, checkFileById, checkFileByNumber, copyCommand, copiedPath, inputNameOf, linkOk, numberOfRef, removeCommand, removeOneCommand, strayListCommand, strayRemoveCommand, JOB_FOLDER_MARK, shownName } from '@/lib/computer-job-files';
 import { POST } from '@/app/api/bots/[id]/computer-jobs/route';
 import { POST as BRING } from '@/app/api/computer/jobs/[jobId]/bring/route';
 import { POST as CONTROL } from '@/app/api/bots/[id]/computer-jobs/control/route';
@@ -2142,7 +2142,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(back).toMatchObject({ state: 'pending', failWhy: null });
       expect(back.name).not.toBe('old.mp3');
       fake.commands.length = 0;
-      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: expect.arrayContaining([expect.objectContaining({ name: back.name })]) });
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: expect.arrayContaining([expect.objectContaining({ name: 'old.mp3', path: copiedPath(jobId, back.name) })]) });
       expect(fake.commands.some((entry) => entry.command === removeOneCommand(jobId, back.name))).toBe(false);
     });
 
@@ -2161,6 +2161,26 @@ run('a chat file on the computer for one job, in a real database', () => {
       };
       expect(await bringJobFiles(jobId, { links: { [b.id]: LINK } })).toEqual({ ok: false, reason: 'not_running' });
       expect(await bringJobFiles(jobId, {})).toMatchObject({ ok: true, ready: [{ name: 'new.mp3' }], skipped: ['old.mp3'] });
+    });
+
+    it('a name taken off is never given again on the job: not to the same file put back twice, nor to another file of that name', async () => {
+      const sara = await owner('twiceback');
+      const file = await fileOf(sara, { name: 'old.mp3' });
+      const jobId = (await post(sara, { files: [{ ref: file.number }] })).job.id as string;
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } });
+      const names = [row.name];
+      for (let round = 0; round < 2; round++) {
+        await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'dropped' } });
+        expect(await tell(sara, jobId, [{ ref: file.number }])).toMatchObject({ ok: true });
+        names.push((await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } })).name);
+      }
+      const namesake = await fileOf(sara, { name: 'old.mp3' });
+      expect(await tell(sara, jobId, [{ ref: namesake.number }])).toMatchObject({ ok: true });
+      names.push((await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, id: { not: row.id } } })).name);
+      // Four copies, four paths: a removal or copy still on its way for an earlier one can touch none of the later ones
+      expect(new Set(names.map((name) => copiedPath(jobId, name))).size).toBe(4);
+      // What a person reads is the file's own name, and two files of that name are still told apart
+      expect(names.map(shownName)).toEqual(['old.mp3', 'old.mp3', 'old.mp3', '(2) old.mp3']);
     });
 
     /** The server stopped after the file was marked as taken back and before the computer answered the removal. */

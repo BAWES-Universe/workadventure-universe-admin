@@ -391,6 +391,12 @@ export function strayRemoveCommand(ids: string[]): string {
 /** The path of a copied file from the home folder: where the agent is told it is. */
 export const copiedPath = (jobId: string, name: string): string => `${inputFolder(jobId)}/${inputNameOf(name)}`;
 
+/**
+ * A file's name as people read it. A file put back on a job after it was taken off has a name on the computer that the job never used before (`(again 7) song.mp3`, see `giveFileIn`): that mark is about the
+ * computer's paths, never shown.
+ */
+export const shownName = (name: string): string => name.replace(/^\(again \d+\) /, '');
+
 /** What the job's file rows say, for the job's own records: the names of the files, the state of each. */
 export async function filesOfJob(jobId: string) {
   return prisma.computerJobInput.findMany({ where: { jobId }, orderBy: { createdAt: 'asc' }, select: { id: true, botFileId: true, name: true, bytes: true, state: true, failWhy: true } });

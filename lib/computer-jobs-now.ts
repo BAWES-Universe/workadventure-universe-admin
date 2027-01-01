@@ -4,6 +4,7 @@ import { cleanStepLabel } from '@/lib/computer-redact';
 import { PREVIOUS_ATTEMPT, previousAttemptId, screenHeldByPerson } from '@/lib/computer-values';
 import { endingFacts, effectsOf, fileNameOf, filesMadeBy, outwardOf, type ReportEffect } from '@/lib/computer-report';
 import { handedPathsOf } from '@/lib/computer-file-cards';
+import { shownName } from '@/lib/computer-job-files';
 
 /**
  * What a Brick is told, with every message of its owner, about the jobs on its own computer (the Brick chat audit, 26 Nov, findings 3 and 4): the jobs that are working, waiting for
@@ -133,7 +134,7 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       // A job is put on the computer as `running` before the computer is up, and its stretch starts only once it is (`markReady`). A pause or a resume sets the stretch and its seconds back, never what was billed or a turn seen
       ...(row.status === 'running' && row.control !== 'person' && !row.stretchStarted && row.secondsRun === 0 && row.stepDone === 0 && row.secondsBilled === 0 && !row.turnSeenAt ? { starting: true as const } : {}),
       brought: row.inputs.flatMap((one) => {
-        const name = fileNameOf(one.name);
+        const name = fileNameOf(shownName(one.name));
         // `removed` on a job still going: taken off with the job's folder, so its computer does not have it
         return name ? [{ name, state: one.state === 'copied' ? ('there' as const) : one.state === 'failed' || one.state === 'removing' || one.state === 'dropped' || one.state === 'removed' ? ('failed' as const) : ('copying' as const) }] : [];
       }),
@@ -162,8 +163,8 @@ export async function jobsNow(botId: string, personId: string, now: Date = new D
       endedBy: row.endedBy,
       endedAt: row.endedAt,
       files: files.slice(0, JOBS_NOW_FILES_MAX),
-      brought: row.inputs.filter((one) => one.copiedAt !== null || one.arrivedBeforeAt !== null).map((one) => fileNameOf(one.name)).filter((name): name is string => !!name),
-      missed: row.inputs.filter((one) => one.copiedAt === null && one.arrivedBeforeAt === null).map((one) => fileNameOf(one.name)).filter((name): name is string => !!name),
+      brought: row.inputs.filter((one) => one.copiedAt !== null || one.arrivedBeforeAt !== null).map((one) => fileNameOf(shownName(one.name))).filter((name): name is string => !!name),
+      missed: row.inputs.filter((one) => one.copiedAt === null && one.arrivedBeforeAt === null).map((one) => fileNameOf(shownName(one.name))).filter((name): name is string => !!name),
       why: facts.get(row.id)?.why ?? null,
       wentOut: effectsOf(row),
       outward: outwardOf(row),

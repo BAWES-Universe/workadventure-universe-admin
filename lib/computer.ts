@@ -43,7 +43,7 @@ import { reconcileComputers } from '@/lib/computer-reconcile';
 import { bringBackFromCold, coldStep, consumePendingProof, dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { holdCopiesSkippedBy } from '@/lib/computer-archives';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
-import { freeName, removeCommand } from '@/lib/computer-job-files';
+import { freeName, removeCommand, shownName } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { clearLeftoversIfAsked } from '@/lib/computer-leftovers-run';
@@ -267,7 +267,7 @@ function jobView(row: JobRow): JobView {
     pausedWhy: row.queuedFor === 'paused' ? ((row.pausedWhy ?? null) as PausedWhy | null) : null,
     pausedBefore: (row.pauses ?? 0) > 0,
     // The names of the files the job was asked to work on (given when it started): not a list of copies that finished, which the broker's own answer says
-    files: (row.inputs ?? []).map((input) => input.name),
+    files: (row.inputs ?? []).map((input) => shownName(input.name)),
   };
 }
 
@@ -1478,7 +1478,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
   // "Try again" carries the files of the job it carries on: they gave them for this work, and the computer's copies went when that job ended. Each is copied as a file added to the job, so one that
   // was removed or is no longer theirs is left out and Brick is told, never a reason to refuse the retry. A file named for this start is not doubled
   const earlierFiles = link ? (await prisma.computerJobInput.findMany({ where: { jobId: link.continuesJobId }, select: { botFileId: true, name: true, bytes: true, fileNumber: true }, orderBy: { createdAt: 'asc' } })).filter((one) => !files?.some((file) => file.id === one.botFileId)) : [];
-  const inputs = [...(files ?? []).map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes, fileNumber: file.number ?? null })), ...earlierFiles.map((one) => ({ botFileId: one.botFileId, name: one.name, bytes: one.bytes, fileNumber: one.fileNumber, added: true }))];
+  const inputs = [...(files ?? []).map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes, fileNumber: file.number ?? null })), ...earlierFiles.map((one) => ({ botFileId: one.botFileId, name: shownName(one.name), bytes: one.bytes, fileNumber: one.fileNumber, added: true }))];
   // A file's name on the job is its name on the computer: two of one name are told apart here (see `freeName`)
   inputs.forEach((one, at) => {
     one.name = freeName(one.name, inputs.slice(0, at).map((before) => before.name));
@@ -5610,7 +5610,7 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null): Prom
   const page = rows.slice(0, size);
   const last = page[page.length - 1];
   return {
-    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name) })),
+    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => shownName(input.name)) })),
     nextCursor: rows.length > size && last?.startedAt ? cursorOf(last.startedAt, last.id) : null,
   };
 }
