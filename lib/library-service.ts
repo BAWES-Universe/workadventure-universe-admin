@@ -666,8 +666,6 @@ export async function updateTeamCopy(
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
   const bringBack = !!options.bringBack && takenOutByMaker(item);
   if (item.withdrawnAt && !bringBack) throw notFound();
-  // Added back by another request meanwhile: this one was a choice about a copy that was out, never an update of the one there now
-  if (options.bringBack && !bringBack) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', { itemId: item.id });
   const shelfId = bringBack ? options.shelfId : null;
   // What an item being brought back becomes beside its version, and what it must still be for this write to land
   const returning = bringBack ? { withdrawnAt: null, withdrawnById: null, makerRemovedAt: null, followsSince: options.follow ? now : null } : {};
@@ -720,9 +718,6 @@ export async function updateTeamCopy(
       // The limit as it is now, not as it was before the upload: an administrator may have lowered it in between (read on this
       // transaction's own connection, never through the pool while the Library's lock is held)
       checkVersionRoom(item.latestVersion, (await getServerLimits(tx)).artifacts.versions);
-      // Held until this write lands: a newer publish, or a change to who sees it, waits for it. Otherwise one could come in
-      // between the look below and the write, and this older version would take the place (or the last version slot) of that one
-      if (options.whilePublished || options.stillShared) await tx.$queryRaw`SELECT 1 FROM "artifacts" WHERE "id" = ${source.id} FOR SHARE`;
       if (options.whilePublished) {
         const published = await tx.artifact.findUnique({ where: { id: source.id }, select: { publishedVersion: true } });
         if (published?.publishedVersion !== row.number) throw new ArtifactError('superseded', 409, 'Another version was published meanwhile.');

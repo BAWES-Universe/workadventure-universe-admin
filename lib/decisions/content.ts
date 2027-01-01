@@ -5,6 +5,7 @@ import { artifactFiles } from '@/lib/artifact-storage';
 import { LINK_OPENER_BYTES, withoutLinkOpener } from '@/lib/page-links';
 import { blocksSharing, findInText } from '@/lib/brick-template-secrets';
 import { notHeldSql, staleSql, stillEligibleSql } from '@/lib/discover';
+import { isShowcaseWords, showcaseWords } from '@/lib/showcase-words';
 import { collectionSubject } from './collections';
 import { MAX_REF_CHARS, MAX_TEXT_CHARS } from './engine';
 import { htmlUnreadCause, markdownUnreadCause } from './page-words';
@@ -28,7 +29,8 @@ type Listing = {
   size: number | null;
   media: unknown;
 };
-type Allowed = { eligible: true; fingerprint: string; held: false } & ({ collection: Collection } | { listing: Listing });
+type Words = NonNullable<Awaited<ReturnType<typeof showcaseWords>>>;
+type Allowed = { eligible: true; fingerprint: string; held: false } & ({ collection: Collection } | { words: Words } | { listing: Listing });
 type Refused = { eligible: false; fingerprint: ''; held: boolean };
 const refused = (held = false): Refused => ({ eligible: false, fingerprint: '', held });
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -54,6 +56,18 @@ async function allowed(tx: Tx, ref: string, purpose: GatePurpose): Promise<Allow
     if (state === 'checking' || (state === 'public' && purpose === 'shadow') ||
       ((state === 'public' || state === 'needs_changes') && await hasVerdict(tx, ref, fingerprint))) {
       return { eligible: true, held: false, fingerprint, collection };
+    }
+    return refused();
+  }
+  if (isShowcaseWords(ref)) {
+    const found = await showcaseWords(tx, ref);
+    if (!found) return refused();
+    const { revision, state, title, intro } = found;
+    const fingerprint = revision + '.' + digest([id, revision, title, intro]);
+    // Words that could not be verified are asked again under a new revision (recheckShowcaseWords); until then only the answer they
+    // already have may be given again
+    if (state === 'checking' || (state === 'passed' && purpose === 'shadow') || await hasVerdict(tx, ref, fingerprint)) {
+      return { eligible: true, held: false, fingerprint, words: found };
     }
     return refused();
   }
@@ -148,6 +162,10 @@ async function evidence(tx: Tx, item: Allowed): Promise<Evidence> {
     const { title, intro, entries } = item.collection;
     return words(JSON.stringify({ title, intro, entries: entries.map(({ kind, title }) => ({ kind, title })) }));
   }
+  if ('words' in item) {
+    const { title, intro } = item.words;
+    return words(JSON.stringify({ title, intro }));
+  }
   const { template, version, title, file, size, kind, media } = item.listing;
   if (template) {
     // Only the snapshot deliberately shared as a template, never the source Brick.
@@ -173,7 +191,7 @@ export async function readSubject(tx: Tx, subjectRef: string, purpose: GatePurpo
   const deny = (held: boolean): GateLoad => ({ ok: false, reason: held ? 'not_authorized' : 'not_on_discover' });
   if (!item.eligible) return deny(item.held);
   const content = await evidence(tx, item);
-  const shelves = 'collection' in item ? [] : await tx.discoverShelf.findMany({
+  const shelves = !('listing' in item) ? [] : await tx.discoverShelf.findMany({
     where: { retiredAt: null, ...(item.listing.template ? { artifactsOnly: false } : {}) },
     select: { id: true, labelEn: true, labelAr: true },
     orderBy: [{ order: 'asc' }, { id: 'asc' }],

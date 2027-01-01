@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { isUndecidedReason, type CantVerifyReason } from '@/lib/discover-reasons';
 import { listChecking, listOnDiscover, recheckListing } from '@/lib/discover';
 import { decisionEngine, discoverGate, selfTest } from '@/lib/decisions';
+import { pendingShowcaseWords, recheckShowcaseWords } from '@/lib/showcase-words';
 import { pendingCollections, recheckCollections, type RecheckCursor } from './collections';
 import { listingFingerprint } from './content';
 import { BACKOFF_BASE_MS, GATE_TIMEOUT_MS, LEASE_MS, withDeadline, type DecisionEngine } from './engine';
@@ -122,6 +123,8 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
   let listed: { listedAt: Date; listingId: string } | undefined;
   let collections: string | undefined;
   let publicCollections: string | undefined;
+  let showcaseWords: string | undefined;
+  let recheckedWords: string | undefined;
   let rechecked: RecheckCursor | undefined;
   let failures: string | undefined;
   let retry: string | undefined;
@@ -181,6 +184,9 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
       await attempt('retry_collections', async () => {
         rechecked = await recheckCollections(PAGE, (id) => paidOut('c:' + id).then((out) => !out), rechecked);
       });
+      await attempt('retry_showcase_words', async () => {
+        recheckedWords = await recheckShowcaseWords(PAGE, (ref) => paidOut(ref).then((out) => !out), recheckedWords);
+      });
       await attempt('failure_scan', async () => { failures = await consumeFailures(failures, engine, gate); });
     }
     await attempt('checking', async () => {
@@ -193,6 +199,11 @@ export function createDecisionPass(engine: DecisionEngine = decisionEngine, gate
       const ids = await pendingCollections(PAGE, collections);
       collections = ids[PAGE - 1];
       for (const id of ids) await queue('c:' + id, false);
+    });
+    await attempt('showcase_words', async () => {
+      const refs = await pendingShowcaseWords(PAGE, showcaseWords);
+      showcaseWords = refs[PAGE - 1];
+      for (const ref of refs) await queue(ref, false);
     });
     if (shadow) {
       await attempt('watch_listings', async () => {

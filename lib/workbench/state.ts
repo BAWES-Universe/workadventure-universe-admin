@@ -17,12 +17,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 
 type SettingsDb = Pick<typeof prisma, 'appSetting'>;
 
-/** The same, but a read that fails throws: for a page that would otherwise say "Not set" about a saved limit. */
-export async function getCodeJobLimitsStrict(db: SettingsDb = prisma): Promise<CodeJobLimits> {
-  const row = await db.appSetting.findUnique({ where: { key: LIMITS_KEY } });
-  return readCodeJobLimits(row?.value);
-}
-
 /** The Limits as saved. A read that fails reads as empty (so nothing starts): never a reason to run. */
 export async function getCodeJobLimits(db: SettingsDb = prisma): Promise<CodeJobLimits> {
   try {
@@ -92,14 +86,10 @@ export async function pauseCodeJobs(reason: string, userId: string | null = null
 }
 
 /** A super admin turns code jobs back on after looking at why they stopped. */
-export async function resumeCodeJobs(userId: string, only?: CodeJobPause): Promise<CodeJobPause> {
+export async function resumeCodeJobs(userId: string): Promise<CodeJobPause> {
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${STATE_LOCK}))`;
-    if (only) {
-      const current = await readCodeJobPause(tx);
-      if (!current.paused || current.reason !== only.reason || current.at !== only.at) return current;
-    }
-    const value = { paused: false, resumedAt: new Date().toISOString() } as Prisma.InputJsonValue;
+    const value = { paused: false } as Prisma.InputJsonValue;
     await tx.appSetting.upsert({ where: { key: STATE_KEY }, create: { key: STATE_KEY, value, updatedById: userId }, update: { value, updatedById: userId } });
     return { paused: false, reason: null, at: null };
   });

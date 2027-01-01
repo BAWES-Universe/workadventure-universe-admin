@@ -52,7 +52,7 @@ export type ItemRef = { kind: 'artifact'; id: string } | { kind: 'brick_template
 export const LISTING_STATES = ['checking', 'on_discover', 'needs_changes', 'cant_verify', 'off'] as const;
 export type ListingState = (typeof LISTING_STATES)[number];
 
-const SCOPES_OPEN_BY_LINK = ['link', 'public'];
+export const SCOPES_OPEN_BY_LINK = ['link', 'public'];
 
 const itemWhere = (ref: ItemRef): Prisma.DiscoverItemWhereUniqueInput => (ref.kind === 'artifact' ? { artifactId: ref.id } : { brickTemplateId: ref.id });
 
@@ -1146,9 +1146,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         assertShelfFits(asked, ref.kind);
         if (asked.retiredAt) autoShelf = null;
       }
-      // A later answer that keeps it listed (another shelf, say) keeps the time it went on Discover
-      const listedAt = listing.state === 'on_discover' ? listing.listedAt ?? now : now;
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt } });
+      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
       if (outcome.shelfId !== undefined) {
         const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);

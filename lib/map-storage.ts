@@ -97,6 +97,23 @@ function answeredByMapStorage(response: Response) {
   return !!response.headers.get('x-powered-by')?.includes('Express');
 }
 
+/**
+ * Whether map storage keeps what people are building through a map switch (game release 0.5.9, game #2432). Before it,
+ * a switch could drop the edits not yet written. Asked without writing anything: a `_wamCheck` read with a wrong key is
+ * turned away (401) by a storage that has it, and answered like any other read by one that has not. The same read with
+ * no key must get through, so that a door in front of the storage is not taken for it.
+ */
+export async function storageKeepsEdits(publicMapStorageUrl: string): Promise<boolean> {
+  const url = `${publicMapStorageUrl.replace(/\/$/, '')}/orbit/nothing-here.wam?_wamCheck=1`;
+  const status = async (headers?: HeadersInit) =>
+    (await fetch(url, { headers, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5_000) })).status;
+  try {
+    return (await status()) !== 401 && (await status({ Authorization: 'Bearer not-a-key' })) === 401;
+  } catch {
+    return false;
+  }
+}
+
 /** A direct 404 from map-storage is the only negative answer. Any other failure is indeterminate. */
 export async function checkWamExistsDirect(
   publicMapStorageUrl: string,
@@ -337,7 +354,7 @@ export async function createWamFile(
     await db.$transaction(async tx => {
       // Include the row lock wait and reserve the final second for the database commit.
       const deadline = Date.now() + 9_000;
-      const current = await tx.room.update({ ...link, select: { mapUrl: true, isPublic: true } });
+      const current = await tx.room.update({ ...link, select: { mapUrl: true, isPublic: true, isPlace: true } });
       isPublic = current.isPublic;
       if (!await lockRoomParents(tx, room.worldId, universe, world)) throw new WamAddressChanged();
       // A move that was interrupted may have left the room's own map aside. It comes back instead of a new one.
@@ -363,7 +380,8 @@ export async function createWamFile(
         }
         confirmed = true;
       } else if (current.mapUrl) {
-        await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline);
+        const areas = current.isPlace ? (await import('./place-door')).placeAreas(current.mapUrl) : [];
+        await putNewWam(publicMapStorageUrl, wamPath, current.mapUrl, apiToken, playUrl, deadline, areas);
         confirmed = true; // Created or already present (412).
       }
     }, { timeout: 10_000 });
@@ -386,13 +404,14 @@ async function putNewWam(
   externalMapUrl: string,
   apiToken: string,
   playUrl: string,
-  deadline: number
+  deadline: number,
+  areas: unknown[] = []
 ): Promise<void> {
   const wamFile: WAMFileFormat = {
     version: "2.0.0",
     mapUrl: externalMapUrl, // Points to external TMJ (e.g., GitHub Pages)
     entities: {},
-    areas: [],
+    areas,
     entityCollections: [
       {
         url: `${playUrl}/collections/FurnitureCollection.json`,

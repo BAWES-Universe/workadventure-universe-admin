@@ -1,3 +1,4 @@
+import { makeYourPlace, placeTags } from '@/lib/your-place';
 import { NextRequest, NextResponse } from 'next/server';
 import * as Sentry from '@sentry/nextjs';
 import { requireAuth, getClientIp } from '@/lib/auth';
@@ -14,6 +15,7 @@ import { companionWearableHere, wearableHere } from '@/lib/woka-wearable';
 import { canSeeRoom } from '@/lib/room-visibility';
 import { unverifiedGuestId } from '@/lib/player-id';
 import { isSuperAdmin } from '@/lib/super-admin';
+import { findTryMap, parseTryRoom, tryTag } from '@/lib/try-map';
 import { bansCoveringWorld } from '@/lib/moderation';
 import { permissionsForWorld, permissionsFromTags } from '@/lib/roles';
 import { has, toWire } from '@/lib/permissions';
@@ -104,7 +106,7 @@ export async function GET(request: NextRequest) {
       
       // Only create/find User records for authenticated users
       // But also try to find existing user by identifier even if not authenticated in this request
-      let user: { id: string; name: string | null; email: string | null; uuid: string; matrixChatId: string | null; isGuest: boolean; companionTextureId: string | null } | null = null;
+      let user: { id: string; name: string | null; email: string | null; uuid: string; matrixChatId: string | null; isGuest: boolean; companionTextureId: string | null; placeDue?: boolean } | null = null;
       let membership = null;
       let avatar = null;
       
@@ -133,6 +135,7 @@ export async function GET(request: NextRequest) {
               name: userName,
               lastIpAddress: ipAddress || null,
               isGuest: false,
+              placeDue: !isBotIdentifier(finalUuid),
             },
           });
           // Update userName and userEmail from created user record (prefer user record)
@@ -148,10 +151,13 @@ export async function GET(request: NextRequest) {
             lastIpAddress?: string | null;
             isGuest?: boolean;
             uuid?: string;
+            placeDue?: boolean;
           } = {};
           
           if (user.isGuest) {
             updateData.isGuest = false; // User is now authenticated
+            // A guest who signs up is a new account too.
+            if (!isBotIdentifier(finalUuid)) updateData.placeDue = true;
           }
           
           if (userEmail && !user.email) {
@@ -180,6 +186,7 @@ export async function GET(request: NextRequest) {
             userEmail = user.email || userEmail;
           }
         }
+        if (user?.placeDue) await makeYourPlace(user);
       } else if (user) {
         // User exists but not authenticated in this request - update name/email from user record
         userName = user.name || userName;
@@ -277,12 +284,22 @@ export async function GET(request: NextRequest) {
         return NextResponse.json(error, { status: 404 });
       }
       
-      const roomData = await prisma.room.findFirst({
+      let roomData: { id: string; isPublic: boolean; isPlace?: boolean } | null = await prisma.room.findFirst({
         where: {
           slug: room,
           worldId: worldData.id,
         },
       });
+      // "Walk through it first": no room is behind the address. Only the person it was made for gets in, and it is
+      // then a members-only room of this world that is nowhere written down.
+      let walkingThrough = false;
+      const tried = !roomData ? parseTryRoom(room) : null;
+      if (tried && user && isAuthenticated && !unverifiedAccount && tried.who === tryTag(tried.from, tried.mapId, user.id)) {
+        if (await findTryMap(tried.mapId, tried.from, isSuperAdmin(user.email))) {
+          roomData = { id: `walk-through:${room}`, isPublic: false };
+          walkingThrough = true;
+        }
+      }
       
       if (!roomData) {
         const error: ErrorApiData = {
@@ -572,7 +589,7 @@ export async function GET(request: NextRequest) {
       const actualIsGuestForAnalytics = !account || (account.isGuest && membershipTags.length === 0);
       
       // Bots join rooms through this same check. Their joins are reconnects, not visits, so they aren't recorded.
-      if (recordVisit && !isBotIdentifier(finalUuid)) {
+      if (recordVisit && !isBotIdentifier(finalUuid) && !walkingThrough) {
         await prisma.roomAccess.create({
           data: {
             userUuid: visitorUuid,
@@ -640,7 +657,11 @@ export async function GET(request: NextRequest) {
         // Only for somebody signed in whose token we verified: an identifier somebody only presents (a guest's, or an
         // account's they never proved) gets no id (#408).
         ...(verifiedUserId ? { userId: verifiedUserId } : {}),
-        tags: verifiedTags,
+        // The game shows the "this is your place" card to the person it was made for, and to nobody else.
+        tags:
+          roomData.isPlace && verifiedUserId && worldData.universe.ownerId === verifiedUserId
+            ? [...verifiedTags, ...placeTags(canSeeRoom({ isPublic: roomData.isPublic, world: worldData }, null, new Set()))]
+            : verifiedTags,
         visitCardUrl: visitCardUrl,
         isCharacterTexturesValid: isTexturesValid,
         characterTextures: finalTextures,

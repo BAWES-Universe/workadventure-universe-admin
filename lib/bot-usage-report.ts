@@ -32,8 +32,6 @@ type Group = {
   provider_id: string;
   key_owner_id: string | null;
   replies: number;
-  checks: number;
-  unpriced_checks: number;
   tokens: number;
   cost_micros: number | null;
   estimate_micros: number | null;
@@ -57,7 +55,7 @@ const addTo = (split: Split, channel: string | null, n: number) => {
  * look at an image. The tabs that hide a bot's chats say this number and point to Usage.
  */
 export function repliesSoFar(botId: string): Promise<number> {
-  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false, midReplyCheck: false, providerId: { not: null } } });
+  return prisma.botsAiUsage.count({ where: { botId, error: false, imageRead: false, providerId: { not: null } } });
 }
 
 export function readTimeZone(value: string | null): string {
@@ -100,16 +98,14 @@ export async function botUsageReport(
              "channel", "talked_person_id" AS person_id, "talked_guest" AS guest,
              CASE WHEN "talked_guest" THEN "talked_user_id" END AS guest_id,
              "provider_id", "key_owner_id",
-             (count(*) FILTER (WHERE "error" = false AND "mid_reply_check" = false))::int AS replies,
-             (count(*) FILTER (WHERE "error" = false AND "mid_reply_check" = true))::int AS checks,
-             (count(*) FILTER (WHERE "error" = false AND "mid_reply_check" = true AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join([...PRICED, 'estimated'])}))))::int AS unpriced_checks,
+             (count(*) FILTER (WHERE "error" = false))::int AS replies,
              coalesce(sum("tokens_used") FILTER (WHERE "error" = false OR "key_owner_id" IS NOT NULL), 0)::float8 AS tokens,
              sum("cost_micros") FILTER (WHERE "cost_basis" IN (${Prisma.join(PRICED)}))::float8 AS cost_micros,
              sum("cost_micros") FILTER (WHERE "cost_basis" = 'estimated')::float8 AS estimate_micros,
-             (count(*) FILTER (WHERE "error" = false AND "mid_reply_check" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join([...PRICED, 'estimated'])}))))::int AS unpriced,
+             (count(*) FILTER (WHERE "error" = false AND ("cost_basis" IS NULL OR "cost_basis" NOT IN (${Prisma.join([...PRICED, 'estimated'])}))))::int AS unpriced,
              (count(*) FILTER (WHERE ${counted} AND "cost_basis" IN (${Prisma.join(PRICED)})))::int AS priced,
              min("timestamp") FILTER (WHERE ${counted}) AS first_at, max("timestamp") FILTER (WHERE ${counted}) AS last_at,
-             max("timestamp") FILTER (WHERE "error" = false AND "mid_reply_check" = false) AS last_reply_at
+             max("timestamp") FILTER (WHERE "error" = false) AS last_reply_at
         FROM "bots_ai_usage"
        WHERE "bot_id" = ${bot.id} AND "image_read" = false AND "provider_id" IS NOT NULL AND "timestamp" >= ${roughSince}
          AND to_char(("timestamp" AT TIME ZONE 'UTC') AT TIME ZONE ${timeZone}, 'YYYY-MM-DD') >= ${first}
@@ -134,7 +130,7 @@ export async function botUsageReport(
   const guests = { ...emptySplit(), replies: 0 };
   const guestIds = new Set<string>();
   const people = new Map<string, Split & { replies: number; lastAt: Date }>();
-  const ranOn = new Map<string, { kind: 'own-key' | 'universe-ai'; providerId: string | null; replies: number; tokens: number; costMicros: number; estimateMicros: number; unpricedReplies: number; unpricedChecks: number; pricedCalls: number; firstAt: Date; lastAt: Date }>();
+  const ranOn = new Map<string, { kind: 'own-key' | 'universe-ai'; providerId: string | null; replies: number; tokens: number; costMicros: number; estimateMicros: number; unpricedReplies: number; pricedCalls: number; firstAt: Date; lastAt: Date }>();
   let replies = 0;
   let tokens = 0;
 
@@ -142,8 +138,7 @@ export async function botUsageReport(
     const split = perDay.get(g.day);
     if (!split) continue;
     // A failed reply is nobody's reply. What its finished calls used and cost is still shown where a person's own key paid for them
-    // A check of a message sent mid-reply is no reply, but what it used is kept even where no reply finished
-    if (!g.replies && !g.checks && !(g.key_owner_id && (g.tokens > 0 || (g.cost_micros ?? 0) > 0 || (g.estimate_micros ?? 0) > 0))) continue;
+    if (!g.replies && !(g.key_owner_id && (g.tokens > 0 || (g.cost_micros ?? 0) > 0 || (g.estimate_micros ?? 0) > 0))) continue;
     addTo(split, g.channel, g.replies);
     addTo(channels, g.channel, g.replies);
     replies += g.replies;
@@ -166,14 +161,13 @@ export async function botUsageReport(
     const line = ranOn.get(key) ?? {
       kind: g.key_owner_id ? ('own-key' as const) : ('universe-ai' as const),
       providerId: g.key_owner_id ? g.provider_id : null,
-      replies: 0, tokens: 0, costMicros: 0, estimateMicros: 0, unpricedReplies: 0, unpricedChecks: 0, pricedCalls: 0, firstAt: g.first_at, lastAt: g.last_at,
+      replies: 0, tokens: 0, costMicros: 0, estimateMicros: 0, unpricedReplies: 0, pricedCalls: 0, firstAt: g.first_at, lastAt: g.last_at,
     };
     line.replies += g.replies;
     line.tokens += g.tokens;
     line.costMicros += g.cost_micros ?? 0;
     line.estimateMicros += g.estimate_micros ?? 0;
     line.unpricedReplies += g.unpriced;
-    line.unpricedChecks += g.unpriced_checks;
     line.pricedCalls += g.priced;
     if (g.first_at < line.firstAt) line.firstAt = g.first_at;
     if (g.last_at > line.lastAt) line.lastAt = g.last_at;
@@ -234,8 +228,6 @@ export async function botUsageReport(
           // What stopped replies on it are estimated to have cost, never part of the figure above
           estimateMicros: line.kind === 'own-key' ? line.estimateMicros : 0,
           unpricedReplies: line.kind === 'own-key' ? line.unpricedReplies : 0,
-          // Message checks with no price: the cost above leaves them out too
-          unpricedChecks: line.kind === 'own-key' ? line.unpricedChecks : 0,
           firstAt: line.firstAt.toISOString(),
           lastAt: line.lastAt.toISOString(),
         };

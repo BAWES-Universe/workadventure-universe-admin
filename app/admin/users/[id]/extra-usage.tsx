@@ -4,7 +4,6 @@
 // nothing is switched on per person (Khalid, 11 Nov). Amounts are multiples of the usual on purpose. A gift is never owed; "I'll bill
 // for it" only records what was agreed outside Universe, and the person sees one plain line and nothing about billing.
 
-import { useAdminLanguage } from '../../use-admin-language';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Info, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -24,7 +23,7 @@ type Billing = 'gift' | 'to_bill';
 const AMOUNTS: { value: Amount; label: string; meaning: string }[] = [
   { value: 'double', label: 'Double', meaning: 'Twice the usual, for chat, voice and computer time.' },
   { value: 'five', label: '5 times', meaning: 'Five times the usual, for chat, voice and computer time.' },
-  { value: 'none', label: 'No limit', meaning: 'Never held back. It still shows on the Budget page.' },
+  { value: 'none', label: 'No limit', meaning: 'Never held back. It still shows on the Costs page.' },
 ];
 
 const amountOf = (usage: { multiplier: number | null; noLimit: boolean }): Amount => (usage.noLimit ? 'none' : usage.multiplier === 2 ? 'double' : 'five');
@@ -33,7 +32,6 @@ const dateInput = (date: Date) => `${date.getFullYear()}-${String(date.getMonth(
 const gb = (bytes: number) => (bytes <= 0 ? null : `${(bytes / 1_000_000_000).toFixed(1)} GB kept`);
 
 export function ExtraUsage({ userId, name, woka }: { userId: string; name: string; woka?: string[] }) {
-  const { ar } = useAdminLanguage();
   const { addToast } = useToast();
   // Instant Apps is paid with credit, not extra usage, so an ask for it is answered with a gift to this person
   const [giving, setGiving] = useState(false);
@@ -45,7 +43,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
   const [amount, setAmount] = useState<Amount>('five');
   const [until, setUntil] = useState<Until>('30');
   const [date, setDate] = useState(() => dateInput(inDays(30)));
-  // A gift is never owed. "I'll bill for it" only marks it on the Budget page: nothing in Universe takes money, and the person sees no bill.
+  // A gift is never owed. "I'll bill for it" only marks it on the Costs page: nothing in Universe takes money, and the person sees no bill.
   const [bill, setBill] = useState<Billing>('gift');
   const [note, setNote] = useState('');
   // One key per thing the admin asked for: a double tap, or a second try after an answer that never came back, gives the extra
@@ -272,7 +270,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
               </h3>
               <div role="radiogroup" aria-labelledby="extra-amount" className="grid gap-2">
                 {AMOUNTS.map((option) => (
-                  <PickCard key={option.value} role="radio" picked={amount === option.value} onClick={() => setAmount(option.value)} indicator={<Radio checked={amount === option.value} />} title={option.label} description={ar && option.value === 'none' ? 'لا يتوقف الاستخدام، ويظل ظاهرًا في صفحة الميزانية.' : option.meaning} />
+                  <PickCard key={option.value} role="radio" picked={amount === option.value} onClick={() => setAmount(option.value)} indicator={<Radio checked={amount === option.value} />} title={option.label} description={option.meaning} />
                 ))}
               </div>
             </div>
@@ -311,7 +309,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
                 />
                 {bill === 'to_bill' && <Input className="h-11" aria-label="Note for the bill" placeholder="What was agreed, if you like" maxLength={1000} value={note} onChange={(event) => setNote(event.target.value)} />}
                 <p className="text-sm text-muted-foreground">
-                  {ar ? (bill === 'gift' ? 'لا يلزم سداد قيمة الهدية.' : 'لن يُحصّل شيء هنا. تبقى علامة «بانتظار الفوترة» على صفحة الميزانية حتى تضع علامة «تمت الفوترة».') : bill === 'gift' ? 'A gift is never owed.' : 'Nothing is charged here. It stays marked “To bill” on the Budget page until you mark it billed.'}
+                  {bill === 'gift' ? 'A gift is never owed.' : 'Nothing is charged here. It stays marked “To bill” on the Costs page until you mark it billed.'}
                 </p>
               </div>
             )}
@@ -319,7 +317,7 @@ export function ExtraUsage({ userId, name, woka }: { userId: string; name: strin
             <p className="flex items-start gap-2 rounded-xl bg-foreground/[.04] px-3.5 py-2.5 text-sm">
               <Info size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-muted-foreground" />
               <span>
-                {ar ? `يظهر لـ${name} سطر واحد في صفحة الاستخدام: «لديك استخدام إضافي حتى ${endsOn ?? 'ذلك الحين'}.» لا تظهر معلومات الفوترة في Universe. يُدرج الاستخدام في صفحة الميزانية مع التواريخ.` : <>{name} sees one line on their Usage page: “You have extra usage until {endsOn ?? 'then'}.” Nothing about billing shows in Universe. It is listed on the Budget page with the dates.</>}
+                {name} sees one line on their Usage page: “You have extra usage until {endsOn ?? 'then'}.” Nothing about billing shows in Universe. It is listed on the Costs page with the dates.
               </span>
             </p>
 

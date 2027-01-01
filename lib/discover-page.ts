@@ -1,7 +1,7 @@
 import { discoverPage } from './discover-browse';
 import { publicCollection, withFaces } from './discover-collections';
 import { createHash } from 'node:crypto';
-import { brickCalled } from './artifact-labels';
+import { collectionForAnyone, readShowcase } from './showcase';
 import { publicMaker } from './discover-makers';
 import { GalleryError, noStore } from './discover-gallery';
 import { getPlayOrigin, ownOrigin } from './origin-policy';
@@ -14,19 +14,25 @@ const headings = {
     collectionBy: 'Collection by {name}', collection: 'Collection', team: 'Collection by the Universe team',
     failed: 'Something went wrong on our side', retry: 'The page didn’t load this time. Try again in a moment.', again: 'Try again',
     withBrick: '{person} with {brick}', pinned: 'Pinned', work: 'Work', collections: 'Collections', brick_template: 'Brick template',
-    app: 'App', page: 'Page', markdown: 'Doc', svg: 'Picture' },
+    app: 'App', page: 'Page', markdown: 'Doc', svg: 'Picture',
+    goneShowcase: 'This Showcase isn’t available', goneShowcaseWhy: 'The link may be old, or the Showcase was closed.',
+    showcaseOf: '{name} Showcase', offer: 'Offer your work', everything: 'Everything' },
   ar: { goneCollection: 'هذه المجموعة غير متاحة', goneMaker: 'صفحة الصانع هذه غير متاحة',
     goneWhy: 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', explore: 'تصفّح «اكتشف»', now: 'الآن في «اكتشف»',
     collectionBy: 'مجموعة من {name}', collection: 'مجموعة', team: 'مجموعة من فريق Universe',
     failed: 'حدث خطأ من جهتنا', retry: 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', again: 'حاول مجددًا',
     withBrick: '{person} مع {brick}', pinned: 'مثبّت', work: 'الأعمال', collections: 'المجموعات', brick_template: 'قالب بريك',
-    app: 'تطبيق', page: 'صفحة', markdown: 'مستند', svg: 'صورة' },
+    app: 'تطبيق', page: 'صفحة', markdown: 'مستند', svg: 'صورة',
+    goneShowcase: 'هذا المعرض غير متاح', goneShowcaseWhy: 'قد يكون الرابط قديمًا، أو أن المعرض أُغلق.',
+    showcaseOf: 'معرض {name}', offer: 'اعرض عملك', everything: 'كل الأعمال' },
 };
 const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 
 const styles = `
 *{box-sizing:border-box}body{margin:0;background:#0c0b18;color:#faf9ff;font:1rem/1.5 system-ui,sans-serif}
+.offer{display:inline-flex;align-items:center;justify-content:center;min-height:48px;margin-top:1rem;padding:0 1.5rem;border-radius:999px;background:linear-gradient(135deg,#8629fc,#4156f6);font-weight:650}
+.offer:hover,.offer:focus-visible{color:#fff;text-decoration:none;filter:brightness(1.1)}
 main{max-width:65rem;margin:auto;padding:clamp(1rem,5vw,3rem);overflow-wrap:anywhere}
 header{display:flex;align-items:center;gap:1rem}h1,h2,p{margin:0}h2{font-size:1.25rem;margin-block:1.6rem .75rem}
 .avatar{position:relative;flex:none;width:4rem;height:4rem;border-radius:1rem;overflow:hidden;background:#222034}
@@ -43,9 +49,8 @@ type Words = typeof headings.en;
 /** The one credit: the person with the Brick that made it, or whichever of the two may be named. A template is credited to its maker alone. */
 function creditLine(w: Words, kind: string, makerName: string | null, brickName: string | null) {
   if (kind === 'brick_template') return makerName;
-  const brick = brickName && brickCalled(brickName);
-  if (makerName && brick) return w.withBrick.replace('{person}', () => makerName).replace('{brick}', () => brick);
-  return makerName ?? brick;
+  if (makerName && brickName) return w.withBrick.replace('{person}', () => makerName).replace('{brick}', () => brickName);
+  return makerName ?? brickName;
 }
 
 function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null, src?:string|null) {
@@ -63,12 +68,59 @@ function grid(w: Words, items: Items) {
     creditLine(w, item.kind, item.makerName, item.brickName), item.pictures?.card)).join('')}</section>`;
 }
 
-async function content(w: Words, page: { handle: string } | { id: string }) {
+/** A new address for a link preview whenever one of its four pictures changes, so chat apps fetch it again. */
+export function coverVersion(entries: Items) {
+  return createHash('sha256').update(JSON.stringify(entries.slice(0, 4).map(e => [e.subjectId, e.version, e.pictures?.card]))).digest('hex').slice(0, 16);
+}
+
+export type ShowcaseAddress = { showcase: string; collectionId?: string };
+
+/** A universe's Showcase, or one of its collections, as anyone with the link sees it. */
+export async function publicShowcase({ showcase, collectionId }: ShowcaseAddress) {
+  const view = await readShowcase(showcase, { person: { signedIn: false }, inChat: false });
+  if (!view && collectionId) {
+    // A private universe's "Anyone" collection stands alone: nothing about the universe, its name included
+    const alone = await collectionForAnyone(showcase, collectionId);
+    if (alone) return { view: undefined, collection: { id: collectionId, ...alone }, items: alone.items };
+  }
+  if (!view?.open) throw new GalleryError('not_found', 404);
+  if (!collectionId) return { view, collection: undefined, items: view.entries };
+  const collection = view.collections.find(one => one.id === collectionId);
+  if (!collection) throw new GalleryError('not_found', 404);
+  const byId = new Map(view.entries.map(item => [item.entryId, item]));
+  return { view, collection, items: collection.entryIds.flatMap(entryId => byId.get(entryId) ?? []) };
+}
+
+async function showcaseContent(w: Words, page: ShowcaseAddress) {
+  const { view, collection, items } = await publicShowcase(page);
+  const name = view ? w.showcaseOf.replace('{name}', () => view.universeName) : '';
+  const title = collection ? collection.title : name;
+  const intro = collection ? collection.intro : view!.intro;
+  const base = `/showcase/${encodeURIComponent(page.showcase)}`;
+  // Offering happens in Universe, signed in: the game reads this part of its address once it has loaded. A private universe takes
+  // offers from its members, inside it
+  const offer = `${getPlayOrigin()}/#discover=1&showcase=${encodeURIComponent(page.showcase)}${collection ? `&collection=${encodeURIComponent(collection.id)}` : ''}`;
+  const rows = collection || !view ? '' : view.collections.map(c => `<a class="collection" href="${base}/${encodeURIComponent(c.id)}">
+    <strong dir="auto">${escape(c.title)}</strong><small dir="auto">${escape(c.intro)}</small></a>`).join('');
+  const head = `${collection && view ? `<p><a href="${base}" dir="auto">${escape(name)}</a></p>` : ''}<h1 dir="auto">${escape(title)}</h1><p dir="auto">${escape(intro)}</p>
+    ${view ? `<a class="offer" href="${escape(offer)}">${w.offer}</a>` : ''}`;
+  const list = items.length ? `<h2>${collection ? w.work : w.everything}</h2>${grid(w, items)}` : '';
+  return {
+    title,
+    preview: items.length ? { by: name || w.collection, path: `${base}${collection ? `/${encodeURIComponent(collection.id)}` : ''}/cover.jpg?v=${coverVersion(items)}` } : undefined,
+    html: head + (rows ? `<h2>${w.collections}</h2><section>${rows}</section>` : '') + list,
+  };
+}
+
+type Page = { handle: string } | { id: string } | ShowcaseAddress;
+
+async function content(w: Words, page: Page) {
+  if ('showcase' in page) return showcaseContent(w, page);
   if ('id' in page) {
     const collection = await publicCollection(page.id);
     const owner = collection.ownerName;
     const by = collection.curated ? w.team : owner ? w.collectionBy.replace('{name}', () => owner) : w.collection;
-    return { title: collection.title, preview: collection.entries.length ? { by, path: `/collections/${encodeURIComponent(page.id)}/cover.jpg?v=${createHash("sha256").update(JSON.stringify(collection.entries.slice(0,4).map(e=>[e.subjectId,e.version,e.pictures?.card]))).digest("hex").slice(0,16)}` } : undefined, html: `<h1 dir="auto">${escape(collection.title)}</h1><p dir="auto">${escape(collection.intro)}</p>
+    return { title: collection.title, preview: collection.entries.length ? { by, path: `/collections/${encodeURIComponent(page.id)}/cover.jpg?v=${coverVersion(collection.entries)}` } : undefined, html: `<h1 dir="auto">${escape(collection.title)}</h1><p dir="auto">${escape(collection.intro)}</p>
       <h2>${w.work}</h2>${grid(w, collection.entries)}` };
   }
   const maker = await publicMaker(page.handle);
@@ -144,7 +196,7 @@ function linkPreview(title: string, by: string, picture: string) {
   return tags.map(([name, value]) => `<meta property="${name}" content="${escape(value)}">`).join('') + '<meta name="twitter:card" content="summary_large_image">';
 }
 
-export async function galleryPage(request: Request, page: { handle: string } | { id: string }) {
+export async function galleryPage(request: Request, page: Page) {
   const lang = /^ar\b/i.test(request.headers.get('accept-language') || '') ? 'ar' : 'en';
   let status = 200;
   const words = headings[lang];
@@ -157,10 +209,11 @@ export async function galleryPage(request: Request, page: { handle: string } | {
       body = { title: words.failed, styles: emptyStyles, html: `${logo}<div class="middle tall">${broken}<h1>${words.failed}</h1><p>${words.retry}</p><a class="button" href="">${words.again}</a></div>` };
     } else {
       // Gone, private and deleted are one page: it never says which, so a private collection stays private
-      const title = 'id' in page ? words.goneCollection : words.goneMaker;
+      const title = 'showcase' in page ? words.goneShowcase : 'id' in page ? words.goneCollection : words.goneMaker;
+      const why = 'showcase' in page ? words.goneShowcaseWhy : words.goneWhy;
       // Universe opens on Discover: the game reads this part of its address once it has loaded
       const universe = `${getPlayOrigin()}/#discover=1`;
-      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${words.goneWhy}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
+      body = { title, styles: emptyStyles, html: `${logo}<div class="middle">${lost}<h1>${title}</h1><p>${why}</p><a class="button" href="${escape(universe)}">${words.explore}</a></div>${await onDiscoverNow(words, universe)}` };
     }
   }
   return new Response(`<!doctype html><html lang="${lang}" dir="${lang === 'ar' ? 'rtl' : 'ltr'}"><head>
