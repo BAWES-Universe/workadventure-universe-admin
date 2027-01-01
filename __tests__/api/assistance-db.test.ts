@@ -32,7 +32,9 @@ run('request assistance', () => {
     await prisma.meterRequest.deleteMany();
     await prisma.meterGrant.deleteMany({ where: { personId: { in: [omar, lina] } } });
     await prisma.limitStop.deleteMany();
+    await prisma.appSetting.deleteMany({ where: { key: 'meter' } });
   };
+  const appLimits = (all: number, each: number) => prisma.appSetting.upsert({ where: { key: 'meter' }, create: { key: 'meter', value: { appUseCeilingMicros: all, appUseMemberCeilingMicros: each } }, update: { value: { appUseCeilingMicros: all, appUseMemberCeilingMicros: each } } });
   const told = () => prisma.brickTelling.findMany({ orderBy: { createdAt: 'asc' } });
   const call = (body: unknown) => assistPost(new NextRequest('http://localhost:3333/api/me/usage/request-assistance', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
 
@@ -48,6 +50,7 @@ run('request assistance', () => {
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     session.mockResolvedValue({ id: omar, email: `${omar}@example.test` });
     await clear();
+    await appLimits(1_000_000, 1_000);
   });
   afterAll(async () => {
     process.env = environment;
@@ -67,6 +70,15 @@ run('request assistance', () => {
     expect(await prisma.assistanceRequest.findMany()).toEqual([expect.objectContaining({ about: 'apps', ref: '2026-12', title: 'App use for December is used up', line: 'Scout can’t use Gmail until 1 January', botId: brick })]);
     // Nothing is said to anyone by the asking itself
     expect(await told()).toEqual([]);
+  });
+
+  it.each([
+    ['one person', 1_000_000, 0],
+    ['everyone', 0, 1_000],
+  ])('says App use is off, with no day it is back, when the Limit for %s is nothing', async (_who, all, each) => {
+    await appLimits(all, each);
+    await ask();
+    expect(await prisma.assistanceRequest.findMany()).toEqual([expect.objectContaining({ title: 'Apps that Universe pays for are off right now', line: 'Scout can’t use Gmail' })]);
   });
 
   it('lands on the People page beside the asks for more, longest waiting first', async () => {
@@ -179,6 +191,24 @@ run('request assistance', () => {
     it('promises no day for Instant Apps credit', async () => {
       expect(await said('apps')).toMatchObject({ text: 'No extra this time. You can still chat with me.', card: null });
     });
+
+    it('says nothing about Apps to an ask for more Drive space', async () => {
+      expect(await said('storage')).toMatchObject({ text: 'No extra this time. You can still chat with me.', card: null });
+    });
+
+    it('says nothing about Apps to an ask for more replies for goals and tasks', async () => {
+      expect(await said('tasks')).toMatchObject({ text: 'No extra this time. You can still chat with me.', card: null });
+    });
+  });
+
+  it.each([
+    ['storage', 'Wrote back · Drive space'],
+    ['tasks', 'Wrote back · Goals and tasks'],
+  ])('"Message" about a %s ask is named for what it is when they reply', async (what, words) => {
+    const row = await prisma.meterRequest.create({ data: { personId: omar, what } });
+    expect(await messageAboutAsk(omar, row.id, 'How much do you need?', admin, now)).toBe(true);
+    await writeBack(omar, (await prisma.assistanceRequest.findFirstOrThrow()).id, 'A little more.', later(1_000));
+    expect((await personDetail(omar, admin, later(2_000)))?.help.map((help) => help.words)).toEqual([words]);
   });
 
   it('"Message" writes to them about an ask for more, which stays waiting', async () => {

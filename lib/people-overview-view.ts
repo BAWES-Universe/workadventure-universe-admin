@@ -59,9 +59,9 @@ export interface PersonDetail {
   windowHours: number;
 }
 
-const HELP_ABOUT: Record<string, string> = { apps: 'App use', replies: 'AI replies', computer: 'Computer time', instant: 'Instant Apps', bill: 'A bill' };
+const HELP_ABOUT: Record<string, string> = { apps: 'App use', replies: 'AI replies', computer: 'Computer time', instant: 'Instant Apps', bill: 'A bill', storage: 'Drive space', tasks: 'Goals and tasks' };
 
-const HELP_ABOUT_AR: Record<string, string> = { apps: 'استخدام التطبيقات', replies: 'ردود الذكاء الاصطناعي', computer: 'وقت الكمبيوتر', instant: 'التطبيقات الفورية', bill: 'فاتورة' };
+const HELP_ABOUT_AR: Record<string, string> = { apps: 'استخدام التطبيقات', replies: 'ردود الذكاء الاصطناعي', computer: 'وقت الكمبيوتر', instant: 'التطبيقات الفورية', bill: 'فاتورة', storage: 'مساحة في Drive', tasks: 'الأهداف والمهام' };
 
 /** The row's words: what a request is about, naming the App when known. One the team began says they wrote back. */
 export const helpWords = (about: string, app: string | null, ref: string, ar = false): string =>

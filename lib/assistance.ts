@@ -2,6 +2,8 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { monthOf } from '@/lib/meter-values';
 import { tellPerson, type TellButton } from '@/lib/brick-tell';
+import { appUseIsOff } from '@/lib/app-use-cap';
+import type { AskedFor } from '@/lib/meter-requests';
 
 /**
  * "Request assistance": one tap sends the team what stopped, never a chat. It waits on the People page beside the asks for more; an
@@ -11,6 +13,11 @@ import { tellPerson, type TellButton } from '@/lib/brick-tell';
 
 export const ABOUT = ['apps', 'replies', 'computer', 'instant', 'bill'] as const;
 export type About = (typeof ABOUT)[number];
+
+/** What a conversation can be about: also the asks for more that have no "Request assistance" of their own. */
+export type Subject = About | 'storage' | 'tasks';
+
+const ASK_SUBJECT: Record<AskedFor, Subject> = { replies: 'replies', apps: 'instant', computer: 'computer', storage: 'storage', tasks: 'tasks' };
 
 /** The longest message either side writes: with the heading above an answer it still fits in one chat message. */
 export const MESSAGE_MOST = 900;
@@ -65,6 +72,10 @@ async function whatStopped(personId: string, input: AskInput, brick: string | un
   const back = dayAndMonth(month.end);
   switch (input.about) {
     case 'apps': {
+      // Off by a Limit of nothing: nothing was used up, and next month brings none back, so no day is named
+      if (await appUseIsOff(personId, now)) {
+        return { ref, title: 'Apps that Universe pays for are off right now', line: app ? (brick ? `${brick} can’t use ${app}` : `${app} can’t be used`) : null };
+      }
       const line = app ? (brick ? `${brick} can’t use ${app} until ${back}` : `${app} can’t be used until ${back}`) : `Apps can’t be used until ${back}`;
       return { ref, title: `App use for ${monthName(month.start)} is used up`, line };
     }
@@ -112,7 +123,7 @@ export async function requestAssistance(personId: string, input: AskInput, now: 
     if (note && (await sentToday(tx, personId, now)) >= MESSAGES_A_DAY) return { status: 'too_many' };
     const waitingSince = held?.waitingSince ?? now;
     const request = held
-      ? await tx.assistanceRequest.update({ where: { id: held.id }, data: { waitingSince, ...(held.waitingSince ? {} : { remindedAt: null }), ...(brick ? { botId: brick.id } : {}) } })
+      ? await tx.assistanceRequest.update({ where: { id: held.id }, data: { waitingSince, ...(held.waitingSince ? {} : { remindedAt: null, title: stopped.title, line: stopped.line }), ...(brick ? { botId: brick.id } : {}) } })
       : await tx.assistanceRequest.create({ data: { ...key, title: stopped.title, line: stopped.line, app: app ?? null, botId: brick?.id ?? null, timeZone: knownTimeZone(input.timeZone) ?? null, createdAt: now, waitingSince } });
     if (note) await tx.assistanceMessage.create({ data: { requestId: request.id, fromTeam: false, authorId: personId, text: note, createdAt: now } });
     return { status: 'sent', created: !held?.waitingSince, id: request.id, askedAt: waitingSince.toISOString() };
@@ -140,7 +151,7 @@ export async function writeBack(personId: string, requestId: string, note: strin
 
 export interface MyRequest {
   id: string;
-  about: About;
+  about: Subject;
   ref: string;
   /** When they asked and nobody has answered yet; null once answered. */
   waitingSince: string | null;
@@ -154,7 +165,7 @@ export async function myRequests(personId: string, now: Date = new Date()): Prom
   const rows = await prisma.assistanceRequest.findMany({ where: { personId }, orderBy: { createdAt: 'desc' }, take: 20 });
   return rows.map((row) => ({
     id: row.id,
-    about: row.about as About,
+    about: row.about as Subject,
     ref: row.ref,
     waitingSince: row.waitingSince?.toISOString() ?? null,
     answeredAt: row.answeredAt?.toISOString() ?? null,
@@ -217,7 +228,8 @@ export async function messageAboutAsk(personId: string, askId: string, text: str
   const words = text.trim().slice(0, MESSAGE_MOST);
   const ask = await prisma.meterRequest.findFirst({ where: { id: askId, personId, answeredAt: null } });
   if (!ask) return false;
-  const about: About = ask.what === 'replies' ? 'replies' : ask.what === 'apps' ? 'instant' : ask.what === 'computer' ? 'computer' : 'apps';
+  const about = ASK_SUBJECT[ask.what as AskedFor];
+  if (!about) return false;
   const brick = await chatBrick(ask.chatBotId ?? ask.askedByBrickId ?? undefined);
   await inTurn(personId, async (tx) => {
     const key = { personId, about, ref: `ask:${ask.id}` };

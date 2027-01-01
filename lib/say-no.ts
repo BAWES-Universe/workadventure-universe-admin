@@ -26,7 +26,6 @@ export async function noWords(personId: string, what: string, timeZone: string |
     return { text: `${no}${back}`, buttons: orbitButton('Use my own AI account', '/admin/you/ai-keys') };
   }
   if (what === 'computer') return { text: `${no} I can use the computer again on ${nextMonth}. You can still chat with me.`, buttons: [] };
-  // Instant Apps credit: when more comes isn't known here, so no day is promised
-  if (what === 'apps') return { text: `${no} You can still chat with me.`, buttons: [] };
-  return { text: `${no} I can use your Apps again on ${nextMonth}. You can still chat with me.`, buttons: [] };
+  // Instant Apps credit, Drive space and the share goals and tasks use: when more comes isn't known here, so no day is promised
+  return { text: `${no} You can still chat with me.`, buttons: [] };
 }
