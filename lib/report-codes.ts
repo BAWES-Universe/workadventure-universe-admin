@@ -20,6 +20,8 @@ export function reasonsFor(operation: string, failure: string): string[] {
   if (tool === 'use_computer' && failure === 'failed') return ['start_failed', 'stale_job', 'start_unknown', 'start_expired'];
   if (tool === 'app' && failure === 'failed') return ['app_failed', 'app_http_400', 'app_rate_limited'];
   if (tool === 'read_page' && failure === 'failed') return ['page_read_failed'];
+  // A page or a file cut off at the reply's length limit has its own reason, so it is its own case
+  if ((tool === 'make_artifact' || tool === 'change_artifact' || tool === 'make_file') && failure === 'failed') return [tool + '_failed', tool + '_cut_off'];
   return [tool + '_' + failure];
 }
 

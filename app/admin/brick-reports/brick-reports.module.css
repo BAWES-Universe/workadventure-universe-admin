@@ -49,3 +49,26 @@
 .block pre, .block code { overflow-wrap: anywhere; white-space: pre-wrap; direction: ltr; }
 .block a { text-decoration: underline; }
 .block summary { cursor: pointer; }
+.pair { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; }
+.why dt, .why dd { margin: 0; }
+.why dt { color: hsl(var(--muted-foreground)); }
+.why dd { text-align: end; font-weight: 500; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.bar { display: flex; height: 8px; overflow: hidden; border-radius: 9px; background: hsl(var(--border)); }
+.bar i { display: block; background: var(--brand-purple); }
+.bar i + i { background: color-mix(in srgb, var(--brand-purple) 35%, #fff); }
+.key { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.key i { display: inline-block; width: 8px; height: 8px; margin-inline-end: 5px; border-radius: 3px; background: var(--brand-purple); }
+.key span + span i { background: color-mix(in srgb, var(--brand-purple) 35%, #fff); }
+.share { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; font-size: 13px; }
+.share em { font-style: normal; text-align: end; color: hsl(var(--muted-foreground)); font-variant-numeric: tabular-nums; }
+.share .bar { grid-column: 1 / -1; height: 6px; margin: 1px 0 7px; }
+.go2, .go3 { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: inherit; }
+.go2 { min-height: 44px; margin: 0 0 8px; padding: 11px 13px; border: 1px solid hsl(var(--border)); border-radius: 14px; background: hsl(var(--card)); font-size: 13.5px; }
+.go3 { min-height: 34px; list-style: none; }
+.go3::-webkit-details-marker { display: none; }
+.go2 small, .go3 small, .rr small { display: block; font-size: 12px; color: hsl(var(--muted-foreground)); }
+details[open] .go3 > svg { transform: rotate(180deg); }
+.rr { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; border-top: 1px solid hsl(var(--border)); font-size: 13px; color: inherit; }
+.rr:first-of-type { border-top: 0; }
+.block a.rr { text-decoration: none; }
+.find { margin: 0 0 12px; }

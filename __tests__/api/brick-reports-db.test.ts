@@ -4,7 +4,7 @@
  * back and taken back with the chat's key, and ranked in the super admin's inbox with counts only.
  * Runs only with ROLES_DB_TEST=yes and a DATABASE_URL to a migrated throwaway database.
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 
 const mockUser: { current: { id: string; email?: string | null } | null } = { current: null };
@@ -14,6 +14,7 @@ jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: (email: string | null) => 
 import { prisma } from '@/lib/db';
 import { POST as work } from '@/app/api/bricks/reports/work/route';
 import { issuePreview } from '@/lib/report-codes';
+import { reportHeadline } from '@/lib/report-words';
 jest.mock('@/lib/github/api', () => ({ gitHubRequest: jest.fn() }));
 // The operator's connection is the real one (none, in these tests) unless a test gives them one
 jest.mock('@/lib/github/connection', () => {
@@ -52,6 +53,7 @@ import { POST as confirmDelivered } from '@/app/api/bricks/reports/delivered/rou
 import { GET as inboxGet } from '@/app/api/admin/brick-reports/route';
 import { GET as problemGet, PATCH as problemPatch } from '@/app/api/admin/brick-reports/[id]/route';
 import { POST as openIssue } from '@/app/api/admin/brick-reports/[id]/issue/route';
+import { GET as byNumber } from '@/app/api/admin/brick-reports/report/[number]/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
 // Letters only, so it fits in a tool name (what ran): each test's notes have their own, so they never join another run's problems
@@ -176,10 +178,87 @@ run('Brick reports', () => {
     expect((await send({ ...note(saraBrick, 'open_link'), title: 'Cannot open Blue Plover binder' })).status).toBe(400);
     expect((await send({ ...note(saraBrick, 'open_link'), operation: 'Cannot open Blue Plover binder' })).status).toBe(400);
     expect((await send({ ...note(saraBrick, 'open_link'), ref: 'not-a-ref' })).status).toBe(400);
-    // Context holds no words either: only own key or not and the game's version
+    // Context holds no words either: only own key or not, the game's version and a model id
     expect((await send({ ...note(saraBrick, 'open_link'), context: { model: 'Blue Plover binder' } })).status).toBe(400);
     expect((await send({ ...note(saraBrick, 'open_link'), context: { tools: ['Blue Plover binder'] } })).status).toBe(400);
     expect((await send({ ...note(saraBrick, 'open_link'), context: { gameVersion: 'Blue Plover binder' } })).status).toBe(400);
+  });
+
+  it('a cut-off page or file is its own case, named as cut off', async () => {
+    const [brick] = await freshPair();
+    const cut = note(brick, 'cut', { area: 'pages', operation: 'make_artifact', code: 'make_artifact_cut_off' });
+    const one = await send(cut);
+    expect(one.json.sent).toBe(true);
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+    const problemId = await problemOf(one.json.id as string);
+    const shown = await (await problemGet(request('/api/admin/brick-reports/' + problemId), params({ id: problemId }))).json();
+    // The screen's headline comes from the code (CaseSummary)
+    expect(shown.code).toBe('make_artifact_cut_off');
+    expect(reportHeadline({ code: shown.code, tool: shown.operation, failure: shown.failure, area: shown.area })).toBe('Making a page: cut off');
+    const two = await send({ ...cut, ref: ref(), code: 'make_artifact_failed' });
+    expect(await problemOf(two.json.id as string)).not.toBe(await problemOf(one.json.id as string));
+    // The reason belongs to the tools that can be cut off, and to no other
+    expect((await send({ ...cut, ref: ref(), operation: 'set_reminder', code: 'set_reminder_cut_off' })).status).toBe(400);
+    // Their diagnostics are not left waiting for the tests that claim the queue
+    await prisma.brickReportNote.deleteMany({ where: { botId: brick } });
+  });
+
+  it('keeps the model on Universe AI, and on an owner\'s own key only a model Universe runs itself', async () => {
+    const [brick] = await freshPair();
+    const providerId = `srv-${tag}`;
+    await prisma.botsAiProvider.create({ data: { providerId, name: providerId, type: 'openai', model: `known-model-${tag}` } });
+    try {
+      const kept = async (context: Record<string, unknown>) => {
+        const { json } = await send({ ...idea(brick, 'model'), ref: ref(), context });
+        return (await prisma.brickReportNote.findUniqueOrThrow({ where: { id: json.id as string }, select: { context: true } })).context;
+      };
+      expect(await kept({ ownKey: false, model: 'vendor/server-model:v2' })).toEqual({ ownKey: false, model: 'vendor/server-model:v2' });
+      expect(await kept({ ownKey: true, model: `known-model-${tag}` })).toEqual({ ownKey: true, model: `known-model-${tag}` });
+      // A private name (their own server, a trained copy) is not stored at all
+      expect(await kept({ ownKey: true, model: 'ft:sara-private-copy' })).toEqual({ ownKey: true });
+      // How a cut-off reply was used: counts only
+      const reply = { used: 8192, limit: 8192, thinking: 5900 };
+      expect(await kept({ ownKey: false, reply })).toEqual({ ownKey: false, reply });
+      expect((await send({ ...idea(brick, 'model'), ref: ref(), context: { reply: { used: 1, words: 'Blue Plover' } } })).status).toBe(400);
+      // Not said whose key it ran on: treated as the owner's
+      expect(await kept({ model: 'ft:sara-private-copy' })).toEqual({});
+    } finally {
+      await prisma.botsAiProvider.delete({ where: { providerId } });
+    }
+  });
+
+  it('opens a report by the number on its receipt, with its facts, and gives nothing for one taken back', async () => {
+    const [brick] = await freshPair();
+    const facts = {
+      ownKey: false,
+      gameVersion: 'v9.9.9',
+      model: 'vendor/server-model',
+      reply: { used: 8192, limit: 8192, thinking: 5900, by: 'universe' },
+      ai: { type: 'openai', custom: false },
+      run: { ms: 41000, firstMs: 900, http: 503, before: ['read_page', 'app'], workedLater: false, unconfirmed: false },
+    };
+    const sent = await send(note(brick, 'number', { area: 'pages', operation: 'change_artifact', code: 'change_artifact_cut_off', context: facts }));
+    const id = sent.json.id as string;
+    await send({ ...idea(brick, 'older'), ref: ref(), context: { gameVersion: 'v1.0.0' } });
+    await prisma.brickReportNote.updateMany({ where: { botId: brick }, data: { deliveredAt: new Date() } });
+    const number = 'RC-' + createHash('sha256').update(id).digest('hex').slice(0, 8).toUpperCase();
+    const look = (typed: string) => byNumber(request('/api/admin/brick-reports/report/x'), params({ number: typed }));
+    mockUser.current = { id: sara, email: 'sara@example.test' };
+    expect((await look(number)).status).toBe(403);
+    mockUser.current = { id: boss, email: 'boss@example.test' };
+    for (const typed of [number, number.toLowerCase(), '#' + number.slice(3), number.slice(3)]) {
+      const found = await (await look(typed)).json();
+      expect(found.report).toMatchObject({ reference: number, model: facts.model, ownKey: false, reply: facts.reply, ai: facts.ai, run: facts.run, version: 'v9.9.9' });
+      expect(found.problem).toMatchObject({ code: 'change_artifact_cut_off', firstVersion: 'v9.9.9' });
+    }
+    // Nothing but the closed facts gets in
+    for (const context of [{ run: { before: ['Blue Plover'] } }, { run: { error: 'Blue Plover' } }, { ai: { type: 'openai', custom: true, address: 'x' } }, { reply: { used: 1, by: 'sara' } }]) {
+      expect((await send({ ...idea(brick, 'number'), ref: ref(), context })).status).toBe(400);
+    }
+    for (const typed of ['RC-00000000', 'nonsense', '']) expect((await look(typed)).status).toBe(404);
+    await prisma.brickReportNote.update({ where: { id }, data: { takenBackAt: new Date() } });
+    expect((await look(number)).status).toBe(404);
+    await prisma.brickReportNote.deleteMany({ where: { botId: brick } });
   });
 
   it('keeps a note with no words: its title is built from fixed words, and draft words only come back cleaned, not kept', async () => {

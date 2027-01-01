@@ -144,6 +144,8 @@ export const keyReplyLimits = (key: { replyLimits?: Prisma.JsonValue | null }): 
  */
 export interface ServedLimits {
   replyTokens: number;
+  /** Who set the longest reply: the Brick's own lower limit, its key's owner, or Universe. */
+  replyBy: 'universe' | 'key' | 'brick';
   steps: number;
   continuations: number;
   messages: number;
@@ -175,10 +177,17 @@ export interface ServedLimits {
   zipFileBytes: number;
 }
 
-export function servedLimits(reply: ReplyLimits, server: ServerLimits, bot: { maxReplyTokens?: number | null; maxSteps?: number | null }): ServedLimits {
+export function servedLimits(
+  reply: ReplyLimits,
+  server: ServerLimits,
+  bot: { maxReplyTokens?: number | null; maxSteps?: number | null },
+  /** The key's owner set a longest reply of their own. */
+  ownerSet = false,
+): ServedLimits {
   const own = limitsForBot(reply, bot);
   return {
     replyTokens: own.reply,
+    replyBy: own.reply < reply.reply ? 'brick' : ownerSet ? 'key' : 'universe',
     steps: own.steps,
     continuations: own.continue,
     messages: own.memory,

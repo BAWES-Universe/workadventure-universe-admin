@@ -46,7 +46,7 @@ export function CaseSummary({ p, ar, explain = false }: { p: ProblemRow; ar: boo
         <span>{countOf.events(p.events, ar)}</span>
         <span><bdi>{countOf.bricks(p.bricks, ar)}</bdi> · <bdi>{countOf.people(p.people, ar)}</bdi></span>
         <span>{t.retried} {figure(p.retried, ar)}</span>
-        <span>{t.version} <bdi>{p.version ?? '—'}</bdi></span>
+        {p.startedInNewest ? <b>{t.firstReportedIn} <bdi>{p.firstVersion}</bdi></b> : <span>{t.version} <bdi>{p.version ?? '—'}</bdi></span>}
         <span>{t.lastSeen} <bdi>{day(p.lastSeenAt, ar)}</bdi></span>
       </div>
       <div>
