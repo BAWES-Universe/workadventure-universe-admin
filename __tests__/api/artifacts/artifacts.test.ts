@@ -1229,7 +1229,7 @@ describe('artifacts', () => {
       const id = made.artifact.id;
       const owner = ownerOf(id);
       await sharing(id, { openScope: 'link' });
-      const chosen = jest.spyOn(fakePrisma.discoverMaker, 'findMany').mockResolvedValue([{ userId: owner.id, name: 'Melon Studio' }] as never);
+      const chosen = jest.spyOn(fakePrisma.discoverMaker, 'findMany').mockResolvedValue([{ userId: owner.id, name: 'Melon Studio', enabled: true }] as never);
       expect((await page(id)).byName).toBe('Melon Studio');
       chosen.mockRestore();
       owner.name = 'melon@example.com';

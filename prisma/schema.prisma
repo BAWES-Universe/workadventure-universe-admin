@@ -426,6 +426,11 @@ model LibraryItem {
   platformRemovedAt     DateTime? @map("platform_removed_at")
   platformRemovedById   String?   @map("platform_removed_by")
   platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
+  // Since when it takes each version its maker publishes (lib/library-follow.ts). Null: it changes only when its maker updates it.
+  // It only counts while the maker has been a member without a break since that moment.
+  followsSince     DateTime? @map("follows_since")
+  // The time of its maker's own withdrawal, when they took it out: only they put it back, also once their account is gone.
+  makerRemovedAt   DateTime? @map("maker_removed_at")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -5793,6 +5798,8 @@ model DailyProfilePin {
   // When the owner published the version this pin was made for (artifacts.published_at). A later publication is a new
   // moment, so a pin never comes back by itself after the page was withdrawn and published again.
   publishedAt DateTime? @map("published_at")
+  // When it was pinned, or its reason last saved: the latest is shown at the top of the page. Null for a pin from before this.
+  pinnedAt DateTime? @map("pinned_at")
   publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, artifactId])
@@ -6113,8 +6120,10 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. A maker handle survives opting out. No avatar or personal
-// details are copied. The migration removes a person's rows on account deletion.
+// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). It holds the web address; the name, bio and links on the
+// page are read from the person's profile. `name` and `bio` are what an earlier Orbit saved on the page itself: `enabled` keeps such a name as a
+// pen name until the person next saves their profile (lib/discover-credit.ts). Nothing new is written to any of the three.
+// The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)

@@ -108,6 +108,26 @@ describe('Limits page', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ body: JSON.stringify({ speechCeilingSeconds: 5400 }) })));
   });
 
+  it('a voice limit of a few seconds does not read as 0, and the computers budget cannot be set to 0', async () => {
+    fetchMock.mockImplementation((url: string) => ok(url === '/api/admin/limits' ? { ...overview, together: overview.together.map((row) => (row.key === 'voice' ? { ...row, limit: 15 } : row.key === 'computers' ? { ...row, limit: 5_000_000 } : row)) } : {}));
+    render(<LimitsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change Computers: 0% used' }));
+    let sheet = await screen.findByRole('dialog');
+    fireEvent.change(within(sheet).getByRole('textbox', { name: 'Computers, everyone together' }), { target: { value: '0' } });
+    expect(within(sheet).getByRole('alert').textContent).toBe('The budget must be above 0.');
+    expect((within(sheet).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change Voice: 0% used' }));
+    sheet = await screen.findByRole('dialog');
+    const box = within(sheet).getByRole('textbox', { name: 'Voice, everyone together' }) as HTMLInputElement;
+    expect(box.value).toBe('0.25');
+    fireEvent.change(box, { target: { value: '0' } });
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/meter-settings', expect.objectContaining({ body: JSON.stringify({ speechCeilingSeconds: 0 }) })));
+  });
+
   it('saving a box nobody changed writes nothing, so a rounded figure never moves the limit', async () => {
     render(<LimitsPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Change Files: 1 GB' }));

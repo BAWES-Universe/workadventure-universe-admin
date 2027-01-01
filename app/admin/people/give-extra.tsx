@@ -37,22 +37,24 @@ export function GiveExtra({ person, kind, onGiven }: { person: PersonDetail; kin
   // What they already have, when that is why nothing was given: shown with a way to give it anyway
   const [already, setAlready] = useState<{ sig: string; end: string } | null>(null);
   // One key for what is being given: a double tap, or a second try after an answer that never came back, gives it once
-  const pending = useRef<{ key: string; sig: string } | null>(null);
+  // Its end day is kept with it: "End of this month" asked again after the month turned must still be the same gift
+  const pending = useRef<{ key: string; sig: string; endsAt: string } | null>(null);
   const first = person.name.split(/\s+/)[0];
   const endsAt = endOf(until, day);
   const ready = amount.trim() !== '' && endsAt !== null;
-  const sig = JSON.stringify([what, amount.trim(), endsAt]);
+  const sig = JSON.stringify([what, amount.trim(), until, until === 'day' ? day : '']);
 
   async function give(again = false) {
     if (!ready) return;
-    if (!pending.current || pending.current.sig !== sig) pending.current = { key: crypto.randomUUID(), sig };
+    if (!pending.current || pending.current.sig !== sig) pending.current = { key: crypto.randomUUID(), sig, endsAt: endsAt as string };
+    const sent = pending.current;
     setSaving(true);
-    const result = await sendJson(`/api/admin/people/${encodeURIComponent(person.id)}/extra`, 'POST', { grantKey: pending.current.key, what, amount: amount.trim(), endsAt, ...(again && { again }) });
+    const result = await sendJson(`/api/admin/people/${encodeURIComponent(person.id)}/extra`, 'POST', { grantKey: sent.key, what, amount: amount.trim(), endsAt: sent.endsAt, ...(again && { again }) });
     setSaving(false);
     if (!result.ok) {
       // A plain "no" gave nothing, so the next try is a new one. No answer, or a server fault, keeps the key: it may have been given
       if (result.status === 400 || result.status === 409) pending.current = null;
-      if (result.data?.code === 'already') return setAlready({ sig, end: endsAt as string });
+      if (result.data?.code === 'already') return setAlready({ sig, end: sent.endsAt });
       return addToast({ description: saveProblem(result.error, ar), variant: 'error' });
     }
     pending.current = null;
