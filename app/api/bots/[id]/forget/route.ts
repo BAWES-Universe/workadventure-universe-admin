@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { NextRequest, NextResponse } from 'next/server';
+import { dropNightNotes } from '@/lib/overnight-notes';
 import * as Sentry from '@sentry/nextjs';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
@@ -83,6 +84,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // look takes out all the others, so the counter is not held for long
         await nextFileNumber(tx, id);
         await deleteFileRowsIn(tx, files);
+        // and the notes its nights wrote from those chats, and how its owner likes things done (universe-ux #135)
+        await dropNightNotes(tx, id, 'everyone');
+        await tx.brickCorrection.deleteMany({ where: { botId: id } });
         return rows.count;
       }, { first: locks });
       if (deleted === null) return json(request, { error: 'Brick not found' }, 404);
@@ -187,6 +191,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       for (const name of names) {
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
       }
+      // Nor the notes its nights wrote from their chats, nor how they like things done where the Brick is theirs (universe-ux #135)
+      await dropNightNotes(tx, id, [...names.filter((name): name is string => !!name), ...(ownerId ? [ownerId] : [])]);
+      if (ownerId) await tx.brickCorrection.deleteMany({ where: { botId: id, ownerId } });
       if (removed) return 'gone' as const;
       // One person, even where the row picked was folded into their other one a moment ago
       return picked.count || Math.min(others.count, 1);

@@ -135,6 +135,24 @@ run('what a bot remembers about a person (real database)', () => {
     await prisma.botsMemory.create({ data: { botId: melodyId, userUuid: people.omar.uuid, userId: people.omar.id, isGuest: false, memories: { personalInfo: { name: 'Omar', preferences: ['jazz'], facts: [], lastInfoUpdate: 1 } } } });
   });
 
+  it('forgets corrections on one Brick without clearing facts saved for all Bricks', async () => {
+    const ownerId = people.sara.id;
+    const data = { ownerId, botId: saraBrick, text: 'Use headings', textHash: randomUUID(), saidAt: new Date() };
+    const correction = await prisma.brickCorrection.create({ data });
+    const shared = await prisma.ownerFact.create({ data: { ownerId, text: data.text, textHash: data.textHash, state: 'saved' } });
+    try {
+      await forgetMyEverything(saraBrick, (await rememberingOf(people.omar.id))!);
+      expect(await prisma.brickCorrection.findUnique({ where: { id: correction.id } })).toMatchObject({ text: data.text });
+      const response = await forgetMine(as('sara', '/forget', { everything: true }), params(saraBrick));
+      expect(response.status).toBe(200);
+      expect(await prisma.brickCorrection.findUnique({ where: { id: correction.id } })).toBeNull();
+      expect(await prisma.ownerFact.findUnique({ where: { id: shared.id } })).toMatchObject({ text: data.text });
+    } finally {
+      await prisma.ownerFact.deleteMany({ where: { id: shared.id } });
+      await prisma.brickCorrection.deleteMany({ where: { id: correction.id } });
+    }
+  });
+
   describe('saves in the order they were made', () => {
     const at = (lastUpdated: number, line: string) => ({ ...memoryOf(), lastUpdated, conversationHistory: [{ sender: 'person', message: line, timestamp: lastUpdated }] });
     const send = (lastUpdated: number, line: string, extra: Record<string, unknown> = {}) =>

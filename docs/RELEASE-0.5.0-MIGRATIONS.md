@@ -729,18 +729,28 @@ the statements it sends keep working against the new columns, which are all null
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
 306. `20261231101000_file_origin_deleted_files`
-307. `20270105100000_limit_stops`
-308. `20270105100100_limit_extras`
-309. `20270105100200_limit_stops_since`
-310. `20270105100300_stops_and_brick_tellings`
-311. `20270105100400_stop_account`
-312. `20270105100500_budget_page`
-313. `20270105100600_brick_item_held_again`
-314. `20270105100700_brick_deleted_keeps_switch`
-315. `20270105100800_computer_job_step_background`
-316. `20270105100900_computer_job_counted_from`
-317. `20270106090300_goal_computer_time`
+307. `20261231102000_discover_reason_causes`
+308. `20261231103000_library_follows`
+309. `20261231110000_discover_maker_pages_always_on`
+310. `20261231132000_profile_pin_order`
+311. `20270105100000_limit_stops`
+312. `20270105100100_limit_extras`
+313. `20270105100200_limit_stops_since`
+314. `20270105100300_stops_and_brick_tellings`
+315. `20270105100400_stop_account`
+316. `20270105100500_budget_page`
+317. `20270105100600_brick_item_held_again`
+318. `20270105100700_brick_deleted_keeps_switch`
+319. `20270105100800_computer_job_step_background`
+320. `20270105100900_computer_job_counted_from`
+321. `20270105101000_owner_facts`
+322. `20270105101100_brick_corrections`
+323. `20270106090000_overnight_notes`
+324. `20270106090100_brick_handovers`
+325. `20270106090300_goal_computer_time`
 <!-- migrations:end -->
+
+**The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
 
 **`20270105100900_computer_job_counted_from`** Adds a nullable starting time to computer jobs for reporting paused usage. No rate, allowance or admission rule changes.
 

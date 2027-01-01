@@ -35,7 +35,7 @@ describe('Your profile on You', () => {
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Khalid Alsayed');
     // Nothing private in the card that says what people see.
     expect(screen.getByTestId('profile-card').textContent).not.toContain('@');
-    expect(screen.getByText(/what people see when they click you in the game/)).toBeTruthy();
+    expect(screen.getByText(/what people see when they click you, and on your page/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /set up your profile/i }));
     expect(screen.getByRole('button', { name: /save profile/i })).toBeTruthy();
   });
@@ -78,6 +78,65 @@ describe('Your profile on You', () => {
     const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
     expect(JSON.parse(put[1].body).name).toBe('Khalid A');
     expect(announceProfileName).toHaveBeenCalledWith('Khalid A');
+  });
+
+  it('changes the page address with the rest, and says beside it why one can’t be had', async () => {
+    let answer: unknown = { error: 'handle_taken', field: 'address' };
+    let ok = false;
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+      init?.method === 'PUT' ? json(answer, ok) : json({ name: 'Sara', bio: 'Games', links: [], address: 'sara' }),
+    );
+    render(<ProfileCard user={me} />);
+    fireEvent.click(await screen.findByRole('button', { name: /edit profile/i }));
+    expect(screen.getByText('People see this when they click you, and on your page.')).toBeTruthy();
+    const address = screen.getByRole('textbox', { name: 'Page address' }) as HTMLInputElement;
+    expect(address.value).toBe('sara');
+    const save = () => fireEvent.click(screen.getByRole('button', { name: /save profile/i }));
+    const sent = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([, init]) => JSON.parse(init.body));
+
+    fireEvent.change(address, { target: { value: 'sara--studio' } });
+    save();
+    expect((await screen.findByRole('alert')).textContent).toMatch(/single hyphens/);
+    expect(sent()).toEqual([]);
+
+    fireEvent.change(address, { target: { value: 'Studio' } });
+    save();
+    expect((await screen.findByRole('alert')).textContent).toBe('That address is taken. Try another.');
+    expect(sent()[0]).toEqual({ bio: 'Games', links: [], address: 'studio' });
+    expect(address.getAttribute('aria-invalid')).toBe('true');
+
+    answer = { error: 'Invalid request data', details: [{ path: ['address'] }] };
+    fireEvent.change(address, { target: { value: 'admin' } });
+    save();
+    expect((await screen.findByRole('alert')).textContent).toBe('That address isn’t available. Try another.');
+
+    answer = {};
+    ok = true;
+    fireEvent.change(address, { target: { value: 'sara-studio' } });
+    save();
+    expect(await screen.findByText(/Saved\. This is what people see now\./)).toBeTruthy();
+    // Once saved it is the one you have: the next save doesn't send it again
+    fireEvent.click(screen.getByRole('button', { name: /edit profile/i }));
+    expect((screen.getByRole('textbox', { name: 'Page address' }) as HTMLInputElement).value).toBe('sara-studio');
+    save();
+    await waitFor(() => expect(sent()).toHaveLength(4));
+    expect(sent()[3]).toEqual({ bio: 'Games', links: [] });
+  });
+
+  it('says which name your page still shows until you save', async () => {
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+      init?.method === 'PUT' ? json({}) : json({ name: 'Sara', bio: 'Games', links: [], address: 'sara', pageName: 'Nightowl' }),
+    );
+    render(<ProfileCard user={me} />);
+    fireEvent.click(await screen.findByRole('button', { name: /edit profile/i }));
+    const name = screen.getByPlaceholderText('What people call you');
+    expect(document.getElementById(name.getAttribute('aria-describedby')!)!.textContent).toBe(
+      'Your page still says Nightowl. Saving shows this name there too.',
+    );
+    fireEvent.click(screen.getByRole('button', { name: /save profile/i }));
+    await screen.findByText(/Saved\. This is what people see now\./);
+    fireEvent.click(screen.getByRole('button', { name: /edit profile/i }));
+    expect(screen.queryByText(/Your page still says/)).toBeNull();
   });
 
   it('opens ready to edit when asked, and catches a bad link before saving', async () => {

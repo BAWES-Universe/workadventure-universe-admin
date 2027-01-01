@@ -20,8 +20,8 @@ describe.each(['collection', 'maker'])('unavailable %s links', (kind) => {
   const reader = () => (kind === 'collection' ? publicCollection : publicMaker) as jest.Mock;
   beforeEach(() => (discoverPage as jest.Mock).mockResolvedValue({ items: [], next: null }));
   it.each([
-    ['en-US', 404, 'ltr', kind === 'collection' ? 'This collection isn’t available' : 'This maker page isn’t available', 'The link may be old, or its maker made it private.', 'Explore Discover'],
-    ['ar-KW', 404, 'rtl', kind === 'collection' ? 'هذه المجموعة غير متاحة' : 'صفحة الصانع هذه غير متاحة', 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.', 'تصفّح «اكتشف»'],
+    ['en-US', 404, 'ltr', kind === 'collection' ? 'This collection isn’t available' : 'This maker page isn’t available', kind === 'collection' ? 'The link may be old, or its maker made it private.' : 'The link may be old, or nothing on it is public right now.', 'Explore Discover'],
+    ['ar-KW', 404, 'rtl', kind === 'collection' ? 'هذه المجموعة غير متاحة' : 'صفحة الصانع هذه غير متاحة', kind === 'collection' ? 'قد يكون الرابط قديمًا، أو أن صاحبها جعلها خاصة.' : 'قد يكون الرابط قديمًا، أو لا يوجد فيها شيء عام الآن.', 'تصفّح «اكتشف»'],
     ['en-US', 503, 'ltr', 'Something went wrong on our side', 'The page didn’t load this time. Try again in a moment.', 'Try again'],
     ['ar-KW', 503, 'rtl', 'حدث خطأ من جهتنا', 'لم تُحمّل الصفحة هذه المرة. حاول مرة أخرى بعد قليل.', 'حاول مجددًا'],
   ] as const)('renders %s status %i with one way forward', async (locale, status, dir, title, why, button) => {
@@ -43,15 +43,15 @@ describe.each(['collection', 'maker'])('unavailable %s links', (kind) => {
 
   it('shows what is on Discover now under a dead link, credited as everywhere else, and nothing under a failure', async () => {
     const card = { listingId: 'l', kind: 'artifact', subjectId: 'quiz', version: 3, listedAt: new Date(), shelfId: null, starred: false,
-      title: 'Pixel <Quiz>', artifactKind: 'app', makerName: 'Sara', makerHandle: null, brickName: 'Scout' };
+      title: 'Pixel <Quiz>', artifactKind: 'app', makerName: 'Sara', makerHandle: null, brickName: 'Midas' };
     (discoverPage as jest.Mock).mockResolvedValue({ items: [card, { ...card, subjectId: 'maze', title: 'Moon Maze', makerName: null }], next: null });
     reader().mockRejectedValueOnce(new GalleryError('not_found', 404));
     const html = await (await open(kind, 'en')).text();
     expect(discoverPage).toHaveBeenCalledWith({ shelf: 'new', limit: 3 }, null);
     expect(html).toContain('<h2>On Discover now</h2>');
     expect(html).toContain('href="/a/quiz/v/3"');
-    expect(html).toContain('<bdi>Sara with Scout</bdi>');
-    expect(html).toContain('<bdi>Scout</bdi>');
+    expect(html).toContain('<bdi>Sara with Midas Brick</bdi>');
+    expect(html).toContain('<bdi>Midas Brick</bdi>');
     expect(html).toContain('Pixel &lt;Quiz&gt;');
     expect(html).not.toContain('<Quiz>');
     reader().mockRejectedValueOnce(new Error('down'));
@@ -61,13 +61,13 @@ describe.each(['collection', 'maker'])('unavailable %s links', (kind) => {
 
 it('gives a pasted collection link its name, its maker and its covers', async () => {
   (publicCollection as jest.Mock).mockResolvedValueOnce({ title: 'Friday "Arcade"', intro: '', curated: false, ownerName: 'Omar',
-    entries: [{ kind: 'artifact', artifactKind: 'app', subjectId: 'quiz', version: 1, title: 'Pixel Quiz', makerName: 'Sara', brickName: 'Scout' }] });
+    entries: [{ kind: 'artifact', artifactKind: 'app', subjectId: 'quiz', version: 1, title: 'Pixel Quiz', makerName: 'Sara', brickName: 'Midas' }] });
   const html = await (await open('collection', 'en')).text();
   expect(html).toContain('<meta property="og:site_name" content="Universe">');
   expect(html).toContain('<meta property="og:title" content="Friday &quot;Arcade&quot;">');
   expect(html).toContain('<meta property="og:description" content="Collection by Omar">');
   expect(html).toMatch(/<meta property="og:image" content="http[^"]+\/collections\/removed\/cover\.jpg\?v=[0-9a-f]{16}">/);
-  expect(html).toContain('Sara with Scout');
+  expect(html).toContain('Sara with Midas Brick');
 });
 
 
