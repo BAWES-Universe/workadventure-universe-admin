@@ -36,18 +36,27 @@ function drawn(service: string, html: string, size: 'card' | 'link'): Promise<Ui
   return cover;
 }
 
-async function fallback(title: string, line?: string | null) {
+/** What lib/fonts has letters for. Anything else, an emoji too, would be written as an empty box. */
+export const UNWRITTEN = /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{M}\p{P}\p{Sc}\p{Zs}0-9٠-٩+=<>|~°×÷±©®™\u0640\u200C]|[\uFE00-\uFE0F\u20E3]/gu;
+async function written(text: string, font: string, most: number) {
+  const words = text.replace(UNWRITTEN, ' ').replace(/\s+/g, ' ').trim();
+  if (!words) return null;
+  const pango = { text: `<span foreground="#17141f">${escapeHtml(words)}</span>`, font, width: 980, rgba: true, wrap: 'word-char' as const };
+  // At its own size, or as large as fits when that is too tall: a height alone would blow a short title up to fill it
+  let drawn = await sharp({ text: { ...pango, dpi: 72 } }).png().toBuffer({ resolveWithObject: true });
+  if (drawn.info.height > most) drawn = await sharp({ text: { ...pango, height: most } }).png().toBuffer({ resolveWithObject: true });
+  const rtl = /^[^\p{L}]*\p{Script=Arabic}/u.test(words);
+  return { input: drawn.data, height: drawn.info.height, left: rtl ? COVER_SIZE.width - 100 - drawn.info.width : 100 };
+}
+
+export async function fallback(title: string, line?: string | null) {
   // The renderer may itself be unavailable. Local text layout still shapes RTL without any network.
-  const label = await sharp({ text: { text: escapeHtml(title), font: 'Sans Bold 60', width: 980, height: 280, rgba: true } })
-    .png()
-    .toBuffer();
-  const text = line
-    ? await sharp({ text: { text: escapeHtml(line), font: 'Sans 32', width: 980, height: 145, rgba: true } })
-        .png()
-        .toBuffer()
-    : null;
+  const label = await written(title, 'Inter, Noto Sans Arabic, Sans Bold 76', 290);
+  const text = line ? await written(line, 'Inter, Noto Sans Arabic, Sans 36', 150) : null;
+  const tall = (label?.height ?? 0) + (text ? text.height + 36 : 0);
+  const top = Math.round((COVER_SIZE.height - tall) / 2);
   return sharp({ create: { ...COVER_SIZE, channels: 3, background: '#f6f5fa' } })
-    .composite([{ input: label, top: 120, left: 100 }, ...(text ? [{ input: text, top: 420, left: 100 }] : [])])
+    .composite([...(label ? [{ ...label, top }] : []), ...(text ? [{ ...text, top: top + tall - text.height }] : [])])
     .jpeg({ quality: 85 })
     .toBuffer();
 }
