@@ -1,6 +1,6 @@
 import { nudgePreviews, pictureFields, requestStill, settlePictures, stagePictures } from './version-previews';
 import type { PlayStep } from './artifact-play';
-import { artifactCredit } from './artifact-labels';
+import { artifactCredit, brickCalled } from './artifact-labels';
 import sharp from 'sharp';
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
@@ -1070,7 +1070,7 @@ export async function readVersionPicture(id: string, number: number, viewer: Vie
   await stillShown(artifact, shown);
   const byName = owner ? await nameShownByLink(artifact.ownerId) : null;
   const credit = !owner ? undefined : locale==='ar'
-    ? `من ${byName ? byName+' مع ' : ''}${artifact.makerName}`
+    ? `من ${byName ? byName+' مع ' : ''}${brickCalled(artifact.makerName)}`
     : 'By '+artifactCredit({makerName:artifact.makerName,byName});
   const title = number === artifact.publishedVersion ? artifact.publishedTitle ?? shown.title : row.title ?? shown.title;
   return {createdAt:row.createdAt.toISOString(), picture:fields.pictures.card, ...fields, credit, title};
