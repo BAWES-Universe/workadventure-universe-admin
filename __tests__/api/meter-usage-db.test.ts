@@ -128,6 +128,38 @@ run('usage for people, and cost for us, in a real database', () => {
   });
 
   describe('the Usage page: one bar and plain words', () => {
+    it('uses only the recorded payer and separates zero, unknown and external costs without adding to other totals', async () => {
+      const me = await person('reader');
+      const other = await person('owner');
+      const before = await memberUsage(me.id, NOW);
+      const app = (offset: number, over = {}) => event({
+        kind: 'app_use', route: 'app', unit: 'use', personKey: 'person:' + me.id, personId: me.id,
+        occurredAt: new Date(NOW.getTime() - offset), detail: { tool: 'example' }, ...over,
+      });
+      const one = app(0, { costMicros: 0, basis: 'estimated', quantity: 0 });
+      for (const item of [
+        one, one, app(1, { costMicros: null, basis: 'unknown' }),
+        app(2, { payerKind: 'person', payerPersonId: other.id, basis: 'paid_by_other', costMicros: null }),
+        app(3, { route: 'key-app', payerKind: 'person', payerPersonId: me.id, basis: 'paid_by_other', costMicros: null }),
+        app(4, { payerKind: 'unknown' }), app(5),
+        app(6, { jobId: 'job' }), app(7, { sourceRef: 'codejob:test' }), app(8, { route: 'instant' }),
+        app(9, { personId: other.id }), app(10, { personKey: 'person:' + other.id }), app(-1),
+      ]) await recordMeterEvent(item);
+      const result = await memberUsage(me.id, NOW);
+      const at = (offset: number) => new Date(NOW.getTime() - offset).toISOString();
+      expect(result.connectedApps).toEqual([
+        { at: at(0), payer: 'universe', basis: 'estimated', amountMicros: 0 },
+        { at: at(1), payer: 'universe', basis: 'unknown' },
+        { at: at(2), payer: 'connection', basis: 'paid_by_other' },
+        { at: at(3), payer: 'you', basis: 'paid_by_other' },
+        { at: at(4), payer: 'unknown', basis: 'unknown' },
+        { at: at(5), payer: 'universe', basis: 'measured', amountMicros: 100 },
+      ]);
+      expect(result.activity).toEqual(before.activity);
+      expect(result.chat).toEqual(before.chat);
+      expect((await memberUsage(other.id, NOW)).connectedApps).toBeUndefined();
+    });
+
     it('is a full bar of plenty for someone who has not used anything, with no computer or storage shown', async () => {
       const sara = await person('sara');
       // The words and bar as before; the real reply counts (no window started by looking), no Instant Apps section, no extra credit and no finished tasks
