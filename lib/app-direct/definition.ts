@@ -126,6 +126,13 @@ export const paymentSchema = z
         orderPath: PATH,
         /** Where the service says whether the payment was real or a test, when it does (a boolean). */
         livePath: PATH.optional(),
+        /**
+         * Where the look-up shows money given back, when it does: true, an amount above zero, or one of `refundStates`. With `refundStates`
+         * alone, the states are read at `statusPath`. Left out, refunds are not shown for this service. Neither has a default: a setup made
+         * before these keeps the hash its owner agreed to.
+         */
+        refundPath: PATH.optional(),
+        refundStates: z.array(z.string().max(40)).max(5).optional(),
       })
       .strict(),
   })
@@ -236,7 +243,7 @@ export const definitionSchema = z
       if (idParam && (idParam.type !== 'string' || idParam.oneOf)) ctx.addIssue({ code: 'custom', path: ['payment', 'lookup', 'idParam'], message: `${lookup.idParam} must be free text` });
       need(asked, [lookup.idParam], 'lookup');
       for (const path of [create.idPath, create.checkoutUrlPath]) if (made && !made.returns.includes(path)) ctx.addIssue({ code: 'custom', path: ['payment', 'create'], message: `${path} is not among what the operation returns` });
-      for (const path of [lookup.statusPath, lookup.amountPath, lookup.currencyPath, lookup.orderPath, lookup.livePath]) if (path && asked && !asked.returns.includes(path)) ctx.addIssue({ code: 'custom', path: ['payment', 'lookup'], message: `${path} is not among what the look-up returns` });
+      for (const path of [lookup.statusPath, lookup.amountPath, lookup.currencyPath, lookup.orderPath, lookup.livePath, lookup.refundPath]) if (path && asked && !asked.returns.includes(path)) ctx.addIssue({ code: 'custom', path: ['payment', 'lookup'], message: `${path} is not among what the look-up returns` });
       // An app with test and live keys must say where its look-up reports which one a payment was made in: a payment is never counted without it
       if (def.modes && !lookup.livePath) ctx.addIssue({ code: 'custom', path: ['payment', 'lookup', 'livePath'], message: 'An app with test and live keys must say where the look-up shows which one a payment was made in' });
       for (const host of def.payment.checkoutHosts) if (!isAllowedServerUrl(`https://${host}/`) || /\.(local|localhost|localdomain|internal|lan|home|corp|test|invalid|example)$/.test(host)) ctx.addIssue({ code: 'custom', path: ['payment', 'checkoutHosts'], message: 'A checkout host must be a public name' });

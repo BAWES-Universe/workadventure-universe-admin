@@ -1758,6 +1758,9 @@ export async function deleteArtifact(id: string, viewer: Viewer, ctx: Context = 
     }
     await tx.dailyProfilePin.deleteMany({ where: { artifactId: artifact.id } });
     await tx.artifact.deleteMany({ where: { id: artifact.id } });
+    // The page's sales stay as records of money; what its buyers wrote for the seller goes with the page. After the delete, so an
+    // order that was being made as the page went is caught too
+    await tx.appPageOrder.updateMany({ where: { artifactId: artifact.id, OR: [{ note: { not: null } }, { contact: { not: null } }, { buyerName: { not: null } }] }, data: { note: null, contact: null, buyerName: null } });
     // Last, after every other lock this takes: the publisher's row is only read by the key
     if (who.userId !== null) await keepTies(tx, who.userId, versions);
     return keysOf(versions);

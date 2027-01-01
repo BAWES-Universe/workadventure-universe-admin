@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { json, preflight, readBody, serviceRoute } from '@/lib/bot-action-api';
 import { createPageJob, readPageJob } from '@/lib/app-direct/pay';
+import { ITEM_NAME_CHARS, ITEMS_MOST } from '@/lib/app-direct/items';
 
 export const runtime = 'nodejs';
 
@@ -15,15 +16,23 @@ const bodySchema = z
     forOwner: z.boolean().optional(),
     artifactId: z.string().trim().min(1).max(100),
     /** Text or a number, read as exact text: never rounded. */
-    amount: z.union([z.string().max(30), z.number()]),
+    amount: z.union([z.string().max(30), z.number()]).optional(),
+    /** A few items instead of one amount, each with its own price. */
+    items: z
+      .array(z.object({ name: z.string().max(ITEM_NAME_CHARS), amount: z.union([z.string().max(30), z.number()]) }).strict())
+      .min(1)
+      .max(ITEMS_MOST)
+      .optional(),
     currency: z.string().trim().min(3).max(3),
     description: z.string().max(200).nullish(),
   })
-  .strict();
+  .strict()
+  .refine((body) => (body.amount === undefined) !== (body.items === undefined), { message: 'Give one amount, or items with their own prices' });
 
 /**
- * POST /api/bots/:id/key-apps/:serverId/page-jobs { requesterKey? | forOwner?, artifactId, amount, currency, description? } - the owner asked
- * their Brick to make a page of theirs take one fixed payment through this app (game #2044). Frozen here: the page and the visitor send
+ * POST /api/bots/:id/key-apps/:serverId/page-jobs { requesterKey? | forOwner?, artifactId, amount | items: [{ name, amount }], currency,
+ * description? } - the owner asked their Brick to make a page of theirs take one fixed payment, or sell a few items at fixed prices,
+ * through this app (game #2044). Frozen here: the page and the visitor send
  * neither the amount nor the currency. Auth: BOT_SERVICE_TOKEN.
  * 200 { job, replaced, waitsForPublish } · 403 { allowed: false, reason } · 404 gone / not_found · 400 bad_terms / no_payments.
  * `waitsForPublish` is true when the page's link still shows an older published version: visitors cannot pay with these terms until the
