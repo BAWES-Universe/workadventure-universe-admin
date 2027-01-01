@@ -34,6 +34,7 @@ it('starts the worker once its rules are complete', () => {
   const { status, asked } = start({ ...ADDRESS, RM: '1' });
   expect(status).toBe(0);
   expect(asked).toContain('iptables -A CLIPS -d 192.0.2.1 -j DROP');
+  expect(asked).toContain('-v /usr/local/lib/preview-resolv.conf:/etc/resolv.conf:ro');
   expect(asked.lastIndexOf('iptables')).toBeLessThan(asked.indexOf('docker run'));
 });
 
