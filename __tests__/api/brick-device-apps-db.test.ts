@@ -16,6 +16,7 @@ import { digestOf, signedText } from '@/lib/brick-device/crypto';
 import { approvePairing, confirmPairing, pairingState, sendDigits, startPairing } from '@/lib/brick-device/pairing';
 import { deviceByToken, issueChallenge, signIn } from '@/lib/brick-device/tokens';
 import { changeDevice, disconnectDevice, listDevices } from '@/lib/brick-device/devices';
+import { lockDevice } from '@/lib/brick-device/seats';
 import { deleteBrick } from '@/lib/brick-delete';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -86,6 +87,26 @@ async function saved(owner: Person, botId: string, over: Record<string, unknown>
   const result = await saveApp({ botId, userUuid: owner.uuid, ...dice(over) });
   if (!result.ok || !('appId' in result)) throw new Error(`not saved: ${JSON.stringify(result)}`);
   return result;
+}
+
+/** Takes a Brick's seat off a device while `ask` waits for that device: the asking starts first, the seat goes first. */
+async function seatGoesWhile<T>(deviceId: string, botId: string, ask: () => Promise<T>): Promise<T> {
+  let held = () => {};
+  let go = () => {};
+  const holding = new Promise<void>((resolve) => (held = resolve));
+  const gate = new Promise<void>((resolve) => (go = resolve));
+  const leaving = prisma.$transaction(async (tx) => {
+    await lockDevice(tx, deviceId);
+    held();
+    await gate;
+    await tx.brickDeviceSeat.deleteMany({ where: { deviceId, botId } });
+  });
+  await holding;
+  const asking = ask();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  go();
+  await leaving;
+  return asking;
 }
 
 run('small apps for a linked device, in a real database', () => {
@@ -160,6 +181,39 @@ run('small apps for a linked device, in a real database', () => {
     expect(await seen(first.token)).toMatchObject({ cleared: [0] });
     const other = await person('majid');
     expect(await clearApp({ botId: pip, userUuid: other.uuid, appId, deviceId: first.id })).toMatchObject({ ok: false, status: 404 });
+  });
+
+  it('leaves no app behind on a device whose seat goes while it is being put on', async () => {
+    const owner = await person('dana');
+    const pip = await brick(owner.id);
+    const dot = await brick(owner.id, 'Dot');
+    const first = await linked(owner, [pip, dot]);
+    const { appId } = await saved(owner, pip);
+    await placeApp({ botId: pip, userUuid: owner.uuid, appId, deviceId: first.id, on: false });
+    expect(await seatGoesWhile(first.id, pip, () => placeApp({ botId: pip, userUuid: owner.uuid, appId, deviceId: first.id, on: true }))).toMatchObject({ ok: false, status: 404 });
+
+    const second = await linked(owner, [pip, dot]);
+    expect(await seatGoesWhile(second.id, pip, () => saveApp({ botId: pip, userUuid: owner.uuid, ...dice({ name: 'Tea', symbol: 'cup' }) }))).toEqual({ ok: true, reason: 'no-device' });
+    expect(await prisma.brickDeviceAppPlace.count({ where: { deviceId: { in: [first.id, second.id] } } })).toBe(0);
+  });
+
+  it('goes back under the symbol it has now, when another app has since taken the old one', async () => {
+    const owner = await person('rami');
+    const pip = await brick(owner.id);
+    const device = await linked(owner, [pip]);
+    const { appId } = await saved(owner, pip, { source: 'one' });
+    await saved(owner, pip, { appId, symbol: 'ball', source: 'two' });
+    await saved(owner, pip, { name: 'New dice' });
+    const shown = async () => {
+      const list = await deviceApps(device.token, undefined);
+      return list.ok ? list.apps.map((app) => `${app.name} ${app.symbol}`).sort() : list.error;
+    };
+    expect(await backApp({ botId: pip, userUuid: owner.uuid, appId })).toMatchObject({ ok: true, revision: 3 });
+    expect(await appSource({ botId: pip, userUuid: owner.uuid, appId })).toMatchObject({ source: 'one', symbol: 'ball' });
+    expect(await shown()).toEqual(['Dice ball', 'New dice die']);
+    // And "Old one" on the device
+    expect(await appBack(device.token, appId, 3)).toEqual({ ok: true });
+    expect(await appSource({ botId: pip, userUuid: owner.uuid, appId })).toMatchObject({ source: 'two', symbol: 'ball' });
   });
 
   it('tells the device whether there is a good version to go back to', async () => {

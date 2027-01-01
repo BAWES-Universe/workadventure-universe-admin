@@ -165,13 +165,17 @@ export async function saveApp(input: { botId: unknown; userUuid: unknown; appId?
     const able = candidates.filter((device) => (device.appEngine ?? 0) >= version.engine);
     if (able.length === 0) return { ok: true, reason: 'needs-update' };
     await lockDevices(tx, able.map((device) => device.id));
-    if (await symbolTaken(tx, able.map((device) => device.id), version.symbol, version.look.colors[0])) return { ok: true, reason: 'symbol-taken' };
+    // Read again with the devices held: a seat can have gone, or a link ended, since the first read
+    const still = new Set((await devicesWith(tx, who)).map((device) => device.id));
+    const open = able.filter((device) => still.has(device.id));
+    if (open.length === 0) return { ok: true, reason: 'no-device' };
+    if (await symbolTaken(tx, open.map((device) => device.id), version.symbol, version.look.colors[0])) return { ok: true, reason: 'symbol-taken' };
 
     const app = await tx.brickDeviceApp.create({ data: { ownerId: who.ownerId, botId: who.botId, name: version.name, symbol: version.symbol } });
     await tx.brickDeviceAppVersion.create({ data: { appId: app.id, revision: 1, sha256: sha256Of(version.source), ...version, look: version.look as unknown as Prisma.InputJsonValue } });
     const placed: DeviceRef[] = [];
     const full: FullDevice[] = [];
-    for (const device of able) {
+    for (const device of open) {
       const there = await onDevice(tx, device.id);
       if (there.length >= APPS_PER_DEVICE) {
         full.push({ ...ref(device), apps: there.map((place) => ({ id: place.app.id, name: place.app.name })) });
@@ -195,9 +199,10 @@ export async function placeApp(input: { botId: unknown; userUuid: unknown; appId
     const who = await owned(tx, input.userUuid, input.botId);
     const app = who ? await ownApp(tx, who, input.appId) : null;
     if (!who || !app) return noApp;
+    // Held first: a seat that goes meanwhile would leave a place behind that nobody can take off
+    await lockDevice(tx, deviceId);
     const device = (await devicesWith(tx, who)).find((one) => one.id === deviceId);
     if (!device) return noApp;
-    await lockDevice(tx, deviceId);
     if (!on) {
       await tx.brickDeviceAppPlace.deleteMany({ where: { deviceId, appId: app.id } });
       return { ok: true as const };
@@ -233,11 +238,19 @@ export async function clearApp(input: { botId: unknown; userUuid: unknown; appId
   });
 }
 
-/** Brings the version before back, as a new revision. The one just left is then the one before. */
+/**
+ * Brings the version before back, as a new revision. The one just left is then the one before. Where another app on one of
+ * its devices has since taken the old symbol and colour, it keeps the ones it shows now. The caller holds `lockApps`.
+ */
 async function goBack(tx: Tx, app: { id: string; revision: number }): Promise<number | null> {
   const before = await tx.brickDeviceAppVersion.findUnique({ where: { appId_revision: { appId: app.id, revision: app.revision - 1 } } });
   if (!before) return null;
-  const { name, symbol, source, engine, uses, look } = before;
+  const { name, source, engine, uses } = before;
+  let { symbol, look } = before;
+  const places = await tx.brickDeviceAppPlace.findMany({ where: { appId: app.id }, select: { deviceId: true } });
+  if (await symbolTaken(tx, places.map((place) => place.deviceId), symbol, (look as unknown as AppLook).colors[0], app.id)) {
+    ({ symbol, look } = await tx.brickDeviceAppVersion.findUniqueOrThrow({ where: { appId_revision: { appId: app.id, revision: app.revision } } }));
+  }
   return revise(tx, app, { name, symbol, source, engine, uses, look: look as unknown as AppLook });
 }
 
