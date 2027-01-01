@@ -2,11 +2,10 @@ import { listedMedia, type ListingMedia, type PublicMedia } from './listing-prev
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import type { ArtifactKind } from '@/lib/artifacts';
-import { discoverListingSql, listOnDiscover, shelfClause, type ItemRef, type ListedItem, type ListOptions } from '@/lib/discover';
+import { discoverListingSql, listOnDiscover, type ItemRef, type ListedItem, type ListOptions } from '@/lib/discover';
 import { notFound } from '@/lib/discover-http';
 import { namesOnPages, personFields } from '@/lib/discover-credit';
-import { CHOSEN_TAGS_SQL, listShelves } from '@/lib/discover-shelves';
-import { TAG_SLUGS, tagCatalogue } from '@/lib/discover-tags';
+import { listShelves } from '@/lib/discover-shelves';
 
 type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
 export type Target = { kind: ItemRef['kind']; subjectId: string };
@@ -19,25 +18,9 @@ export interface DiscoverCard extends ListedItem, PublicMedia {
   starred: boolean;
 }
 
-/**
- * The categories, what is in them and the tag list. `used` and a category's `tags` count only what is listed right now, under the same
- * guard as the lists, so a chip never opens an empty list and never hints at something that is not shown.
- */
 export async function playerShelves() {
-  const inUse = await prisma.$queryRaw<{ shelfId: string; tags: string[] | null }[]>(Prisma.sql`
-    WITH listed AS (
-      SELECT sh."id" AS main, sh2."id" AS second, ${CHOSEN_TAGS_SQL} AS tags ${discoverListingSql(new Date())}
-    )
-    SELECT s.shelf AS "shelfId", array_agg(DISTINCT t.tag) FILTER (WHERE t.tag IS NOT NULL) AS tags
-    FROM (SELECT main AS shelf, tags FROM listed UNION ALL SELECT second, tags FROM listed) s
-    LEFT JOIN LATERAL unnest(s.tags) AS t(tag) ON TRUE
-    WHERE s.shelf IS NOT NULL
-    GROUP BY s.shelf`);
-  const used = new Map(inUse.map((row) => [row.shelfId, row.tags ?? []]));
-  const shelves = (await listShelves()).map(({ id, slug, label, artifactsOnly }) => ({
-    id, slug, label, artifactsOnly, used: used.has(id), tags: TAG_SLUGS.filter((tag) => used.get(id)?.includes(tag)),
-  }));
-  return { shelves: [{ id: 'new', slug: 'new', label: { en: 'New', ar: 'جديد' }, artifactsOnly: false, used: true, tags: [] as string[] }, ...shelves], ...tagCatalogue() };
+  const shelves = (await listShelves()).map(({ id, slug, label, artifactsOnly }) => ({ id, slug, label, artifactsOnly }));
+  return { shelves: [{ id: 'new', slug: 'new', label: { en: 'New', ar: 'جديد' }, artifactsOnly: false }, ...shelves] };
 }
 
 // O1 ships before the O2 migration. Until the maker tables exist nobody can have opted in,
@@ -62,7 +45,6 @@ const subjectId = Prisma.sql`COALESCE(i."artifact_id", i."brick_template_id")`;
 function searchClause(search: string | undefined, name: Prisma.Sql) {
   if (!search) return Prisma.empty;
   const document = Prisma.sql`concat_ws(' ', l."shown_title", ${name}, sh."label_en", sh."label_ar", array_to_string(sh."aliases", ' '),
-    sh2."label_en", sh2."label_ar", array_to_string(${CHOSEN_TAGS_SQL}, ' '),
     (SELECT tv."description" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = l."version_number"))`;
   return Prisma.sql`AND (to_tsvector('simple', ${document}) @@ plainto_tsquery('simple', ${search})
     OR strpos(lower(${document}), lower(${search})) > 0)`;
@@ -80,7 +62,7 @@ function cardFields(userId: string | null, profile: ReturnType<typeof listedPers
     OR EXISTS (SELECT 1 FROM "brick_template_stars" s WHERE s."user_id" = ${userId} AND s."template_id" = i."brick_template_id"))`;
   // A template goes by its shared version's name; a page by the Brick it was made with.
   return Prisma.sql`l."id" AS "listingId", ${kind} AS kind, ${subjectId} AS "subjectId", l."version_number" AS version,
-    l."listed_at" AS "listedAt", sh."id" AS "shelfId", sh2."id" AS "secondShelfId", ${CHOSEN_TAGS_SQL} AS tags, l."shown_title" AS title, a."kind" AS "artifactKind",
+    l."listed_at" AS "listedAt", sh."id" AS "shelfId", l."shown_title" AS title, a."kind" AS "artifactKind",
     pv.pictures AS "mediaKeys", pv.choice AS pick, pv.blank AS "blankTitle", pv.line AS introduction,
     ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
     CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${starred} AS starred`;
@@ -100,7 +82,7 @@ export async function discoverPage(options: ListOptions & { search?: string; for
   if (!page.items.length) return { items: [], next: page.next };
   // Even a just-selected id can already be private. Repeat the complete read guard and
   // shelf/search filter in the very statement that reads names and shown titles.
-  const shelf = shelfClause({ shelf: picks ? 'new' : options.shelf, tag: options.tag });
+  const shelf = picks || options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND sh."id" = ${options.shelf}`;
   const now = new Date();
   const items = await prisma.$queryRaw<(DiscoverCard & ListingMedia)[]>(Prisma.sql`
     SELECT ${cardFields(userId, profile)}

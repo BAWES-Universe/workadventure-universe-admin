@@ -116,6 +116,9 @@ model User {
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
   brickTeamsAdded    BrickTeam[]   @relation("BrickTeamAddedBy")
+  showcaseEntries ShowcaseEntry[]
+  showcasePasses  ShowcasePass[]
+
   @@map("users")
   // Drive space given to this person above the server's amount, in GB. Null: the server's.
   driveGb Int? @map("drive_gb")
@@ -428,11 +431,6 @@ model LibraryItem {
   platformRemovedAt     DateTime? @map("platform_removed_at")
   platformRemovedById   String?   @map("platform_removed_by")
   platformRemovedReason String?   @map("platform_removed_reason") @db.VarChar(500)
-  // Since when it takes each version its maker publishes (lib/library-follow.ts). Null: it changes only when its maker updates it.
-  // It only counts while the maker has been a member without a break since that moment.
-  followsSince     DateTime? @map("follows_since")
-  // The time of its maker's own withdrawal, when they took it out: only they put it back, also once their account is gone.
-  makerRemovedAt   DateTime? @map("maker_removed_at")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 
@@ -637,6 +635,8 @@ model Universe {
   emojis        UniverseEmoji[]
 
   brickTeams BrickTeam[]
+  showcase    Showcase?
+
   @@map("universes")
 }
 
@@ -1629,12 +1629,6 @@ model BrickItem {
   heldNoticeAt  DateTime? @map("held_notice_at")
   // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
   heldNoUsage   Boolean   @default(false) @map("held_no_usage")
-  heldTimes        Int       @default(0) @map("held_times")
-  heldToldUntil    DateTime? @map("held_told_until")
-  heldEventId      String?   @map("held_event_id") @db.VarChar(255)
-  heldDelivery     String?   @map("held_delivery") @db.VarChar(64)
-  heldGoOnRef      String?   @map("held_go_on_ref")
-  heldGoOnKey      String?   @map("held_go_on_key") @db.VarChar(64)
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
   failureNoticeAt DateTime? @map("failure_notice_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -5538,8 +5532,6 @@ model DiscoverShelf {
   autoItems  DiscoverItem[] @relation("DiscoverShelfAuto")
   makerItems DiscoverItem[] @relation("DiscoverShelfMaker")
   lockItems  DiscoverItem[] @relation("DiscoverShelfLock")
-  secondAutoItems  DiscoverItem[] @relation("DiscoverShelfSecondAuto")
-  secondMakerItems DiscoverItem[] @relation("DiscoverShelfSecondMaker")
 
   @@map("discover_shelves")
 }
@@ -5565,14 +5557,6 @@ model DiscoverItem {
   lockShelfId     String?   @map("lock_shelf_id")
   lockedById      String?   @map("locked_by_id")
   lockedAt        DateTime? @map("locked_at")
-  // The optional second category and the tags, each as the check suggested and as the maker answered
-  secondAutoId     String?  @map("second_auto_id")
-  makerSecondState String   @default("unanswered") @map("maker_second_state") @db.VarChar(12)
-  makerSecondId    String?  @map("maker_second_id")
-  autoTags         String[] @default([]) @map("auto_tags")
-  // Once the maker has answered, their list stands, an empty one included
-  tagsByMaker      Boolean  @default(false) @map("tags_by_maker")
-  makerTags        String[] @default([]) @map("maker_tags")
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
@@ -5581,8 +5565,6 @@ model DiscoverItem {
   shelfAuto     DiscoverShelf?  @relation("DiscoverShelfAuto", fields: [shelfAutoId], references: [id], onDelete: Restrict)
   makerShelf    DiscoverShelf?  @relation("DiscoverShelfMaker", fields: [makerShelfId], references: [id], onDelete: Restrict)
   lockShelf     DiscoverShelf?  @relation("DiscoverShelfLock", fields: [lockShelfId], references: [id], onDelete: Restrict)
-  secondAuto    DiscoverShelf?  @relation("DiscoverShelfSecondAuto", fields: [secondAutoId], references: [id], onDelete: Restrict)
-  makerSecond   DiscoverShelf?  @relation("DiscoverShelfSecondMaker", fields: [makerSecondId], references: [id], onDelete: Restrict)
   lockedBy      User?           @relation("DiscoverShelfLockedBy", fields: [lockedById], references: [id], onDelete: SetNull)
   listings      DiscoverListing[]
 
@@ -5676,7 +5658,7 @@ model DiscoverEvent {
   id        String   @id @default(uuid())
   itemId    String?  @map("item_id")
   listingId String?  @map("listing_id")
-  // listing | shelf | lock | shelf_record | setting | hold
+  // listing | shelf | lock | shelf_record | setting | hold | showcase_offer (counted against the hourly limit)
   kind      String   @db.VarChar(20)
   // The person who did it; null when Orbit did it by itself
   actorId   String?  @map("actor_id")
@@ -5684,6 +5666,7 @@ model DiscoverEvent {
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([itemId, createdAt])
+  @@index([actorId, kind, createdAt])
   @@map("discover_events")
 }
 
@@ -5818,8 +5801,6 @@ model DailyProfilePin {
   // When the owner published the version this pin was made for (artifacts.published_at). A later publication is a new
   // moment, so a pin never comes back by itself after the page was withdrawn and published again.
   publishedAt DateTime? @map("published_at")
-  // When it was pinned, or its reason last saved: the latest is shown at the top of the page. Null for a pin from before this.
-  pinnedAt DateTime? @map("pinned_at")
   publisher DailyPublisher @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@id([userId, artifactId])
@@ -6235,10 +6216,8 @@ model DriveTrash {
   @@map("drive_trash")
 }
 
-// Discover galleries. Every signed-in account has a maker row (lib/discover-makers.ts). It holds the web address; the name, bio and links on the
-// page are read from the person's profile. `name` and `bio` are what an earlier Orbit saved on the page itself: `enabled` keeps such a name as a
-// pen name until the person next saves their profile (lib/discover-credit.ts). Nothing new is written to any of the three.
-// The migration removes a person's rows on account deletion.
+// Discover galleries. A maker handle survives opting out. No avatar or personal
+// details are copied. The migration removes a person's rows on account deletion.
 model DiscoverMaker {
   userId   String  @id @map("user_id")
   handle   String  @unique @db.VarChar(39)
@@ -6374,4 +6353,120 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
+}
+
+// The Showcase of a universe: one public page of work its makers offered and an organiser added (lib/showcase.ts).
+// It points to the maker's own artifact or Brick template, never to a Library team copy, and shows only the version live on Discover.
+model Showcase {
+  universeId String    @id @map("universe_id")
+  intro      String    @default("") @db.VarChar(280)
+  // What last passed the automatic check, and where the words above stand: passed | checking | needs_changes | cant_verify
+  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
+  wordsState     String   @default("passed") @map("words_state") @db.VarChar(20)
+  wordsRevision  Int      @default(1) @map("words_revision")
+  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
+  // Set when an organiser closed it, or its universe turned private (a trigger); cleared when an organiser opens it again
+  closedAt   DateTime? @map("closed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  universe    Universe             @relation(fields: [universeId], references: [id], onDelete: Cascade)
+  collections ShowcaseCollection[]
+  entries     ShowcaseEntry[]
+
+  @@index([wordsState])
+  @@map("showcases")
+}
+
+model ShowcaseCollection {
+  id         String   @id @default(uuid())
+  universeId String   @map("universe_id")
+  title      String   @db.VarChar(120)
+  intro      String   @default("") @db.VarChar(280)
+  // As on Showcase. shownTitle is null until the words have passed once: until then only organisers see the collection
+  shownTitle     String?  @map("shown_title") @db.VarChar(120)
+  shownIntro     String   @default("") @map("shown_intro") @db.VarChar(280)
+  wordsState     String   @default("checking") @map("words_state") @db.VarChar(20)
+  wordsRevision  Int      @default(1) @map("words_revision")
+  wordsUpdatedAt DateTime @default(now()) @map("words_updated_at")
+  // anyone | members (who may see it), chosen when it is made and never changed. Members' words are never sent to the check
+  audience   String   @default("anyone") @db.VarChar(10)
+  position   Int
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  showcase Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
+  items    ShowcaseCollectionItem[]
+  offers   ShowcaseEntry[]
+
+  @@index([universeId, position])
+  @@index([wordsState])
+  @@map("showcase_collections")
+}
+
+// One work in one Showcase. In it when addedAt is set; offer "waiting" is the maker asking for it to be added (to the Showcase, or to
+// the collection named), "declined" is an organiser's "No thanks" the maker has not dismissed. audience is what the maker agreed to.
+model ShowcaseEntry {
+  id                String    @id @default(uuid())
+  universeId        String    @map("universe_id")
+  kind              String    @db.VarChar(20)
+  subjectId         String    @map("subject_id")
+  makerId           String    @map("maker_id")
+  audience          String    @default("anyone") @db.VarChar(10)
+  addedAt           DateTime? @map("added_at")
+  position          Int       @default(0)
+  offer             String?   @db.VarChar(10)
+  offerCollectionId String?   @map("offer_collection_id")
+  offeredAt         DateTime  @default(now()) @map("offered_at")
+  // The exact version a members-only entry is of; an "anyone" entry follows the live version on Discover and has none
+  version           Int?
+  // Who the waiting offer is for (null: anyone). audience above changes only when an organiser adds it
+  offerAudience     String?   @map("offer_audience") @db.VarChar(10)
+  // SHA-256 of the page a members-only version holds, so a page the Universe team removed stays out
+  contentHash       String?   @map("content_hash") @db.VarChar(64)
+
+  showcase        Showcase                 @relation(fields: [universeId], references: [universeId], onDelete: Cascade)
+  maker           User                     @relation(fields: [makerId], references: [id], onDelete: Cascade)
+  offerCollection ShowcaseCollection?      @relation(fields: [offerCollectionId], references: [id], onDelete: SetNull)
+  items           ShowcaseCollectionItem[]
+  passes          ShowcasePass[]
+
+  @@unique([universeId, kind, subjectId])
+  @@index([makerId])
+  @@index([offerCollectionId])
+  @@map("showcase_entries")
+}
+
+model ShowcaseCollectionItem {
+  collectionId String @map("collection_id")
+  entryId      String @map("entry_id")
+  position     Int
+
+  collection ShowcaseCollection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  entry      ShowcaseEntry      @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, entryId])
+  @@index([entryId])
+  @@map("showcase_collection_items")
+}
+
+// One member opening one members-only Showcase entry (lib/showcase-open.ts), at the address /af/<pass>/... Like LibraryPass it is
+// checked against the Universe's members on every request.
+model ShowcasePass {
+  id            String    @id @default(uuid())
+  // SHA-256 of the random part of the address. The address itself is never stored, so this table opens nothing.
+  tokenHash     String    @unique @map("token_hash") @db.VarChar(64)
+  entryId       String    @map("entry_id")
+  userId        String    @map("user_id")
+  versionNumber Int       @map("version_number")
+  cookieHash    String?   @map("cookie_hash") @db.VarChar(64)
+  redeemedAt    DateTime? @map("redeemed_at")
+  expiresAt     DateTime  @map("expires_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  entry ShowcaseEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  user  User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([entryId])
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("showcase_passes")
 }

@@ -231,7 +231,7 @@ export const gameZone = (headers: Pick<Headers, 'get'>): string | undefined => h
 /** `version`: the one the owner was looking at when they pressed Publish; the latest when left out. */
 export const publishSchema = z.object({ viewer: viewerSchema, version: versionNumber.nullish() }).strict();
 
-/** `shelf`, `second`: "auto" (Universe chooses), "none" or a shelf id. `tags`: "auto" or up to five tags. */
+/** `shelf`: "auto" (Universe chooses), "none" (New only) or a shelf id. */
 export const discoverSchema = z.object({ viewer: viewerSchema, ...discoverFields }).strict();
 
 export const deleteSchema = z.object({ viewer: viewerSchema }).strict();

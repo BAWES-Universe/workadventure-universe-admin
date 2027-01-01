@@ -16,7 +16,7 @@ import { FormSheet } from '../components/form-sheet';
 import { AiSheet, DefaultSheet } from '../ai-providers/grants/grants-sheets';
 import { SheetButtons, sendJson } from '../ai-providers/grants/grants-parts';
 import { dollarsText, microsOfDollars, usd } from '@/lib/grants-view';
-import { SHARED_NAME, bytesWords, moneyEachWords, ranOutWords, sharedState, universeAiMonthWords, type LimitsOverview, type RanOut, type SharedKey } from '@/lib/limits-overview-view';
+import { SHARED_NAME, bytesWords, moneyEachWords, ranOutWords, sharedState, type LimitsOverview, type RanOut, type SharedKey } from '@/lib/limits-overview-view';
 
 type Open = 'aiReplies' | 'computers' | 'files' | 'appUses' | 'instant' | SharedKey | null;
 
@@ -260,19 +260,11 @@ export default function LimitsPage() {
               <Row label={ar ? 'التطبيقات الفورية' : 'Instant Apps'} value={moneyEachWords(data.each.instant, ar)} onOpen={() => edit('instant')} />
             </Card>
             <Card icon={<Users className="h-5 w-5" />} title={ar ? 'للجميع' : 'Everyone together'}>
-              {data.universeAi !== undefined && (
-                <dl className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-t border-border py-3.5 text-sm">
-                  <dt>{ar ? 'ذكاء Universe الاصطناعي هذا الشهر' : 'Universe AI this month'}</dt>
-                  <dd className="text-muted-foreground">
-                    {data.universeAi === null ? (ar ? 'تعذّر عرض الإجمالي' : 'Total unavailable') : universeAiMonthWords(data.universeAi, ar)}
-                  </dd>
-                </dl>
-              )}
               {data.together.map((row) => {
                 const state = sharedState(row, ar);
                 return <Row key={row.key} label={sharedNames[row.key]} readOnly={row.accountBudget} value={state.words} share={state.share} onOpen={() => editShared(row.key)} />;
               })}
-              <p className="border-t border-border pt-3.5 text-sm text-muted-foreground">{ar ? 'يصلك تنبيه عند بلوغ 50% و75% و100% من كل حد مشترك.' : "You're told at 50%, 75% and 100% of each shared limit."}</p>
+              <p className="border-t border-border pt-3.5 text-sm text-muted-foreground">{ar ? 'يصلك تنبيه عند بلوغ 50% و75% و100%.' : "You're told at 50%, 75% and 100%."}</p>
             </Card>
           </div>
           <Link href="/admin/limits/safety" className="flex min-w-0 items-center gap-4 rounded-[22px] border border-border bg-card p-5" data-testid="limits-safety">

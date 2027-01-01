@@ -4,7 +4,6 @@ import { overview as grantsOverview } from '@/lib/grants-admin';
 import { REPLY_AMOUNT_SINCE_KEY, getServerLimitsOrThrow } from '@/lib/bot-limits';
 import { stopsRecordedFrom } from '@/lib/limit-stops';
 import { APP_AMOUNT_SINCE_KEY, getMeterSettingsStrict } from '@/lib/meter';
-import { universeAiMonth } from '@/lib/universe-ai-month';
 import { sharedLimits } from '@/lib/budget/state';
 import type { ShareItem } from '@/lib/budget/values';
 import { monthOf } from '@/lib/meter-values';
@@ -64,12 +63,8 @@ async function sameComputerAmountSince(from: Date, now: Date, amount: number | n
 export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsOverview> {
   // Every saved value is read strictly: a read that fails fails the page, so it never says "Not set" or a recommended number for a saved one
   const [limits, settings, code] = await Promise.all([getServerLimitsOrThrow(), getMeterSettingsStrict(prisma), getCodeJobLimitsStrict()]);
-  const [grants, universeAi, platform] = await Promise.all([
+  const [grants, platform] = await Promise.all([
     grantsOverview(now, { limits, settings }),
-    universeAiMonth(now).catch((error) => {
-      console.error('[Limits] Could not read monthly Universe AI spending:', error);
-      return null;
-    }),
     prisma.fundingAccount.findUnique({ where: { id: PLATFORM_ACCOUNT_ID }, select: { budgetMicros: true } }),
   ]);
   const month = monthOf(now);
@@ -130,7 +125,6 @@ export async function getLimitsOverview(now: Date = new Date()): Promise<LimitsO
       files: code.maxKeptBytesPerPerson,
       appUses: settings.appUseMemberCeilingMicros,
     },
-    universeAi,
     together: [
       shared('apps', 'share_apps', settings.appUseCeilingMicros),
       shared('computers', 'share_computers', settings.poolCeilingMicros),

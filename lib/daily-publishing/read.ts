@@ -31,8 +31,7 @@ function calendars(events: Entry[], items: (Item | null)[]) {
 }
 
 export async function publicPins(tx: Tx, userId: string) {
-  // The one pinned last is first: a page shows that one at its top
-  const pins = await tx.dailyProfilePin.findMany({ where: { userId }, orderBy: [{ pinnedAt: { sort: 'desc', nulls: 'last' } }, { artifactId: 'asc' }] });
+  const pins = await tx.dailyProfilePin.findMany({ where: { userId }, orderBy: { artifactId: 'asc' } });
   // A pin counts only for the publication it was made for: after a withdrawal and a new publication it is gone until chosen again
   const visible = await visibleItems(tx, pins.map(pin => ({ ...pin, teamCopyId: null, pinnedAt: pin.publishedAt })), { publicOwnerId: userId });
   return { pins: visible.flatMap((item, i) => item ? [{ ...item, why: pins[i].why }] : []) };
@@ -99,7 +98,7 @@ export async function savePin(tx: Tx, userId: string, artifactId: string, versio
     const publishedAt = available.publishedAt ?? null;
     await tx.dailyProfilePin.upsert({
       where: { userId_artifactId: { userId, artifactId } },
-      create: { userId, artifactId, version, why, publishedAt, pinnedAt: new Date() }, update: { version, why, publishedAt, pinnedAt: new Date() },
+      create: { userId, artifactId, version, why, publishedAt }, update: { version, why, publishedAt },
     });
   }
   return publicPins(tx, userId);
