@@ -1,4 +1,4 @@
-import { timeAgo, timeAgoShort } from '@/lib/time-ago';
+import { timeAgo, timeAgoShort, visitTimeAr } from '@/lib/time-ago';
 
 const now = new Date('2026-10-19T12:00:00Z');
 const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
@@ -21,4 +21,10 @@ describe('timeAgo', () => {
     expect(timeAgoShort(daysAgo(29), now)).toBe('4 w');
     expect(timeAgoShort(daysAgo(30), now)).toBe('1 mo');
   });
+});
+
+it('uses Arabic relative times on recent visitor and room cards', () => {
+  expect(visitTimeAr(now, now)).toBe('الآن');
+  expect(visitTimeAr(daysAgo(2), now)).toMatch(/يوم/);
+  expect(visitTimeAr(daysAgo(12), now)).toMatch(/أسبوع/);
 });

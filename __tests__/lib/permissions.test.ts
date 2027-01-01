@@ -75,3 +75,11 @@ describe('role permissions', () => {
     expect(withUniverse(reach.label, 'BAWES')).toBe('Reach all of BAWES');
   });
 });
+
+it('keeps the Apps permission about the action and its confirmation settings', () => {
+  expect(PERMISSIONS.find(info => info.key === 'BOTS_CHANGE_THINGS')).toMatchObject({
+    bit: 17,
+    label: 'Ask Bricks to create and edit in Apps',
+    description: "Ask a Brick to create or edit things in its connected Apps. The Brick's settings decide whether it asks first.",
+  });
+});
