@@ -71,9 +71,8 @@
 .groupHead span { font-size: 13px; color: hsl(var(--muted-foreground)); }
 
 /* Also in this world, on a room page: cards that swipe on a phone and sit in a grid on a wide screen. */
-.siblings { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(260px, 78%); gap: 12px; overflow-x: auto; margin-inline-end: -16px; padding-inline-end: 16px; scrollbar-width: none; }
-@media (hover: hover) and (pointer: fine) { .siblings { margin-inline-end: 0; padding-inline-end: 0; } }
-@media (min-width: 768px) { .siblings { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow: visible; margin-inline-end: 0; padding-inline-end: 0; } }
+.siblings { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(260px, 78%); gap: 12px; overflow-x: auto; margin-right: -16px; padding-right: 16px; scrollbar-width: none; }
+@media (min-width: 768px) { .siblings { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow: visible; margin-right: 0; padding-right: 0; } }
 .sib { display: grid; gap: 8px; align-content: start; padding: 16px; border-radius: 18px; border: 1px solid hsl(var(--border)); background: hsl(var(--card)); }
 .sibTop { display: flex; justify-content: flex-end; min-height: 18px; }
 .sibName { display: flex; align-items: center; gap: 10px; font-family: var(--font-display); font-size: 19px; font-weight: 700; }

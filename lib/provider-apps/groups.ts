@@ -1,5 +1,5 @@
 /**
- * The 15 groups people browse Apps by. The provider has about 100 categories; each one is folded into the groups below by plain words in
+ * The 14 groups people browse Apps by. The provider has about 100 categories; each one is folded into the groups below by plain words in
  * its name (a category may land in several, and an App with none goes to "other"). Plain English names only.
  */
 
@@ -15,7 +15,6 @@ export const GROUPS = [
   { key: 'money', name: 'Money' },
   { key: 'support', name: 'Support' },
   { key: 'data', name: 'Data' },
-  { key: 'search', name: 'Search' },
   { key: 'ai', name: 'AI' },
   { key: 'developer', name: 'Developer' },
   { key: 'other', name: 'Other' },
@@ -50,7 +49,6 @@ const RULES: Rule[] = [
   { group: 'money', words: ['accounting', 'payment', 'invoic', 'ecommerce', 'finance', 'expense'] },
   { group: 'support', words: ['customer support', 'help desk', 'forms & surveys'] },
   { group: 'data', words: ['analytics', 'business intelligence', 'databases', 'server monitoring', 'it operations'] },
-  { group: 'search', words: ['web search', 'search engine'] },
   { group: 'ai', words: ['artificial intelligence', '^ai'] },
   { group: 'developer', words: ['developer tools', 'security & identity', 'model context protocol'] },
 ];

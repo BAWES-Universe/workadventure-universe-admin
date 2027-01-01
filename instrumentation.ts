@@ -24,12 +24,6 @@ export async function register() {
     } catch (error) {
       console.error("[Apps] Could not give older connections their kind:", error instanceof Error ? error.message : "unknown");
     }
-    try {
-      const { startDisconnectedSignIns } = await import("./lib/disconnected-sign-ins");
-      startDisconnectedSignIns();
-    } catch {
-      console.error("[Apps] Could not start the disconnected sign-in sweep.");
-    }
     // Code jobs look after themselves: one that outlives its deadline or its process is ended and its workspace deleted by this timer,
     // so nothing depends on another service remembering to ask. A failure here never takes the server down.
     try {

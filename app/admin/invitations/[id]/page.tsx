@@ -219,6 +219,9 @@ export default function InvitationPage() {
           {world.description && <p className="text-[15px] text-foreground/85">{world.description}</p>}
           {world.members.length > 0 && (
             <div className="space-y-2 border-t border-border pt-3">
+              <p className="text-xs font-semibold text-muted-foreground">
+                Members<span className="font-normal"> · tap someone to see their card</span>
+              </p>
               <MembersCards
                 members={world.members}
                 total={world.counts.members}

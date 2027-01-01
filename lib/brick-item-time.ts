@@ -7,7 +7,9 @@
  *    set in. Travelling never moves it.
  *  - `every`: a number of minutes ("check every hour"), anchored on when it first fell due. It may keep to hours of the day
  *    (`from` and `to`, "8 AM to 11 PM", on the clock of the item's zone; `from` after `to` runs over midnight): it then runs
- *    at `from` and every so many minutes after it, up to `to`, and never outside them.
+ *    at `from` and every so many minutes after it, up to `to`, and is not started outside them. Two exceptions, both in
+ *    `claimWork`: one due inside them may be taken up as late as the time between two asks (the run at `to` itself is
+ *    only ever seen just after it), and a snooze is the person's own time, run when they said.
  *  - `none`: no timed check: a goal that waits for something (it says what in its own words).
  *
  * Clock changes: a time that does not exist (the clock jumps over it) runs at the next valid moment, which is the moment

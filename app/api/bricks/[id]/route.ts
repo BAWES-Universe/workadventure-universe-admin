@@ -7,7 +7,6 @@ import { brickJson, brickOwner } from '@/lib/brick-api';
 import { changeSettings, instructionsChange, instructionsTooLong, readSettings, standingOf } from '@/lib/brick-members';
 import { bodyOf, peopleRoute } from '@/lib/brick-people-api';
 import { listBricks } from '@/lib/brick-default';
-import { brickLookSchema, brickNameSchema, coversEdit, expectedBrickSchema, matchesBrick } from '@/lib/brick-self';
 import { deleteBrick } from '@/lib/brick-delete';
 import { ownsBrick } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel, keyVersionOf, type ProbedKey } from '@/lib/ai-provider-ref';
@@ -57,23 +56,18 @@ const brickBehaviorConfigSchema = z
  */
 const changeSchema = z
   .object({
-    name: brickNameSchema.optional(),
+    name: z.string().trim().min(1, 'name cannot be empty').max(100, 'name must be at most 100 characters').optional(),
     description: z.string().nullable().optional(),
     chatInstructions: z.string().nullable().optional(),
     enabled: z.boolean().optional(),
     /** Its look: a Brick look or a WOKA the game offers (the same check as when it is made). */
-    characterTextureId: brickLookSchema.optional(),
+    characterTextureId: z.string().trim().min(1).max(100, 'characterTextureId must be at most 100 characters').optional(),
     /** What it runs on: Universe AI or one of its owner's own keys, and the model on that key (null: the key's own). */
     aiProviderRef: z.string().max(100, 'aiProviderRef must be at most 100 characters').nullable().optional(),
     aiModel: z.string().trim().min(1, 'aiModel cannot be empty').max(255, 'aiModel must be at most 255 characters').nullable().optional(),
     behaviorType: z.enum(['idle', 'patrol', 'social']).optional(),
     behaviorConfig: brickBehaviorConfigSchema.optional(),
     companionTextureId: z.string().trim().min(1).max(100, 'companionTextureId must be at most 100 characters').nullable().optional(),
-    /**
-     * What the person was shown when they asked for this save (Undo on a "what changed" card): the save is made only while the
-     * Brick still is that, so it never puts old values over something changed since. Answers 409 when it is not.
-     */
-    expected: expectedBrickSchema.optional(),
   })
   .strict();
 
@@ -115,7 +109,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const parsed = changeSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return brickJson(request, { error: 'Invalid input data', details: parsed.error.issues }, 400);
     const change = parsed.data;
-    if (change.expected && !coversEdit(change.expected, change)) return brickJson(request, { error: 'Invalid input data' }, 400);
+
 
     // What it runs on is the owner's own key or Universe AI, judged by the rules a room bot's are, with its owner in place of a
     // room: no lend, all of the key's models (lib/ai-key-pay.ts)
@@ -141,9 +135,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       // the same order, so a save here and an edit of its key at the same moment never wait on each other. Only a save that can move it needs them
       // A key a model was checked on is taken with them (before the Brick's row, in the same order): a save that moves the Brick onto it compares that key's row at commit, so an edit of that key waits here
       if (movesIt) await (probed ? lockKeysOfRun(id, tx, lockRef, owner.userId, probed.keyId) : lockKeysOfRun(id, tx, lockRef, owner.userId));
-      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null; name: string; character_texture_id: string | null; chat_instructions: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model", "name", "character_texture_id", "chat_instructions" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null; chat_instructions: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model", "chat_instructions" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
-      if (change.expected && !matchesBrick(change.expected, held[0])) return { staleEdit: true as const };
       if (instructionsTooLong(change.chatInstructions, held[0].chat_instructions)) return { tooLong: true as const };
       // A model picked on its own was checked against the key it was on when it was read: when another save moved it since, that model may not be on the key it is on now
       if (change.aiModel !== undefined && change.aiProviderRef === undefined && held[0].ai_provider_ref !== brick.aiProviderRef) return { conflict: true as const };
@@ -208,7 +201,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (saved && ('conflict' in saved || 'keyChanged' in saved)) return brickJson(request, { error: changedWords }, 409);
     if (saved && 'again' in saved) saved = await attempt(saved.again ?? null);
     if (saved && 'tooLong' in saved) return brickJson(request, { error: 'Instructions can be at most 4,000 characters' }, 400);
-    if (saved && ('keyChanged' in saved || 'staleEdit' in saved)) return brickJson(request, { error: changedWords }, 409);
+    if (saved && 'keyChanged' in saved) return brickJson(request, { error: changedWords }, 409);
     if (saved && ('again' in saved || 'conflict' in saved)) throw new Error('The Brick moved again while it was being saved');
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);
     // What it runs on changed: the notices that said where it was are out of date

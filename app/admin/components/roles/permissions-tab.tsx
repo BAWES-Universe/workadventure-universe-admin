@@ -15,7 +15,6 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { cn } from '@/lib/utils';
-import { useArabic } from '../../hooks/use-arabic';
 import { PERMISSIONS, PERMISSION_GROUPS, flag, withUniverse, type PermissionInfo, type PermissionKey } from '@/lib/permissions';
 import {
   PERMISSION_TOTAL,
@@ -69,15 +68,9 @@ export function PermissionsTab({
   const isEveryone = role.builtIn && role.key === 'everyone';
   const wholeReason = isAdmin ? null : roleLockReason(role, viewer);
 
-  const arabic = useArabic();
-  const words = (info: PermissionInfo) => arabic && info.key === 'BOTS_CHANGE_THINGS'
-    ? { label: 'اطلب من بريك الإنشاء والتعديل في التطبيقات', description: 'اطلب من بريك إنشاء أشياء أو تعديلها في التطبيقات المتصلة به. تحدد إعداداته ما إذا كان يطلب الإذن أولًا.' }
-    : { label: withUniverse(info.label, universeName), description: withUniverse(info.description, universeName) };
-
   const needle = query.trim().toLowerCase();
   const matches = (info: PermissionInfo) =>
-    !needle || `${withUniverse(info.label, universeName)} ${withUniverse(info.description, universeName)}`.toLowerCase().includes(needle)
-      || (arabic && `${words(info).label} ${words(info).description}`.includes(needle));
+    !needle || `${withUniverse(info.label, universeName)} ${withUniverse(info.description, universeName)}`.toLowerCase().includes(needle);
 
   function set(key: PermissionKey, on: boolean) {
     const bit = flag(key);
@@ -126,7 +119,7 @@ export function PermissionsTab({
           <section key={group.group} aria-label={group.label} className="grid gap-2.5">
             <h3 className="orbit-display text-base font-bold">{group.label}</h3>
             {items.map((info) => {
-              const { label, description } = words(info);
+              const label = withUniverse(info.label, universeName);
               const reason = permissionLockReason(role, viewer, draft, info.key, universeName);
               // The reason for the whole role is said once above; a row says its own
               const rowReason = reason && reason !== wholeReason && !isAdmin ? reason : null;
@@ -141,7 +134,6 @@ export function PermissionsTab({
                   key={info.key}
                   htmlFor={id}
                   data-testid={`permission-${info.key}`}
-                  dir={arabic && info.key === 'BOTS_CHANGE_THINGS' ? 'rtl' : undefined}
                   className={cn(
                     'flex items-center gap-3 rounded-2xl border px-3.5 py-3',
                     owner ? 'border-[rgba(248,113,113,.4)] bg-[rgba(248,113,113,.07)]' : 'border-foreground/[.08] bg-foreground/[.04]',
@@ -154,7 +146,7 @@ export function PermissionsTab({
                       {label}
                     </strong>
                     <span id={`${id}-hint`} className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
-                      {description}
+                      {withUniverse(info.description, universeName)}
                       {owner && !locked && ' Asks you to confirm.'}
                     </span>
                     {from && (

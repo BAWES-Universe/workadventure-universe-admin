@@ -639,12 +639,6 @@ export function createComposioAdapter(options: ComposioOptions): ReadyMadeAdapte
         // Only a clean-up
       }
     },
-    async removeDisconnectedSignIn(providerAccountId) {
-      const url = `${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`;
-      const response = await doFetch(url, { method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(5000), redirect: 'error' });
-      if (response.ok || response.status === 404) return 'gone';
-      return response.status === 400 ? 'review' : 'retry';
-    },
     async dropConnectedAccount(providerAccountId) {
       try {
         await send(`${base}/connected_accounts/${encodeURIComponent(providerAccountId)}`, () => ({ method: 'DELETE', headers: { 'x-api-key': options.apiKey }, signal: AbortSignal.timeout(30_000), redirect: 'error' }));

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useContext, useMemo, useState, useSyncExternalStore } from 'react';
+import { useContext, useMemo, useState } from 'react';
 import { ArrowUpRight, EyeOff } from 'lucide-react';
 import type { LiveStatus, LivePlace, LiveView } from '@/lib/live-presence';
 import { cn } from '@/lib/utils';
@@ -11,7 +11,6 @@ import { Context, NameGlyph, Place, SectionHeader } from '../ds';
 import { PersonSheet } from '../person-sheet';
 import { WokaAvatar } from '../profile-card';
 import { DoorEnterIcon } from './door-enter-icon';
-import { useScrollRow } from '../orbit/scroll-row';
 import styles from './live.module.css';
 
 /**
@@ -20,11 +19,6 @@ import styles from './live.module.css';
  */
 
 const STATUS_LABEL: Record<LiveStatus, string> = { online: 'Online', busy: 'Busy', away: 'Away' };
-const STATUS_AR: Record<LiveStatus, string> = { online: 'متصل', busy: 'مشغول', away: 'بعيد' };
-const listen = (notify: () => void) => {
-  window.addEventListener('languagechange', notify);
-  return () => window.removeEventListener('languagechange', notify);
-};
 const FACES = 4;
 const EVERYWHERE = 'everywhere';
 const FRIENDS = 'friends';
@@ -52,8 +46,8 @@ function useVisit() {
   };
 }
 
-function Dot({ status, arabic = false }: { status: LiveStatus; arabic?: boolean }) {
-  return <i className={styles.dot} data-status={status} title={(arabic ? STATUS_AR : STATUS_LABEL)[status]} aria-hidden="true" />;
+function Dot({ status }: { status: LiveStatus }) {
+  return <i className={styles.dot} data-status={status} title={STATUS_LABEL[status]} aria-hidden="true" />;
 }
 
 function VisitButton({
@@ -88,7 +82,7 @@ function VisitButton({
   );
 }
 
-function PlaceCard({ place, friendsOnly = false, rtl }: { place: LivePlace; friendsOnly?: boolean; rtl: boolean }) {
+function PlaceCard({ place, friendsOnly = false }: { place: LivePlace; friendsOnly?: boolean }) {
   const faces = place.people.slice(0, FACES);
   // Friends view: the faces are your friends, so the rest of the room isn't counted as "more" of them.
   const more = friendsOnly ? Math.max(0, place.people.length - faces.length) : place.count - faces.length;
@@ -108,7 +102,7 @@ function PlaceCard({ place, friendsOnly = false, rtl }: { place: LivePlace; frie
         </div>
         <span className={styles.count}>
           <Dot status="online" />
-          {place.count} {rtl ? 'هنا' : 'here'}
+          {place.count} here
         </span>
       </div>
       <div className={styles.placeBottom}>
@@ -124,16 +118,16 @@ function PlaceCard({ place, friendsOnly = false, rtl }: { place: LivePlace; frie
           </span>
         )}
         {place.here ? (
-          <span className={styles.youHere}>{rtl ? 'أنت هنا' : 'You’re here'}</span>
+          <span className={styles.youHere}>You’re here</span>
         ) : (
-          <VisitButton place={place} label={rtl ? 'زيارة' : 'Visit'} className={styles.action} />
+          <VisitButton place={place} label="Visit" className={styles.action} />
         )}
       </div>
     </article>
   );
 }
 
-function PersonRow({ person, hereRoomId, onOpen, arabic }: { person: Person; hereRoomId: string | null; onOpen: () => void; arabic: boolean }) {
+function PersonRow({ person, hereRoomId, onOpen }: { person: Person; hereRoomId: string | null; onOpen: () => void }) {
   const { place } = person;
   return (
     <li className={styles.person} data-testid="live-person">
@@ -143,9 +137,8 @@ function PersonRow({ person, hereRoomId, onOpen, arabic }: { person: Person; her
         <span className={styles.who}>
           <strong>
             <span>{person.name}</span>
-            {person.you && <span className={styles.youTag}>{arabic ? 'أنت' : 'You'}</span>}
-            <Dot status={person.status} arabic={arabic} />
-            <span className="sr-only">{(arabic ? STATUS_AR : STATUS_LABEL)[person.status]}</span>
+            <Dot status={person.status} />
+            <span className="sr-only">{STATUS_LABEL[person.status]}</span>
           </strong>
           <span className={styles.where}>
             <Place kind="room" label={place.name} /> · <Place kind="universe" label={place.universe.name} /> › <Place kind="world" label={place.world.name} />
@@ -153,21 +146,19 @@ function PersonRow({ person, hereRoomId, onOpen, arabic }: { person: Person; her
         </span>
       </button>
       {place.roomId === hereRoomId ? (
-        <span className={styles.sameRoom}>{arabic ? 'هنا' : 'Here'}</span>
+        <span className={styles.sameRoom}>Here</span>
       ) : (
-        <VisitButton place={place} label={arabic ? 'اذهب' : 'Go'} className={styles.go} />
+        <VisitButton place={place} label="Go" className={styles.go} />
       )}
     </li>
   );
 }
 
 function Chips({
-  rtl,
   universes,
   value,
   onChange,
 }: {
-  rtl: boolean;
   universes: { id: string; name: string }[];
   value: string;
   onChange: (value: string) => void;
@@ -175,7 +166,7 @@ function Chips({
   return (
     <div className={styles.chips} role="group" aria-label="Show">
       <button type="button" className={styles.chip} aria-pressed={value === EVERYWHERE} onClick={() => onChange(EVERYWHERE)}>
-        {rtl ? 'كل الأماكن' : 'Everywhere'}
+        Everywhere
       </button>
       {universes.map((universe) => (
         <button
@@ -189,19 +180,19 @@ function Chips({
         </button>
       ))}
       <button type="button" className={styles.chip} aria-pressed={value === FRIENDS} onClick={() => onChange(FRIENDS)}>
-        {rtl ? 'الأصدقاء' : 'Friends'}
+        Friends
       </button>
     </div>
   );
 }
 
-function Note({ arabic }: { arabic: boolean }) {
+function Note() {
   return (
     <p className={styles.note}>
       <EyeOff size={13} aria-hidden="true" />
       <span>
-        {arabic ? 'فقط من يشاركون موقعهم في الغرف التي يمكنك دخولها.' : 'Only people who share where they are, in rooms you can enter.'}{' '}
-        <Link href="/admin/sharing">{arabic ? 'المشاركة' : 'Sharing'}</Link>
+        Only people who share where they are, in rooms you can enter.{' '}
+        <Link href="/admin/sharing">Sharing</Link>
       </span>
     </p>
   );
@@ -258,11 +249,6 @@ export function LiveNow({ layout }: { layout: Layout }) {
 
 /** The view itself, for a snapshot already in hand. */
 export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }) {
-  const arabic = useSyncExternalStore(
-    listen,
-    () => navigator.language.startsWith('ar') || document.documentElement.lang.startsWith('ar'),
-    () => false,
-  );
   const here = view.places.find((place) => place.here) ?? null;
   const universes = useMemo(() => {
     const seen = new Map<string, { id: string; name: string }>();
@@ -297,39 +283,27 @@ export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }
   const hereRoomId = here?.roomId ?? null;
   const empty = view.places.length === 0;
 
-  const limit = layout === 'all' ? Infinity : layout === 'home-inline' ? 5 : 4;
-  const peopleLimit = layout === 'all' ? Infinity : layout === 'home-column' ? 3 : 4;
-  const scroll = useScrollRow(
-    { en: 'live now', ar: 'مباشر الآن' },
-    places.slice(0, limit).map(place => place.roomId).join('|'),
-    layout === 'space' && places.length > 0,
-  );
   if (empty && layout === 'home-inline') return null;
 
-  const rtl = layout === 'space' && scroll.arabic;
-  const seeAll = layout === 'all' ? null : { href: '/admin/live', label: rtl ? 'عرض الكل' : 'See all' };
+  const limit = layout === 'all' ? Infinity : layout === 'home-inline' ? 5 : 4;
+  const peopleLimit = layout === 'all' ? Infinity : layout === 'home-column' ? 3 : 4;
+  const seeAll = layout === 'all' ? null : { href: '/admin/live', label: 'See all' };
 
   const placesSection = (
-    <section className={styles.section} dir={rtl ? 'rtl' : undefined} aria-labelledby={`live-${layout}-heading`} data-testid="live-now">
-      <div className="flex items-start gap-2">
-        <div className="min-w-0 flex-1">
-          <SectionHeader id={`live-${layout}-heading`} title={rtl ? 'مباشر الآن' : 'Live now'} count={total} action={seeAll} />
-        </div>
-        {scroll.arrows}
-      </div>
-      {!empty && <Chips rtl={rtl} universes={universes} value={active} onChange={setPicked} />}
+    <section className={styles.section} aria-labelledby={`live-${layout}-heading`} data-testid="live-now">
+      <SectionHeader id={`live-${layout}-heading`} title="Live now" count={total} action={seeAll} />
+      {!empty && <Chips universes={universes} value={active} onChange={setPicked} />}
       {empty ? (
         <p className={styles.empty}>Nobody is in a room you can enter right now. When people come in, they show up here.</p>
       ) : active === FRIENDS && places.length === 0 ? (
         <p className={styles.empty}>None of your friends are in a room you can enter right now. When one comes in, they show up here.</p>
       ) : (
         <div
-          {...(layout === 'space' && scroll.rowProps)}
-          className={layout === 'all' ? styles.placesGrid : layout === 'home-column' ? styles.places : cn(styles.placesScroll, layout === 'space' && scroll.edges)}
+          className={layout === 'all' ? styles.placesGrid : layout === 'home-column' ? styles.places : styles.placesScroll}
           data-wide-grid={layout === 'space' || undefined}
         >
           {places.slice(0, limit).map((place) => (
-            <PlaceCard rtl={rtl} key={place.roomId} place={place} friendsOnly={active === FRIENDS} />
+            <PlaceCard key={place.roomId} place={place} friendsOnly={active === FRIENDS} />
           ))}
         </div>
       )}
@@ -340,23 +314,23 @@ export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }
 
   // Nothing to list under Friends when none are online: the empty message above says so.
   const peopleSection = empty || (active === FRIENDS && people.length === 0) ? null : (
-    <section className={styles.section} aria-labelledby={`people-${layout}-heading`} data-testid="people-online" dir={arabic ? 'rtl' : 'ltr'} lang={arabic ? 'ar' : 'en'}>
+    <section className={styles.section} aria-labelledby={`people-${layout}-heading`} data-testid="people-online">
       <SectionHeader
         id={`people-${layout}-heading`}
-        title={arabic ? 'المتصلون الآن' : 'People online'}
+        title="People online"
         count={people.length}
-        action={layout === 'all' ? null : { href: '/admin/live#people', label: arabic ? 'عرض الكل' : 'See all' }}
+        action={layout === 'all' ? null : { href: '/admin/live#people', label: 'See all' }}
       />
       {people.length === 0 ? (
-        <p className={styles.empty}>{arabic ? 'لا يوجد هنا الآن سوى ضيوف وBricks.' : 'Only guests and Bricks here right now.'}</p>
+        <p className={styles.empty}>Only guests and Bricks here right now.</p>
       ) : (
         <ul className={styles.people} id={layout === 'all' ? 'people' : undefined}>
           {people.slice(0, peopleLimit).map((person) => (
-            <PersonRow key={person.uuid} person={person} arabic={arabic} hereRoomId={hereRoomId} onOpen={() => setOpened(person)} />
+            <PersonRow key={person.uuid} person={person} hereRoomId={hereRoomId} onOpen={() => setOpened(person)} />
           ))}
         </ul>
       )}
-      <Note arabic={arabic} />
+      <Note />
     </section>
   );
 

@@ -1,6 +1,5 @@
-.visitors { display: flex; gap: 6px; overflow-x: auto; margin-block: -6px 0; margin-inline: -6px -16px; padding-block: 6px 4px; padding-inline: 6px 16px; list-style: none; scrollbar-width: none; }
+.visitors { display: flex; gap: 6px; overflow-x: auto; margin: -6px -16px 0 -6px; padding: 6px 16px 4px 6px; list-style: none; scrollbar-width: none; }
 .visitors::-webkit-scrollbar { display: none; }
-@media (hover: hover) and (pointer: fine) { .visitors { margin-inline: 0; padding-inline: 0; } }
 .visitors li { flex: none; width: 76px; }
 .face { all: unset; box-sizing: border-box; display: grid; justify-items: center; align-content: start; gap: 3px; width: 100%; min-height: 44px; padding: 4px 2px; border-radius: 14px; text-align: center; cursor: pointer; }
 .face:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
