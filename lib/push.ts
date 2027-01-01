@@ -27,8 +27,8 @@ export interface PushOptions {
   urgency?: 'normal' | 'high';
   /** Only these of the person's devices (a direct message arrives once per device); all of them when left out. */
   deviceIds?: string[];
-  /** Recheck order and presence just before handing a job to Web Push. Remember only transient failures. */
-  job?: { current: () => Promise<boolean>; retry: (deviceId?: string) => void };
+  /** Recheck order and presence just before Web Push. Record acceptance before releasing the job claim. */
+  job?: { current: () => Promise<boolean>; accepted: (deviceId: string) => Promise<void>; retry: (deviceId?: string) => void };
 }
 
 const DAY = 24 * 60 * 60;
@@ -96,7 +96,6 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
       devices.map(async (device) => {
         try {
           await webpush.sendNotification({ endpoint: device.endpoint, keys: { p256dh: device.p256dh, auth: device.auth } }, payload, sendOptions);
-          return device.id;
         } catch (error) {
           if (error instanceof WebPushError && (error.statusCode === 404 || error.statusCode === 410)) {
             await prisma.pushDevice.deleteMany({ where: { id: device.id } });
@@ -106,6 +105,15 @@ export async function sendPush(userId: string, kind: PushKind, message: PushMess
           }
           return null;
         }
+        if (options.job) {
+          try {
+            await options.job.accepted(device.id);
+          } catch {
+            // Delivery may already be visible. Retry with the same topic, tag and sequence.
+            options.job.retry(device.id);
+          }
+        }
+        return device.id;
       }),
     );
     const delivered = results.filter((id): id is string => id !== null);

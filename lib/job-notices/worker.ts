@@ -24,6 +24,7 @@ interface Claim {
   changedAt: Date;
   claim: string;
   retryOnly: string[];
+  acceptedBy: string[];
 }
 
 const home = { ownerId: true, roomId: true, deletedAt: true } as const;
@@ -101,7 +102,9 @@ async function dispatch(row: Claim, clock: () => Date): Promise<Retry | null> {
     where: { userId, enabled: true, ...(row.retryOnly.length ? { id: { in: row.retryOnly } } : {}) },
     select: { id: true, endpoint: true, label: true },
   });
-  const deviceIds = devices.filter(device => receivesState(update.state, device)).map(device => device.id);
+  // A worker may have stopped after individual devices answered but before releasing its claim.
+  const accepted = new Set(row.acceptedBy);
+  const deviceIds = devices.filter(device => !accepted.has(device.id) && receivesState(update.state, device)).map(device => device.id);
   if (!deviceIds.length) return null;
   const language = await prisma.userPreference.findUnique({
     where: { userId_key: { userId, key: 'language' } }, select: { value: true },
@@ -116,6 +119,13 @@ async function dispatch(row: Claim, clock: () => Date): Promise<Retry | null> {
     ttl: working ? 0 : Math.floor((expires - now.getTime()) / 1000),
     job: {
       retry: (id) => { if (id) failed.push(id); else unavailable = true; },
+      accepted: async (id) => {
+        // An older send finishing out of order must not suppress a newer sequence on this device.
+        await prisma.jobNotice.updateMany({
+          where: { source: row.source, id: row.id, claim: row.claim, sequence: row.sequence },
+          data: { acceptedBy: { push: id } },
+        });
+      },
       current: async () => {
         // The job could have ended, been paused or deleted while looking up devices. Last check before Web Push.
         const [live, activity, preferences] = await Promise.all([latest(row, clock()), getActivity(userId), getPushSettings(userId)]);
@@ -148,14 +158,15 @@ export async function sendNextJobNotice(clock: () => Date = () => new Date()): P
     )
     UPDATE job_notices AS n SET claim = ${randomUUID()}, lease_until = ${new Date(now.getTime() + GRACE)}
       FROM next WHERE (n.source, n.id) = (next.source, next.id)
-    RETURNING n.source, n.id, n.sequence, n.changed_at AS "changedAt", n.claim, n.retry_only AS "retryOnly"`;
+    RETURNING n.source, n.id, n.sequence, n.changed_at AS "changedAt", n.claim, n.retry_only AS "retryOnly", n.accepted_by AS "acceptedBy"`;
   if (!row) return false;
   const retry = await dispatch(row, clock);
   // Clear only our version. A newer change keeps its due date even if it arrived just before this acknowledgement.
   const where = { source: row.source, id: row.id, claim: row.claim };
   const release = { claim: null, leaseUntil: null };
   const { count } = await prisma.jobNotice.updateMany({
-    where: { ...where, sequence: row.sequence }, data: { ...release, dueAt: retry?.dueAt ?? null, retryOnly: retry?.retryOnly ?? [] },
+    where: { ...where, sequence: row.sequence },
+    data: { ...release, dueAt: retry?.dueAt ?? null, retryOnly: retry?.retryOnly ?? [], ...(!retry ? { acceptedBy: [] } : {}) },
   });
   if (!count) await prisma.jobNotice.updateMany({ where, data: release });
   return true;

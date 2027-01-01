@@ -9,6 +9,7 @@ CREATE TABLE "job_notices" (
   "claim" TEXT,
   "lease_until" TIMESTAMP(3),
   "retry_only" TEXT[] DEFAULT ARRAY[]::TEXT[],
+  "accepted_by" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
   CONSTRAINT "job_notices_pkey" PRIMARY KEY ("source", "id")
 );
 CREATE INDEX "job_notices_due_at_idx" ON "job_notices" ("due_at");
@@ -36,7 +37,7 @@ BEGIN
     IF NEW.status NOT IN ('running', 'waiting', 'done') OR NEW.started_at IS NULL
        OR (NEW.status = 'running' AND NEW.handover_seq > 0)
     THEN
-      UPDATE "job_notices" SET "sequence" = "sequence" + 1, "due_at" = NULL, "retry_only" = '{}'
+      UPDATE "job_notices" SET "sequence" = "sequence" + 1, "due_at" = NULL, "retry_only" = '{}', "accepted_by" = '{}'
         WHERE "source" = TG_TABLE_NAME AND "id" = NEW.id AND "due_at" IS NOT NULL;
       RETURN NULL;
     END IF;
@@ -51,7 +52,7 @@ BEGIN
   INSERT INTO "job_notices" ("source", "id", "changed_at", "due_at")
     VALUES (TG_TABLE_NAME, NEW.id, changed, due)
     ON CONFLICT ("source", "id") DO UPDATE
-      SET "sequence" = "job_notices"."sequence" + 1, "changed_at" = changed, "due_at" = due, "retry_only" = '{}';
+      SET "sequence" = "job_notices"."sequence" + 1, "changed_at" = changed, "due_at" = due, "retry_only" = '{}', "accepted_by" = '{}';
   RETURN NULL;
 END;
 $$;

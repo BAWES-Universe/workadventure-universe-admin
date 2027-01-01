@@ -149,6 +149,89 @@ db('long job changes', () => {
     expect(await sendNextJobNotice(() => new Date(Date.now() + 130_000))).toBe(false);
   });
 
+  const afterLease = () => sendNextJobNotice(() => new Date(Date.now() + 65_000));
+  const interruptAfterSend = () => {
+    const actual: typeof sendPush = jest.requireActual('@/lib/push').sendPush;
+    jest.mocked(sendPush).mockImplementationOnce(async (...args) => {
+      await actual(...args);
+      throw new Error('worker stopped before release');
+    });
+  };
+
+  it('reclaims an interrupted claim once, after the lease ends', async () => {
+    const { id } = await job();
+    jest.mocked(sendPush).mockRejectedValueOnce(new Error('worker stopped before send'));
+    await expect(next()).rejects.toThrow('worker stopped before send');
+    expect(await next()).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    expect((await Promise.all([afterLease(), afterLease()])).sort()).toEqual([false, true]);
+    expect(payloads()).toEqual([expect.objectContaining({ tag: `job:${id}`, job: expect.objectContaining({ sequence: 1 }) })]);
+    expect(await afterLease()).toBe(false);
+  });
+
+  it('retains only outstanding deliveries after an interrupted send to two devices', async () => {
+    await device('Chrome on Windows');
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    send.mockRejectedValueOnce(new Error('offline'));
+    const { id } = await job();
+    interruptAfterSend();
+    await expect(next()).rejects.toThrow('worker stopped before release');
+    const saved = () => prisma.jobNotice.findUniqueOrThrow({ where: { source_id: { source: 'computer_jobs', id } } });
+    expect((await saved()).acceptedBy).toHaveLength(1);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(await next()).toBe(false);
+    expect(await afterLease()).toBe(true);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][0].endpoint).toBe(send.mock.calls[0][0].endpoint);
+    expect(payloads()[2]).toEqual(payloads()[0]);
+    expect(await saved()).toMatchObject({ claim: null, dueAt: null, acceptedBy: [], retryOnly: [] });
+  });
+
+  it('does not resend a completed delivery after losing its final acknowledgement', async () => {
+    const { id } = await job();
+    await prisma.computerJob.update({ where: { id }, data: { status: 'done', endedAt: new Date() } });
+    interruptAfterSend();
+    await expect(next()).rejects.toThrow('worker stopped before release');
+    expect(await afterLease()).toBe(true);
+    expect(await afterLease()).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(payloads()[0].job).toMatchObject({ state: 'done', sequence: 2 });
+  });
+
+  it('keeps the same card identity if Web Push accepts but the receipt cannot be saved', async () => {
+    const { id } = await job();
+    await prisma.computerJob.update({ where: { id }, data: { status: 'done', endedAt: new Date() } });
+    const actual: typeof sendPush = jest.requireActual('@/lib/push').sendPush;
+    jest.mocked(sendPush).mockImplementationOnce(async (user, kind, message, options) => {
+      if (!options?.job) throw new Error('expected a job');
+      return actual(user, kind, message, {
+        ...options,
+        job: { ...options.job, accepted: async () => { throw new Error('receipt unavailable'); } },
+      });
+    });
+    await next();
+    expect(await next()).toBe(false);
+    expect(await afterLease()).toBe(true);
+    expect(await afterLease()).toBe(false);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(payloads()[0]).toMatchObject({ tag: `job:${id}`, job: { state: 'done', sequence: 2 } });
+    expect(payloads()[1]).toEqual(payloads()[0]);
+    expect(send.mock.calls[1][2].topic).toBe(send.mock.calls[0][2].topic);
+    expect(send.mock.calls[1][2].TTL).toBeLessThan(send.mock.calls[0][2].TTL);
+  });
+
+  it('keeps a newer result after a crash and ignores a redundant progress write', async () => {
+    const { id } = await job();
+    interruptAfterSend();
+    await expect(next()).rejects.toThrow('worker stopped before release');
+    await prisma.computerJob.update({ where: { id }, data: { stepDone: 4, stepTotal: 10 } });
+    await prisma.computerJob.update({ where: { id }, data: { status: 'done', endedAt: new Date() } });
+    expect(await next()).toBe(false);
+    expect(await afterLease()).toBe(true);
+    expect(await afterLease()).toBe(false);
+    expect(payloads().map(card => [card.job.sequence, card.job.state])).toEqual([[1, 'working'], [2, 'done']]);
+  });
+
   it('keeps a completion queued when the previous send is still running', async () => {
     const { id } = await job();
     let otherWorker: boolean | undefined;
