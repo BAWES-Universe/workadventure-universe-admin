@@ -121,7 +121,7 @@ run('finding 1 (GPT round 6): one request, one job, through every retry, in a re
     expect(await jobsOf(sara)).toEqual([{ id: a.job.id, startKey: keyA, startAckedAt: null, status: 'done' }]);
     expect((await look(sara, keyA)).started).toMatchObject({ id: a.job.id, status: 'done' });
     const keyB = key();
-    const b = await post(sara, keyB, 'Check the schedule', sentNow());
+    const b = await post(sara, keyB, 'Check the schedule', ahead());
     expect(b).toMatchObject({ ok: true, job: { status: 'running' } });
     expect(b.job.id).not.toBe(a.job.id);
     // Replays start nothing: each key answers its own job
@@ -138,7 +138,7 @@ run('finding 1 (GPT round 6): one request, one job, through every retry, in a re
     // Sent before the job ended: it may be the same ask sent twice, so no second job is paid for
     const keyB = key();
     await finishJob(a.job.id, 'done', new Date(Date.now() + 1000));
-    const b = await post(sara, keyB, 'Check the schedule', sentNow());
+    const b = await post(sara, keyB, 'Check the schedule', ahead());
     expect(b).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id, status: 'done', state: 'done', attempt: keyA } });
     expect(await attemptOf(sara, keyB)).toMatchObject({ state: 'answered', jobId: a.job.id });
     expect(await post(sara, keyB, 'Check the schedule')).toEqual(b);
@@ -150,29 +150,29 @@ run('finding 1 (GPT round 6): one request, one job, through every retry, in a re
     expect((await post(sara, keyB, 'Check the schedule')).job.id).toBe(a.job.id);
   });
 
-  // The key's time and the header are on the sender's clock, the job's end on ours: they are compared on one
-  const sentNow = (off = 0) => ({ 'x-computer-sent-at': String(Date.now() + off) });
+  // The key's time is on the sender's clock, the job's end on ours. The sender bounds how far ahead its clock can be: its lead, plus the way our last answer took to reach it
+  const ahead = (off = 0) => ({ 'x-computer-clock-ahead': String(off + 500) });
 
   it.each([['ahead', 4 * 60_000], ['behind', -4 * 60_000]])('#1114: a sender whose clock is minutes %s is read by its clock, not ours', async (_way, off) => {
     const sara = await owner(`skew-over-${off > 0 ? 'a' : 'b'}`);
-    const a = await post(sara, key(Date.now() + off), 'Prepare the preview', sentNow(off));
+    const a = await post(sara, key(Date.now() + off), 'Prepare the preview', ahead(off));
     expect(a).toMatchObject({ ok: true });
     await finishJob(a.job.id, 'done', new Date(Date.now() - 60_000));
     // Sent after it ended: its own job
-    const b = await post(sara, key(Date.now() + off), 'Check the schedule', sentNow(off));
+    const b = await post(sara, key(Date.now() + off), 'Check the schedule', ahead(off));
     expect(b).toMatchObject({ ok: true });
     expect(b.job.id).not.toBe(a.job.id);
 
     // Sent while it was on, and it ended before this arrived: answered with it, whatever the sender's clock says
     const omar = await owner(`skew-on-${off > 0 ? 'a' : 'b'}`);
-    const first = await post(omar, key(Date.now() + off), 'Prepare the preview', sentNow(off));
+    const first = await post(omar, key(Date.now() + off), 'Prepare the preview', ahead(off));
     const asked = key(Date.now() + off - 20_000);
     await finishJob(first.job.id, 'done', new Date(Date.now() - 10_000));
-    expect(await post(omar, asked, 'Check the schedule', sentNow(off))).toMatchObject({ ok: false, reason: 'earlier', job: { id: first.job.id } });
+    expect(await post(omar, asked, 'Check the schedule', ahead(off))).toMatchObject({ ok: false, reason: 'earlier', job: { id: first.job.id } });
   });
 
-  it('#1114: a sender that does not say what its clock reads is answered with the finished job, as before', async () => {
-    const sara = await owner('no-clock');
+  it('#1114: a sender that does not bound its clock is answered with the finished job, as before', async () => {
+    const sara = await owner('no-bound');
     const a = await post(sara, key(), 'Prepare the preview');
     await finishJob(a.job.id, 'done', new Date(Date.now() - 60_000));
     expect(await post(sara, key(), 'Check the schedule')).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id } });

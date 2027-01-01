@@ -902,13 +902,14 @@ export async function bringJobFiles(jobId: string, input: { epoch?: number | nul
   const settleRemoving = async (row: { id: string; name: string }): Promise<'dropped' | 'failed' | 'look'> => {
     const gone = await live.provider.exec(live.job.ref, removeOneCommand(jobId, row.name), { timeoutMs: 30_000 }).catch(() => null);
     const to = gone?.exitCode === 0 ? ('dropped' as const) : ('failed' as const);
-    const settled = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'removing' }, data: { state: to } });
+    // This removal's own row only: one put back since has another name (`giveFileIn`)
+    const settled = await prisma.computerJobInput.updateMany({ where: { id: row.id, name: row.name, state: 'removing' }, data: { state: to } });
     return settled.count === 0 ? 'look' : to;
   };
   // Takes a copy of a file that is gone off the computer, and says what this request answers. The row is marked BEFORE anything is removed: a request about to give its path sees the copy is not good any more
   const takeBack = async (row: { id: string; name: string; added: boolean; botFileId: string }, why: CopyFailure): Promise<Extract<Brought, { ok: false }>> => {
     if (row.added && carried.has(row.botFileId)) {
-      const marked = await prisma.computerJobInput.updateMany({ where: { id: row.id, state: 'copied' }, data: { state: 'removing', failWhy: why, copyingAt: null, claimId: null } });
+      const marked = await prisma.computerJobInput.updateMany({ where: { id: row.id, name: row.name, state: 'copied' }, data: { state: 'removing', failWhy: why, copyingAt: null, claimId: null } });
       // Not this request's to take off (the job's end or another request has it), or nothing may be sent now: the row says what is left to do
       if (marked.count === 0 || !(await mayReach())) return { ok: false, reason: 'not_running' };
       // Off the computer (or settled by another request): the runner looks again, and finds the job with its other files. `not_running` is its sign to look at the job and ask once more (it ends nothing)

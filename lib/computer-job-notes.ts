@@ -158,6 +158,7 @@ async function noteIn(tx: Prisma.TransactionClient, jobId: string, row: NonNulla
 
 /**
  * The file a note brought goes on the job's own list, to be copied onto the computer before the agent reads the note. One given already stays as it is; one whose copy failed or was taken off is tried again.
+ * One taken off by itself, or being taken off (`removing`), comes back under a NEW name: a removal still on its way names the old path, and can neither delete the new copy nor settle its row.
  * One taken back AFTER its copy stays so: the job's folder went with it, and the job ends on it.
  */
 async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { id: string; name: string; bytes: number; number: number }): Promise<void> {
@@ -166,7 +167,11 @@ async function giveFileIn(tx: Prisma.TransactionClient, jobId: string, file: { i
     // Its name on the job is its name on the computer, chosen now, with the job held: two files of one name never write over each other, and a path is always rebuilt from the name alone (an older server does the same)
     const others = await tx.computerJobInput.findMany({ where: { jobId }, select: { name: true } });
     await tx.computerJobInput.create({ data: { jobId, botFileId: file.id, name: freeName(file.name.slice(0, 255), others.map((one) => one.name)), bytes: file.bytes, added: true, fileNumber: file.number } });
-  } else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'dropped' || given.state === 'removed') await tx.computerJobInput.update({ where: { id: given.id }, data: { state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true, ...(given.copiedAt ? { arrivedBeforeAt: given.copiedAt } : {}) } });
+  } else if ((given.state === 'failed' && given.copiedAt === null) || given.state === 'removing' || given.state === 'dropped' || given.state === 'removed') {
+    const takenAlone = given.state === 'removing' || given.state === 'dropped';
+    const name = takenAlone ? freeName(file.name.slice(0, 255), (await tx.computerJobInput.findMany({ where: { jobId }, select: { name: true } })).map((one) => one.name)) : undefined;
+    await tx.computerJobInput.update({ where: { id: given.id }, data: { ...(name ? { name } : {}), state: 'pending', failWhy: null, copyingAt: null, claimId: null, copiedAt: null, added: true, ...(given.copiedAt ? { arrivedBeforeAt: given.copiedAt } : {}) } });
+  }
 }
 
 /** Cancels exactly one turn of the agent on a Brick's machine. Best effort: a turn already over, or a machine that does not answer, is not an error. Never throws. */

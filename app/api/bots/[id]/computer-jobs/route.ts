@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { requireServiceToken } from '@/lib/service-tokens';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { ackStart, canonicalStartKey, computerView, earlierUnconfirmedStart, refuseAttempt, registerStart, retireStartKey, startAnsweredBefore, startJob, startKeyHasJob, startedJobFor, storedStartAnswer, type Registration, type Started } from '@/lib/computer';
-import { askedOnOurClock, ISSUE_SKEW_MS, issuedOfKey, START_SENT_AT_HEADER, startAnswerBody } from '@/lib/computer-start-answer';
+import { askedOnOurClock, ISSUE_SKEW_MS, issuedOfKey, START_CLOCK_AHEAD_HEADER, startAnswerBody } from '@/lib/computer-start-answer';
 import { startStateOf } from '@/lib/computer-values';
 import { ownerSpendAllowed } from '@/lib/spend-rules';
 import { carryOnFrom, endedJobs, ENDED_MAX, retryCandidate } from '@/lib/computer-continue';
@@ -226,7 +226,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const startKey = attempt?.success ? await canonicalStartKey(id, person.personId, attempt.data) : null;
     const startIssued = acking && startKey ? (issuedOfKey(startKey) ?? issued) : null;
     // When they asked, on this server's clock: what says a finished job was over before it (#1114)
-    const asked = askedOnOurClock(startIssued, request.headers.get(START_SENT_AT_HEADER), began);
+    const asked = askedOnOurClock(startIssued, request.headers.get(START_CLOCK_AHEAD_HEADER));
     const fileRef = parsed.data.files?.length ? parsed.data.files[0].ref : null;
     // Whether the answering job lacks the file this request named (a "try again" already carried on). A look that fails is tried once more, and then nothing is answered: neither
     // "it has it" nor "it was not taken" is known, and the game asks again by the key

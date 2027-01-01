@@ -2064,7 +2064,7 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await tell(sara, jobId, [{ ref: fresh.number }])).toMatchObject({ ok: true });
       const rows = await prisma.computerJobInput.findMany({ where: { jobId } });
       expect(await bringJobFiles(jobId, { links: Object.fromEntries(rows.map((row) => [row.id, LINK])) })).toMatchObject({ ok: true, ready: [{}, {}] });
-      return { jobId, old };
+      return { jobId, old, sara };
     }
 
     it('a file carried over from the job before that is removed costs the new job that file only: it alone is taken off, the job goes on and is told', async () => {
@@ -2093,6 +2093,28 @@ run('a chat file on the computer for one job, in a real database', () => {
       expect(await prisma.computerJobInput.findFirstOrThrow({ where: { jobId } })).toMatchObject({ state: 'pending', copiedAt: null, arrivedBeforeAt: expect.any(Date) });
       await finishJob(jobId, 'done');
       expect((await jobsNow(sara.brickId, sara.id)).ended.find((job) => job.id === jobId)).toMatchObject({ brought: ['old.mp3'], missed: [] });
+    });
+
+    it('a file put back while its removal is still on its way comes back under a new name: that removal can neither delete it nor settle it', async () => {
+      const { jobId, old, sara } = await carriedOn('putback');
+      const row = await prisma.computerJobInput.findFirstOrThrow({ where: { jobId, name: 'old.mp3' } });
+      await prisma.computerJobInput.update({ where: { id: row.id }, data: { state: 'removing', failWhy: 'gone' } });
+      let told = false;
+      fake.execAnswer = async (command) => {
+        if (!told && command === removeOneCommand(jobId, 'old.mp3')) {
+          told = true;
+          expect(await tell(sara, jobId, [{ ref: old.number }])).toMatchObject({ ok: true });
+        }
+        return {};
+      };
+      expect(await bringJobFiles(jobId, {})).toEqual({ ok: false, reason: 'not_running' });
+      expect(told).toBe(true);
+      const back = await prisma.computerJobInput.findUniqueOrThrow({ where: { id: row.id } });
+      expect(back).toMatchObject({ state: 'pending', failWhy: null });
+      expect(back.name).not.toBe('old.mp3');
+      fake.commands.length = 0;
+      expect(await bringJobFiles(jobId, { links: { [row.id]: LINK } })).toMatchObject({ ok: true, ready: expect.arrayContaining([expect.objectContaining({ name: back.name })]) });
+      expect(fake.commands.some((entry) => entry.command === removeOneCommand(jobId, back.name))).toBe(false);
     });
 
     /** The server stopped after the file was marked as taken back and before the computer answered the removal. */
