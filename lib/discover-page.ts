@@ -1,6 +1,7 @@
 import { discoverPage } from './discover-browse';
 import { publicCollection, withFaces } from './discover-collections';
 import { createHash } from 'node:crypto';
+import { brickCalled } from './artifact-labels';
 import { publicMaker } from './discover-makers';
 import { GalleryError, noStore } from './discover-gallery';
 import { getPlayOrigin, ownOrigin } from './origin-policy';
@@ -45,8 +46,9 @@ type Words = typeof headings.en;
 /** The one credit: the person with the Brick that made it, or whichever of the two may be named. A template is credited to its maker alone. */
 function creditLine(w: Words, kind: string, makerName: string | null, brickName: string | null) {
   if (kind === 'brick_template') return makerName;
-  if (makerName && brickName) return w.withBrick.replace('{person}', () => makerName).replace('{brick}', () => brickName);
-  return makerName ?? brickName;
+  const brick = brickName && brickCalled(brickName);
+  if (makerName && brick) return w.withBrick.replace('{person}', () => makerName).replace('{brick}', () => brick);
+  return makerName ?? brick;
 }
 
 function card(w: Words, kind: string, id: string, version: number, title: string, credit?: string | null, src?:string|null) {
