@@ -5,7 +5,7 @@ import { join } from 'path';
  * The app wakes migration locks `brick_items` (the new table's foreign key) and `brick_item_runs` (the new column): a lock
  * limit around both, and items before their runs, the order the app takes them. No database needed.
  */
-const statements = readFileSync(join(process.cwd(), 'prisma/migrations/20261223180000_app_wakes/migration.sql'), 'utf8')
+const statements = readFileSync(join(process.cwd(), 'prisma/migrations/20270106091200_app_wakes/migration.sql'), 'utf8')
   .replace(/^\s*--.*$/gm, '')
   .split(';')
   .map((statement) => statement.trim())

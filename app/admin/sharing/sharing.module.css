@@ -28,3 +28,13 @@
 .option[aria-selected='true'] { background: rgb(134 41 252 / .16); border-color: rgb(167 139 250 / .45); color: hsl(var(--foreground)); font-weight: 700; }
 .optionLabel { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .option svg { flex: none; margin-inline-start: auto; }
+/* The game's switch: a violet track with a white knob when on. The hit area is taller than the track. */
+.switch { position: relative; flex: none; width: 44px; height: 26px; margin: 9px 0; padding: 0; border: 0; border-radius: 13px; background: hsl(var(--foreground) / .28); cursor: pointer; transition: background-color 150ms ease; }
+.switch::before { content: ''; position: absolute; inset: -9px 0; }
+.switch::after { content: ''; position: absolute; top: 3px; inset-inline-start: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgb(0 0 0 / .35); transition: inset-inline-start 150ms ease; }
+.switch[aria-checked='true'] { background: #8b5cf6; }
+.switch[aria-checked='true']::after { inset-inline-start: 21px; }
+.switch:focus-visible { outline: 2px solid rgb(196 181 253 / .9); outline-offset: 2px; }
+.switch:disabled { opacity: .6; cursor: default; }
+/* A choice being saved takes no other until it lands */
+.pick[aria-busy='true'], .switch[aria-busy='true'] { opacity: .6; cursor: progress; }

@@ -6,8 +6,9 @@ import { getAdapter } from '@/lib/app-adapter';
 import type { MeterEventInput } from '@/lib/meter-values';
 import { recordMeterEvent } from '@/lib/meter';
 import { recordAppUseWithinCap } from '@/lib/app-use-cap';
-import { TRIGGER_EVENT_MICROS, tierOf } from '@/lib/composio-rates';
+import { POLLED_EVENT_MICROS, TRIGGER_EVENT_MICROS, tierOf } from '@/lib/composio-rates';
 import { capExemptConnection, pricedOwn, resolveApp, resolveOnApp } from '@/lib/provider-apps/resolve';
+import { clearWakeMaximum } from '@/lib/brick-wake-run';
 import { personKeyOf } from '@/lib/meter-values';
 import { AccountBusy, WITH_APP, callUnderWay, dueNow, markCall, paidOut, reconcileWake, tryAccountLock, unmarkCall, usable } from '@/lib/brick-wake';
 
@@ -23,19 +24,19 @@ const text = (value: unknown): string | null => (typeof value === 'string' && va
 const object = (value: unknown): Record<string, unknown> => (typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 
 /** The kind of message, the subscription and the account it is about. Null for anything else the provider sends. */
-export function readEvent(payload: unknown): { kind: 'arrived' | 'stopped'; triggerId: string; accountId: string; person: string | null } | null {
+export function readEvent(payload: unknown): { kind: 'arrived' | 'stopped'; triggerId: string; accountId: string; person: string | null; event: string | null } | null {
   const body = object(payload);
   if (body.type === 'composio.trigger.message') {
     const meta = object(body.metadata);
     const triggerId = text(meta.trigger_id);
     const accountId = text(meta.connected_account_id);
-    return triggerId && accountId ? { kind: 'arrived', triggerId, accountId, person: text(meta.user_id) } : null;
+    return triggerId && accountId ? { kind: 'arrived', triggerId, accountId, person: text(meta.user_id), event: text(meta.trigger_slug) } : null;
   }
   if (body.type === 'composio.trigger.disabled') {
     const data = object(body.data);
     const triggerId = text(data.id);
     const accountId = text(data.connected_account_id);
-    return triggerId && accountId ? { kind: 'stopped', triggerId, accountId, person: text(data.user_id) } : null;
+    return triggerId && accountId ? { kind: 'stopped', triggerId, accountId, person: text(data.user_id), event: null } : null;
   }
   return null;
 }
@@ -52,13 +53,15 @@ interface Priced {
   exempt: boolean;
   event: string | null;
   botId: string | null;
+  /** The provider looks for this event itself: each one delivered costs more. */
+  polled?: boolean;
 }
 
 async function pricing(wake: Held): Promise<Priced> {
   const grant = await prisma.botMcpServer.findFirst({ where: { id: wake.serverId, botId: wake.item.botId }, include: WITH_APP });
   const connectKind = grant?.connection?.connectKind ?? null;
   const toolkit = grant?.connection?.providerToolkit ?? '';
-  return { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connectKind) : false, exempt: capExemptConnection(connectKind), event: wake.event, botId: wake.item.botId };
+  return { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connectKind) : false, exempt: capExemptConnection(connectKind), event: wake.event, botId: wake.item.botId, polled: wake.polled };
 }
 
 /**
@@ -68,6 +71,7 @@ async function pricing(wake: Held): Promise<Priced> {
  */
 function line(deliveryId: string, priced: Priced, member: string | null, woke: boolean): MeterEventInput {
   const { toolkit, own, exempt } = priced;
+  const price = priced.polled ? POLLED_EVENT_MICROS : TRIGGER_EVENT_MICROS;
   return {
     // Hashed so any delivery id fits the column; the same delivery again is the same line
     eventId: `wake:${createHash('sha256').update(deliveryId).digest('hex')}`,
@@ -85,10 +89,10 @@ function line(deliveryId: string, priced: Priced, member: string | null, woke: b
     // Not an app step: the cost counts, the number of uses does not
     quantity: 0,
     unit: 'use',
-    costMicros: TRIGGER_EVENT_MICROS,
+    costMicros: price,
     basis: 'estimated',
     sourceRef: null,
-    detail: { toolkit, tool: priced.event, kind: 'trigger', provider: 'composio', listMicros: TRIGGER_EVENT_MICROS, tier: tierOf(toolkit, own).tier, executions: 0, sandboxRuns: 0, zdrCalls: 0, directCalls: 0, ...(exempt ? { capExempt: true } : {}), ...(woke ? {} : { woke: false }) },
+    detail: { toolkit, tool: priced.event, kind: 'trigger', provider: 'composio', listMicros: price, tier: tierOf(toolkit, own).tier, executions: 0, sandboxRuns: 0, zdrCalls: 0, directCalls: 0, ...(exempt ? { capExempt: true } : {}), ...(woke ? {} : { woke: false }) },
   };
 }
 
@@ -102,18 +106,31 @@ async function charge(tx: Prisma.TransactionClient, deliveryId: string, priced: 
 
 const receipt = (tx: Prisma.TransactionClient, id: string, receivedAt: Date) => tx.appEventReceipt.createMany({ data: [{ id, receivedAt }], skipDuplicates: true });
 
+/** Whether the provider looks for this kind of event itself: as a watch on it has it, else as the provider lists it. */
+async function isPolled(event: string | null, toolkit: string): Promise<boolean> {
+  if (!event) return false;
+  if ((await prisma.brickWake.count({ where: { event, polled: true } })) > 0) return true;
+  if (!toolkit) return false;
+  try {
+    return !!(await getAdapter()?.triggers?.types(toolkit))?.find((type) => type.slug === event)?.polled;
+  } catch (error) {
+    console.error('[BrickWake] Could not read what an App’s event costs:', error instanceof Error ? error.message : 'unknown');
+    return false;
+  }
+}
+
 /** For a subscription nothing here holds: the account's App still says what a delivery is priced at, and whose it is. */
-async function pricedByAccount(accountId: string): Promise<{ priced: Priced; member: string | null }> {
+async function pricedByAccount(accountId: string, event: string | null): Promise<{ priced: Priced; member: string | null }> {
   const connection = await prisma.appConnection.findFirst({ where: { providerAccountId: accountId }, select: { providerToolkit: true, connectKind: true, ownerId: true } });
   const toolkit = connection?.providerToolkit ?? '';
-  const priced: Priced = { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connection!.connectKind) : false, exempt: capExemptConnection(connection?.connectKind ?? null), event: null, botId: null };
+  const priced: Priced = { toolkit, own: toolkit ? pricedOwn(await resolveApp(toolkit), connection!.connectKind) : false, exempt: capExemptConnection(connection?.connectKind ?? null), event, botId: null, polled: await isPolled(event, toolkit) };
   return { priced, member: connection?.ownerId ?? null };
 }
 
 /** A subscription nothing here holds (its Brick or account is gone): ended, so the App stops being asked to send. */
 async function endUnknown(deliveryId: string, event: NonNullable<ReturnType<typeof readEvent>>, now: Date): Promise<Received> {
   // A late one for a subscription just ended lands here too
-  const { priced, member } = await pricedByAccount(event.accountId);
+  const { priced, member } = await pricedByAccount(event.accountId, event.event);
   const found = await tryAccountLock(event.accountId, async (tx): Promise<{ answer: Received; token?: string }> => {
     // One may be being set up this moment, and this may be about it
     if (await callUnderWay(tx, event.accountId)) throw new AccountBusy();
@@ -164,7 +181,7 @@ async function noteCost(deliveryId: string, event: NonNullable<ReturnType<typeof
   if (event.kind !== 'arrived') return;
   const wakes = await prisma.brickWake.findMany({ where: { triggerId: event.triggerId, accountId: event.accountId }, include: HELD });
   const about = wakes.find((wake) => event.person === null || event.person === wake.item.ownerId) ?? wakes[0];
-  const { priced, member } = about ? { priced: await pricing(about), member: about.item.ownerId } : await pricedByAccount(event.accountId);
+  const { priced, member } = about ? { priced: await pricing(about), member: about.item.ownerId } : await pricedByAccount(event.accountId, event.event);
   await recordMeterEvent(line(deliveryId, priced, member, false));
 }
 
@@ -245,6 +262,7 @@ async function takeEvent(deliveryId: string, event: NonNullable<ReturnType<typeo
       const current = found?.triggerId === event.triggerId && found.accountId === event.accountId ? found : null;
       // A look already owed with nothing known to have arrived now has an arrival to tell of. It is owed either way, so this costs nothing
       if (current && current.arrivedAt !== null && current.catchUp) await tx.brickWake.update({ where: { itemId }, data: { arrivedAt: now, catchUp: false } });
+      if (current && one.priced.exempt) await clearWakeMaximum(tx, current);
       // One already waiting to be looked at needs no more, and no more are paid for in a day than the owner's most
       if (!current || current.arrivedAt !== null || (await paidOut(tx, itemId, current.maxPerDay, now))) continue;
       listening.push({ ...one, resting: current.restingUntil !== null && current.restingUntil > now });

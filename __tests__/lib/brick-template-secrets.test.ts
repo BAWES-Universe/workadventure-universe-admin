@@ -96,6 +96,67 @@ describe('the secret check of the look before sharing', () => {
   });
 });
 
+describe('the secret check on code, and on very large text', () => {
+  const code = (text: string) => findInText(text, 'published', { code: true }).filter((finding) => finding.kind === 'secret').map((finding) => finding.what);
+
+  it('takes a name set to something worked out for code, not a key', () => {
+    for (const line of [
+      'const secret = Math.floor(Math.random()*100)+1', 'let password = generatePassword(16)',
+      'const password = document.getElementById("pw").value', 'const token = this.nextToken()', '{ "token": this.current }',
+    ]) expect(code(line)).toEqual([]);
+  });
+
+  it('still finds a value written out in quotes, and keys by their shape', () => {
+    for (const line of ['const password = "hunter2hunter2"', "{ 'token': 'abc12345def' }", 'secret: `correct-horse-staple`']) {
+      expect(code(line)).toEqual(['a password or key written out']);
+    }
+    expect(code('const k = sk-proj-abcdefghijklmnopqrstuvwxyz123456')).toEqual(['an AI or API key']);
+  });
+
+  it('is not held by a password line followed by a long run of spaces', () => {
+    const started = Date.now();
+    findInText('password is' + ' '.repeat(100_000) + '(', 'published');
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it.each([
+    ['dotted runs', 'a.'], ['key starts', 'sk-'], ['token starts', 'eyJ-'], ['spaced digits', '1 '], ['link starts', 'a://'],
+  ])('reads half a million characters of %s without holding the server', (_name, unit) => {
+    const text = unit.repeat(Math.ceil(500_000 / unit.length)) + 'x ' + 'Abcdefghij1234567890Abcdefghij1234567890Xy '.repeat(2_000);
+    const started = Date.now();
+    findInText(text, 'published');
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+});
+
+it('in code, still knows a comment or a string that opened far back', () => {
+  const found = (text: string) => findInText(text, 'published', { code: true }).some((finding) => finding.kind === 'secret');
+  const far = 'x'.repeat(2_010);
+  for (const text of [`/* ${far}\n password: CorrectHorse`, `const h = \`${far}\n password: CorrectHorse\``, `// ${far} password: CorrectHorse`, `const s = "${far} password: CorrectHorse"`]) {
+    expect(found(text)).toBe(true);
+  }
+  // A "/*" inside a string opens nothing, however far the code goes on
+  expect(found(`const accept = "*/*";\n${'a();\n'.repeat(600)}const token = this.nextToken();`)).toBe(false);
+});
+
+it('finds a sign-in written into a link however long it is', () => {
+  for (const link of [`https://${'u'.repeat(300)}:pw@example.org/`, `https://user:${'p'.repeat(600)}@example.org/`]) {
+    expect(blocksSharing(findInText(link, 'published'))).toBe(true);
+  }
+});
+
+it('in code, still finds what is written in a comment or inside a longer string', () => {
+  const found = (text: string) => findInText(text, 'published', { code: true }).some((finding) => finding.kind === 'secret');
+  for (const text of ['// token: MTk4NjIyNDgzNDcx.Cl2FMQ.ZnCjmQkWqPdTyLx', '// password: CorrectHorseBattery', '/* the\n password: CorrectHorseBattery */', 'const n = "Admin password: SunshineForever"', 'const q = "secret=qwertyuiopasdfghjklzxcv"', 'const h = `\n  Password: SunshineForever\n`',
+    'const note = "Admin password: Sunshine2024!";', 'el.innerHTML = `<p>Password: Hunter2pass9</p>`', '// api key: 9f8a7b6c5d4e3f2a', 'password: Hunter2pass9']) {
+    expect(found(text)).toBe(true);
+  }
+  for (const text of ['const u = "http://x"; const token = this.next();', '{"password": input.value}', 'const a = \'it\\\'s\'; secret = this.secret2',
+    'const secret = Math.random();', 'const token = this.nextToken();', 'token = tokens[index]', 'password = passwordInput.value', 'const token = currentToken;', 'secret = makeSecret2(1)']) {
+    expect(found(text)).toBe(false);
+  }
+});
+
 describe('an example link a maker adds', () => {
   it('may be an ordinary https page', () => {
     for (const link of [

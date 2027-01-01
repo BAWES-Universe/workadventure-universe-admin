@@ -38,9 +38,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 /**
- * POST /api/bricks/:id/wake   { serverId, event, words, maxPerDay?, cadence?, timeZone }
- * "Keep watch". For an App that tells at once: `event` and `maxPerDay` (the owner's own number, no default). For one that is
- * checked: `event: null` and `cadence` (daily or every). Nothing about what the Brick may do is changed. Answers { item }.
+ * POST /api/bricks/:id/wake   { serverId, event, words, pace?, maxPerDay?, cadence?, timeZone }
+ * "Keep watch". Use the chosen pace or the preview suggestion. Older clients may give a maximum for a direct event
+ * or a cadence for a timer. Nothing about what the Brick may do is changed. Answers { item }.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
