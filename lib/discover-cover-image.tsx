@@ -37,7 +37,7 @@ function drawn(service: string, html: string, size: 'card' | 'link'): Promise<Ui
 }
 
 /** What lib/fonts has letters for. Anything else, an emoji too, would be written as an empty box. */
-export const UNWRITTEN = /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{M}\p{P}\p{Sc}\p{Zs}0-9٠-٩+=<>|~°×÷±©®™\u0640\u200C]|[\uFE00-\uFE0F\u20E3]/gu;
+export const UNWRITTEN = /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{M}\p{P}\p{Sc}\p{Zs}0-9٠-٩+=<>|~^°×÷±©®™¹²³¼½¾№←-↓\u2212√∞≈≠≤≥★✓\u0640\u200C]|[\uFE00-\uFE0F\u20E3]/gu;
 async function written(text: string, font: string, most: number) {
   const words = text.replace(UNWRITTEN, ' ').replace(/\s+/g, ' ').trim();
   if (!words) return null;

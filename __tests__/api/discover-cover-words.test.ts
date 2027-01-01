@@ -26,8 +26,15 @@ it('writes the title from the left, an Arabic one from the right, and leaves out
 });
 
 it('keeps the signs it has letters for, and the ones that hold an Arabic or Persian word together', () => {
-  for (const title of ['20°C', '2×3 ÷ 4 ±1', 'Tea™ © ®', 'مـــرحبا', 'می\u200Cخواهم']) expect(title.replace(UNWRITTEN, ' ')).toBe(title);
+  for (const title of ['20°C', '\u221220°C', '2×3 ÷ 4 ±1', '60 m², ½ off', '≤ 5 ≈ ≠ √∞', 'A → B ★✓', 'Tea™ © ®', 'مـــرحبا', 'می\u200Cخواهم']) expect(title.replace(UNWRITTEN, ' ')).toBe(title);
   expect('👩\u200D🚀 日本 Tea ❤\uFE0F'.replace(UNWRITTEN, ' ').trim()).toBe('Tea');
+});
+
+it('draws a minus sign, in the title and in the line under it', async () => {
+  const [minus, plain] = [await ink('\u221220°C'), await ink('20°C')];
+  expect(minus!.right).toBeGreaterThan(plain!.right + 20);
+  const [under, without] = [await ink('T', '\u221220°C'), await ink('T', '20°C')];
+  expect(under!.right).toBeGreaterThan(without!.right + 10);
 });
 
 it('breaks a word too long for one line, rather than failing to draw the cover', async () => {
