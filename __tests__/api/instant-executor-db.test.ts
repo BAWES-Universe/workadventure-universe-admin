@@ -25,6 +25,7 @@ import { proposeRule } from '@/lib/spend-rules';
 import { activityFor, closeReceipt, openReceipt, settleCheckingReceipts } from '@/lib/task-receipts';
 import { dollars } from '@/lib/task-receipt-words';
 import { POST as runRoute } from '@/app/api/instant/run/route';
+import { POST as receiptRoute } from '@/app/api/bots/[id]/task-receipts/route';
 import { GET as toolsRoute } from '@/app/api/instant/tools/route';
 import { GET as readyToUseRoute } from '@/app/api/me/apps/instant/route';
 
@@ -1152,6 +1153,73 @@ run('the bounded Instant executor, in a real database', () => {
         await prisma.universe.delete({ where: { id: universe.id } });
         await prisma.user.delete({ where: { id: guest } });
       }
+    });
+
+    describe('in a shared Brick’s team chat, whoever asked pays, on their own credit', () => {
+      const uuidOf = (name: 'sara' | 'omar') => `${name}-${tag}`;
+      const listFor = async (who: string) =>
+        (await (await toolsRoute(new NextRequest(`http://localhost/api/instant/tools?botId=${brick}&team=${who}`, { headers: { authorization: `Bearer ${SERVICE_TOKEN}` } }))).json()) as { tools: { name: string; firstUse: boolean }[] };
+      const post = (url: string, body: unknown) => new NextRequest(`http://localhost${url}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${SERVICE_TOKEN}` }, body: JSON.stringify(body) });
+      const joined = () => prisma.brickMember.create({ data: { botId: brick, userId: omar, part: 'uses', state: 'joined', joinedAt: new Date(), invitedById: sara } as never });
+      const left = () => prisma.brickMember.deleteMany({ where: { botId: brick } });
+      afterEach(async () => {
+        await left();
+        await prisma.taskReceipt.deleteMany({ where: { botId: brick } });
+        await prisma.botMcpServer.deleteMany({ where: { botId: brick } });
+      });
+
+      it('offers a teammate the research Apps on their own credit, with the holder’s own App of the same service not in the way', async () => {
+        await setLimits();
+        setInstantFunds(fakeFunds(1_000_000).funds);
+        const p = fakeProvider();
+        liveTools(p);
+        setAdapterForTests(p.adapter);
+        // Nobody has joined: there is no team chat, so nobody is offered anything through it
+        expect((await listFor(uuidOf('omar'))).tools).toEqual([]);
+        expect((await listFor(uuidOf('sara'))).tools).toEqual([]);
+        await joined();
+        await ownLink(brick, sara, `https://mcp.exa.ai/mcp?exaApiKey=${tag}`);
+        expect(await toolNames()).toEqual(['TAVILY_SEARCH']);
+        const omars = await listFor(uuidOf('omar'));
+        expect(omars.tools.map((tool) => tool.name)).toEqual(['EXA_GET_CONTENTS_ACTION', 'EXA_ANSWER', 'EXA_SEARCH', 'TAVILY_SEARCH']);
+        expect(omars.tools.every((tool) => tool.firstUse === false)).toBe(true);
+        expect((await listFor(uuidOf('sara'))).tools).toHaveLength(4);
+        expect((await listFor(`nobody-${tag}`)).tools).toEqual([]);
+      });
+
+      it('runs for a teammate and holds their credit, only while they are in the chat', async () => {
+        await setLimits();
+        const p = fakeProvider();
+        const f = fakeFunds(1_000_000);
+        const mine = () => ask({ personId: omar, team: true });
+        expect(await runInstant(mine(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'refused', reason: 'not_owner' });
+        await joined();
+        // Asked in the holder's own chat it is still only the holder's
+        expect(await runInstant(ask({ personId: omar }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ reason: 'not_owner' });
+        expect(await runInstant(mine(), { adapter: p.adapter, funds: f.funds })).toMatchObject({ status: 'done' });
+        expect(await prisma.instantRun.findFirst({ where: { personId: omar }, select: { botId: true } })).toEqual({ botId: brick });
+        expect(f.funds.reserve).toHaveBeenCalledWith(expect.objectContaining({ personId: omar }));
+        await left();
+        expect(await runInstant(ask({ personId: omar, team: true, arguments: { query: 'after' } }), { adapter: p.adapter, funds: f.funds })).toMatchObject({ reason: 'not_owner' });
+        expect(p.instant.run).toHaveBeenCalledTimes(1);
+      });
+
+      it('takes a team run through the route, and its receipt says the one who asked paid', async () => {
+        await setLimits();
+        setInstantFunds(fakeFunds(1_000_000).funds);
+        const p = fakeProvider();
+        setAdapterForTests(p.adapter);
+        const body = { botId: brick, requesterKey: uuidOf('omar'), team: true, tool: 'EXA_SEARCH', arguments: { query: 'team' }, callId: callId() };
+        expect((await runRoute(post('/api/instant/run', body))).status).toBe(404);
+        const open = async (taskKey: string) =>
+          (await (await receiptRoute(post(`/api/bots/${brick}/task-receipts`, { userId: uuidOf('omar'), team: true, taskKey, action: 'open', title: 'Searched' }), { params: Promise.resolve({ id: brick }) })).json()) as { ok?: boolean; paidBy?: { payer: string } };
+        expect(await open(`no-${tag}`)).toEqual({ ok: false, reason: 'not_allowed' });
+        await joined();
+        expect((await open(`yes-${tag}`)).paidBy).toMatchObject({ payer: 'you' });
+        expect((await prisma.taskReceipt.findFirstOrThrow({ where: { botId: brick, taskKey: `yes-${tag}` } })).personId).toBe(omar);
+        const answer = await runRoute(post('/api/instant/run', { ...body, callId: callId() }));
+        expect(await answer.json()).toMatchObject({ status: 'done' });
+      });
     });
 
     const toolNames = async () => ((await (await toolsRoute(new NextRequest(`http://localhost/api/instant/tools?botId=${brick}`, { headers: { authorization: `Bearer ${SERVICE_TOKEN}` } }))).json()) as { tools: { name: string }[] }).tools.map((tool) => tool.name);
