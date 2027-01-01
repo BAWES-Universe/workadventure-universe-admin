@@ -1,7 +1,7 @@
 /** The People page's words and shapes, with no database in them: the page and its routes read the same ones. */
 
 export type PeopleTab = 'stopped' | 'extra' | 'everyone';
-export type StopKind = 'replies' | 'computer' | 'apps' | 'apps_shared' | 'instant' | 'voice' | 'tasks' | 'storage';
+export type StopKind = 'replies' | 'computer' | 'apps' | 'apps_shared' | 'instant' | 'voice' | 'voice_shared' | 'tasks' | 'storage';
 
 export interface PersonRow {
   id: string;
@@ -47,6 +47,7 @@ export const STOP_WORDS: Record<StopKind, string> = {
   apps_shared: 'The App limit for everyone was reached',
   instant: 'Instant Apps credit ran out',
   voice: 'Voice minutes ran out',
+  voice_shared: 'The voice limit for everyone was reached',
   tasks: 'Universe AI replies for goals and tasks are used up for now',
   storage: 'Asked for more Drive space',
 };
@@ -58,6 +59,7 @@ export const STOP_WORDS_AR: Record<StopKind, string> = {
   apps_shared: 'تم بلوغ حدّ استخدام التطبيقات للجميع',
   instant: 'نفد رصيد التطبيقات الفورية',
   voice: 'نفدت دقائق الصوت',
+  voice_shared: 'تم بلوغ حدّ الصوت للجميع',
   tasks: 'نفدت مؤقتًا ردود Universe AI للأهداف والمهام',
   storage: 'طلب مساحة إضافية في Drive',
 };
@@ -89,5 +91,5 @@ export const GIVE_WORDS_AR: typeof GIVE_WORDS = {
 export function giveKindOf(stop: StopKind | null): GiveKind | null {
   // No extra on this form grants Drive space or changes the share reserved for goals and tasks.
   if (stop === 'storage' || stop === 'tasks') return null;
-  return stop === null || stop === 'apps_shared' ? 'replies' : stop;
+  return stop === null || stop === 'apps_shared' || stop === 'voice_shared' ? 'replies' : stop;
 }

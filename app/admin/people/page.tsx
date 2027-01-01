@@ -74,7 +74,7 @@ function Bar({ label, used }: { label: string; used: number | null }) {
         <div
           className={cn(
             "h-full rounded-full",
-            all ? "bg-orange-400" : "bg-primary",
+            all ? "bg-orange-400" : "bg-gradient-to-r from-violet-600 to-blue-500",
           )}
           style={{ width: `${percent}%` }}
         />
@@ -239,7 +239,7 @@ function Panel({
             {momentWords(person.stop.at, undefined, ar)}
             {person.stop.kind === "computer" &&
               (ar ? ". يستأنف العمل المتوقف تلقائيًا عند منح المزيد." : ". Work that stopped goes on by itself if you give more.")}
-            {person.stop.kind === "apps_shared" &&
+            {(person.stop.kind === "apps_shared" || person.stop.kind === "voice_shared") &&
               (ar ? ". ارفع الحدّ من صفحة الحدود فهو مشترك بين الجميع." : ". Raise it on the Limits page: it is shared by everyone.")}
           </p>
         </div>
@@ -519,11 +519,11 @@ export default function PeoplePage() {
       </div>
       {failed && (
         <LoadError
-          label={ar ? "الأشخاص" : "Couldn’t load people."}
+          label={ar ? "الأشخاص" : "people"}
           retry={() => readList().then(showList)}
         />
       )}
-      {!failed && !list && <LoadingRows label={ar ? "الأشخاص" : "Loading people"} rows={3} />}
+      {!failed && !list && <LoadingRows label={ar ? "الأشخاص" : "people"} rows={3} />}
       {list && (
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
           <div className={cn(card, "p-2", open && "hidden lg:block")}>
@@ -586,7 +586,7 @@ export default function PeoplePage() {
               ) : personFailed ? (
                 <LoadError label={ar ? "بيانات هذا الشخص" : "this person"} retry={() => readPerson(open)} />
               ) : (
-                <LoadingRows label={ar ? "بيانات هذا الشخص" : "Loading"} rows={2} />
+                <LoadingRows label={ar ? "بيانات هذا الشخص" : "this person"} rows={2} />
               )}
             </div>
           )}

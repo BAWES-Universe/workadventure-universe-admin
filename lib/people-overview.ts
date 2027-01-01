@@ -16,7 +16,7 @@ import { LOT_KEY, type PeopleList, type PeopleTab, type PersonDetail, type Perso
 
 /**
  * The People page: who a limit stopped lately, who is waiting for an answer, who has extra, and one person's limits. Reads only,
- * apart from `sayNo`. A stop comes from the records each limit already keeps (limit_stops, computer jobs, asks for more).
+ * apart from `sayNo`. A stop comes from the records each limit already keeps (limit_stops, computer jobs, goals and jobs held for usage, asks for more).
  */
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -34,7 +34,7 @@ const KIND_OF_PRODUCT: Record<string, StopKind> = { replies: 'replies', computer
 /** The newest stop of each person, over the last week. */
 async function recentStops(now: Date): Promise<Map<string, Stop>> {
   const since = new Date(now.getTime() - STOPPED_DAYS * DAY);
-  const [records, jobs, pauses] = await Promise.all([
+  const [records, jobs, pauses, goals, handed] = await Promise.all([
     prisma.$queryRaw<{ person_id: string; product: string; reason: string; at: Date }[]>(Prisma.sql`
       SELECT "person_id", "product", "reason", MAX("last_at") AS at FROM "limit_stops"
       WHERE "person_id" <> '' AND "last_at" >= ${since} GROUP BY "person_id", "product", "reason"`),
@@ -43,11 +43,18 @@ async function recentStops(now: Date): Promise<Map<string, Stop>> {
     prisma.$queryRaw<{ person_id: string; at: Date }[]>(Prisma.sql`
       SELECT j."person_id", MAX(p."at") AS at FROM "computer_job_pauses" p JOIN "computer_jobs" j ON j."id" = p."job_id"
       WHERE p."why" = 'allowance' AND p."at" >= ${since} GROUP BY j."person_id"`),
+    // A goal or check waiting for usage is stopped now, however long it has waited: its share can be used up while chat still has room
+    prisma.brickItem.findMany({ where: { state: 'on', heldSince: { not: null }, bot: { enabled: true, deletedAt: null } }, select: { ownerId: true, heldSince: true } }),
+    // A job one Brick was doing for another, ended for the same reason
+    prisma.brickWorkCard.findMany({ where: { status: 'ended', reason: 'usage', endedAt: { gte: since } }, select: { ownerId: true, endedAt: true } }),
   ]);
   const stops: Stop[] = [
-    ...records.map((row) => ({ personId: row.person_id, at: row.at, kind: row.product === 'apps' && row.reason !== 'person' ? ('apps_shared' as const) : (KIND_OF_PRODUCT[row.product] ?? 'apps') })),
+    // A limit everyone shares is named as that one: giving one person more would not lift it
+    ...records.map((row) => ({ personId: row.person_id, at: row.at, kind: row.reason !== 'person' && row.product === 'apps' ? ('apps_shared' as const) : row.reason !== 'person' && row.product === 'speech' ? ('voice_shared' as const) : (KIND_OF_PRODUCT[row.product] ?? 'apps') })),
     ...jobs.map((job) => ({ personId: job.personId, at: job.endedAt as Date, kind: 'computer' as const })),
     ...pauses.map((pause) => ({ personId: pause.person_id, at: pause.at, kind: 'computer' as const })),
+    ...goals.map((goal) => ({ personId: goal.ownerId, at: goal.heldSince as Date, kind: 'tasks' as const })),
+    ...handed.map((card) => ({ personId: card.ownerId, at: card.endedAt as Date, kind: 'tasks' as const })),
   ];
   const newest = new Map<string, Stop>();
   for (const stop of stops) {
@@ -57,14 +64,21 @@ async function recentStops(now: Date): Promise<Map<string, Stop>> {
   return newest;
 }
 
+/** A gift of money to picked people that may not be in their name yet: theirs all the same. */
+const giftsOnTheWay = (now: Date): Prisma.GrantRuleWhereInput => ({ state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }], program: { kind: 'gift', status: 'active' } });
+
+/** What gift credit may be spent on, as the page says it. */
+const forWords = (covers: string[]) => (covers.includes('computers') ? (covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps');
+const forWordsAr = (covers: string[]) => (covers.includes('computers') ? (covers.includes('instant_apps') ? 'للكمبيوتر أو التطبيقات الفورية' : 'للكمبيوتر') : 'للتطبيقات الفورية');
+
 /** Everyone with extra running now, and until when: extra usage a super admin gave, or gift credit not used up. */
 async function withExtra(now: Date): Promise<Map<string, Date>> {
   const [grants, lots, counted, gifts] = await Promise.all([
     prisma.meterGrant.findMany({ where: { startsAt: { lte: now }, endsAt: { gt: now }, cancelledAt: null }, select: { personId: true, endsAt: true } }),
     prisma.creditLot.findMany({ where: { source: 'gift', personId: { not: null }, startsAt: { lte: now }, expiresAt: { gt: now } }, select: { id: true, personId: true, amountMicros: true, expiresAt: true } }),
     peopleWithExtras(now),
-    // A gift of money to picked people that isn't in their name yet (they haven't used anything since) is theirs all the same
-    prisma.grantRule.findMany({ where: { state: 'current', recipientType: 'people', claimStartsAt: { lte: now }, lotExpiresAt: { gt: now }, OR: [{ claimEndsAt: null }, { claimEndsAt: { gt: now } }], program: { kind: 'gift', status: 'active' } }, select: { programId: true, lotExpiresAt: true, recipients: { select: { userId: true } } } }),
+    // Not in their name yet when they haven't used anything since it was given
+    prisma.grantRule.findMany({ where: giftsOnTheWay(now), select: { programId: true, lotExpiresAt: true, recipients: { select: { userId: true } } } }),
   ]);
   // Gift money all spent is no longer extra, and a gift already in someone's name is judged by what is left of it there
   const [spent, arrived] = await Promise.all([
@@ -137,24 +151,34 @@ const share = (used: number, limit: number | null | undefined) => (limit === nul
 
 /** Every extra a person was ever given, newest end first: extra usage, extras on a counted limit and gifts of money. */
 async function extrasGiven(personId: string, now: Date): Promise<PersonDetail['given']> {
-  const [grants, counted, lots, mine] = await Promise.all([
+  const [grants, counted, lots, mine, coming] = await Promise.all([
     prisma.meterGrant.findMany({ where: { personId, cancelledAt: null }, select: { multiplier: true, noLimit: true, endsAt: true } }),
     prisma.limitExtra.findMany({ where: { personId }, select: { grantKey: true, what: true, amount: true, endsAt: true, endedAt: true } }),
     prisma.creditLot.findMany({ where: { personId, source: 'gift' }, select: { id: true, programId: true, amountMicros: true, covers: true, expiresAt: true } }),
     // The gifts made from this page, which can be ended here
     prisma.grantProgram.findMany({ where: aloneFor(personId), select: { id: true } }),
+    prisma.grantRule.findMany({ where: { ...giftsOnTheWay(now), recipients: { some: { userId: personId } } }, select: { programId: true, amount: true, covers: true, share: true, lotExpiresAt: true } }),
   ]);
+  const arrived = new Set(lots.map((lot) => lot.programId));
   const fromHere = new Set(mine.map((program) => program.id));
   const rows: { words: string; wordsAr: string; until: Date | null; endKey?: string }[] = [
     ...grants.map((grant) => ({ words: grant.noLimit ? 'No limit on usage' : `${grant.multiplier}× usage`, wordsAr: grant.noLimit ? 'استخدام بلا حدّ' : `الاستخدام × ${grant.multiplier}`, until: grant.endsAt })),
     // What still runs can be ended here
     ...counted.map((extra) => ({ words: extraWords(extra.what as ExtraKind, Number(extra.amount)), wordsAr: extraWordsAr(extra.what as ExtraKind, Number(extra.amount)), until: extra.endedAt ?? extra.endsAt, ...(!extra.endedAt && extra.endsAt > now && { endKey: extra.grantKey }) })),
     ...lots.map((lot) => ({
-      words: `${usd(Number(lot.amountMicros))} for ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'computers or Instant Apps' : 'computers') : 'Instant Apps'}`,
-      wordsAr: `${usd(Number(lot.amountMicros))} ${lot.covers.includes('computers') ? (lot.covers.includes('instant_apps') ? 'للكمبيوتر أو التطبيقات الفورية' : 'للكمبيوتر') : 'للتطبيقات الفورية'}`,
+      words: `${usd(Number(lot.amountMicros))} for ${forWords(lot.covers)}`,
+      wordsAr: `${usd(Number(lot.amountMicros))} ${forWordsAr(lot.covers)}`,
       until: lot.expiresAt,
       ...(lot.programId && fromHere.has(lot.programId) && (!lot.expiresAt || lot.expiresAt > now) && { endKey: `${LOT_KEY}${lot.id}` }),
     })),
+    // Counted by the list above, so said here too. Nothing is in their name to end yet
+    ...coming
+      .filter((gift) => !arrived.has(gift.programId))
+      .map((gift) => ({
+        words: `${usd(Number(gift.amount))} for ${forWords(gift.covers)}${gift.share === 'shared' ? ', shared with others' : ''}`,
+        wordsAr: `${usd(Number(gift.amount))} ${forWordsAr(gift.covers)}${gift.share === 'shared' ? '، مشترك مع آخرين' : ''}`,
+        until: gift.lotExpiresAt,
+      })),
   ];
   return rows
     .sort((a, b) => (b.until?.getTime() ?? Infinity) - (a.until?.getTime() ?? Infinity))

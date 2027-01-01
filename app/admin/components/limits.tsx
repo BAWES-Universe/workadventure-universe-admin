@@ -137,6 +137,9 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
   );
 }
 
+/** A bound as it is: the smallest money ones are millionths of a dollar, which the usual three places would call 0. */
+const boundText = (bound: number) => bound.toLocaleString('en', { maximumFractionDigits: bound > 0 && bound < 0.001 ? 6 : 3 });
+
 /** The choices for one limit: radio cards with what each means, the recommended one marked, and Other. */
 export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone: (value: number) => Promise<void> | void; onCancel: () => void }) {
   const { ar, dir } = useAdminLanguage();
@@ -151,7 +154,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
   const range = limit.range;
   // A row that can't go above another says the lower of the two as its most
   const most = range ? Math.min(range.max, limit.atMost?.value ?? range.max) : 0;
-  const rangeLine = range ? ar ? `بين ${range.min} و${most} ${unit}.` : `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
+  const rangeLine = range ? ar ? `بين ${range.min} و${most} ${unit}.` : `Between ${boundText(range.min)} and ${boundText(most)} ${limit.unit}.` : null;
   const outOfRange = picked === 'other' && other.trim() !== '' && !!range && (Number.isNaN(value) || value < range.min || value > range.max || (!!range.whole && !Number.isInteger(value)));
   const aboveOther = !!limit.atMost && value > limit.atMost.value;
   // "Never" (0) is a choice of its own; an empty "Other" is never a choice, and a typed 0 is one only on a row whose range starts at 0
