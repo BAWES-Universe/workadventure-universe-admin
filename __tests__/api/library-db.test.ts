@@ -652,16 +652,39 @@ run('the team Library (real database)', () => {
           await put(...args);
           expect(await publish(source.id, version)).toEqual([]);
         });
+      const answered = () => addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1, follow: true }, ctx());
       const slow = during(2);
-      const item = await add('maker', source.id, 1);
+      const first = await answered();
       slow.mockRestore();
+      const item = first.item;
       expect(await versions(item.id)).toEqual([1, 2]);
+      // The answer is what the Library holds now, not what the add wrote before it caught up
+      expect([first.item.latestVersion, first.version.number, first.version.sourceVersion]).toEqual([2, 2, 2]);
       await withdrawTeamCopy(item.id, personOf('maker'), ctx());
       await published(source.id, 2);
       const again = during(3);
-      await add('maker', source.id, 1);
+      const back = await answered();
       again.mockRestore();
       expect(await versions(item.id)).toEqual([1, 2, 1, 3]);
+      expect([back.item.latestVersion, back.version.number, back.version.sourceVersion, back.item.withdrawn]).toEqual([4, 4, 3, false]);
+    });
+
+    test('a catch-up that fails leaves the add standing, answered as the Library holds it', async () => {
+      const source = await makeArtifact('maker', { versions: 2, openScope: 'link' });
+      await published(source.id, 1);
+      const put = fakeFiles.put.bind(fakeFiles);
+      const slow = jest
+        .spyOn(fakeFiles, 'put')
+        .mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+          await put(...args);
+          expect(await publish(source.id, 2)).toEqual([]);
+        })
+        // The catch-up's own upload
+        .mockRejectedValueOnce(new Error('the bucket is away'));
+      const added = await addTeamCopy({ universeId: universes.a, person: personOf('maker'), artifactId: source.id, version: 1, follow: true }, ctx());
+      slow.mockRestore();
+      expect(await versions(added.item.id)).toEqual([1]);
+      expect([added.item.latestVersion, added.version.number]).toEqual([1, 1]);
     });
 
     test('adding back a newer version at the version limit is not offered; the version it holds still is', async () => {
