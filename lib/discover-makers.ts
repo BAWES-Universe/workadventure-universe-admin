@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { publicPins } from '@/lib/daily-publishing/read';
-import { activeAccount, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
+import { activeAccount, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed, withStars } from './discover-selection';
 import { publicCollections } from './discover-collections';
 import { penName } from './discover-credit';
@@ -37,7 +37,7 @@ const requests = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('me') }),
   z.strictObject({ action: z.literal('yours'), offset: z.int().min(0).optional(), limit: z.int().min(1).max(YOURS_PAGE).optional(), bot: id.optional(), q: z.string().trim().min(1).max(100).optional() }),
   z.strictObject({ action: z.literal('disable') }),
-  // `disable`, and everything in `save` but the address, is what a game from before one profile still sends: taken, and it changes nothing
+  // `disable`, and the name and bio in `save`, are what a game from before one profile still sends from its own form
   z.strictObject({ action: z.literal('save'), handle, name: z.string().optional(), bio: z.string().optional(), enabled: z.boolean().optional() }),
 ]);
 
@@ -310,12 +310,36 @@ export async function makers(viewer: Viewer, input: unknown) {
   if (command.action === 'yours') return { yours: await yours(self, command) };
   // The preview is what a visitor sees, so it carries nobody's stars
   if (command.action === 'preview') return { maker: await page({ userId: self }, true, viewer) };
+  // A page cannot be hidden, so the Hide of an older game is refused
+  if (command.action === 'disable') throw new GalleryError('always_on', 410);
   return prisma.$transaction(async tx => {
     const userId = await signedIn(tx, viewer);
-    if (command.action === 'save') await claimAddress(tx, userId, command.handle);
+    if (command.action === 'save') {
+      await claimAddress(tx, userId, command.handle);
+      await saveWords(tx, userId, command);
+    }
     const page = await tx.discoverMaker.findUnique({ where: { userId }, select: { handle: true, name: true, enabled: true } });
     return { profile: page && await shownProfile(tx, userId, page) };
   });
+}
+
+/**
+ * The name and bio a game from before one profile saves with the address. Only what was changed in its form is written. The bio is the profile's.
+ * A name typed there is the page's and not a rename of the account: it stands as a pen name does, until the profile is next saved.
+ */
+async function saveWords(tx: Tx, userId: string, sent: { name?: string; bio?: string }) {
+  const account = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: PROFILE });
+  const page = await tx.discoverMaker.findUniqueOrThrow({ where: { userId }, select: { name: true, enabled: true } });
+  const name = sent.name?.trim();
+  if (name !== undefined && name !== (penName(page, account.name) ?? shownName(account.name) ?? '')) {
+    const parsed = displayName.safeParse(name);
+    if (!parsed.success) invalid();
+    await tx.discoverMaker.update({ where: { userId }, data: { name: parsed.data, enabled: parsed.data !== shownName(account.name)?.slice(0, 100).trim() } });
+  }
+  const bio = sent.bio?.trim();
+  if (bio !== undefined && bio !== (account.visitCard?.bio ?? '').trim()) {
+    await tx.visitCard.upsert({ where: { userId }, create: { userId, bio: bio || null, links: [] }, update: { bio: bio || null } });
+  }
 }
 
 /**

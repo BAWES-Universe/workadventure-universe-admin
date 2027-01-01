@@ -3,6 +3,7 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/db', () => ({
   prisma: {
     $transaction: jest.fn(),
+    $executeRaw: jest.fn(),
     visitCard: { upsert: jest.fn() },
     user: { update: jest.fn(), findUniqueOrThrow: jest.fn() },
     discoverMaker: { updateMany: jest.fn(), findUnique: jest.fn() },

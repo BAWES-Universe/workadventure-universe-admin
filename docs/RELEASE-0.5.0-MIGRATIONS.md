@@ -11,7 +11,7 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 
 ## Cutover for 0.5.15: in this order
 
-No server has to stop first and there is no new server setting. Only Orbit is deployed: the game has no change in this release. The 5 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261231102000_discover_reason_causes`, `20261231103000_library_follows`, `20261231110000_discover_maker_pages_always_on`, `20261231132000_profile_pin_order` and `20270101080000_picture_heavy_games_again`.
+No server has to stop first and there is no new server setting. Only Orbit is deployed: the game has no change in this release. The 6 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261231102000_discover_reason_causes`, `20261231103000_library_follows`, `20261231105500_maker_words_from_older_orbit`, `20261231110000_discover_maker_pages_always_on`, `20261231132000_profile_pin_order` and `20270101080000_picture_heavy_games_again`.
 
 1. Take a database backup.
 2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
@@ -759,13 +759,16 @@ the statements it sends keep working against the new columns, which are all null
 307. `20261231102000_discover_reason_causes`
 308. `20261231103000_library_follows`
 309. `20261231105000_own_cover_moves_with_page`
-310. `20261231110000_discover_maker_pages_always_on`
-311. `20261231132000_profile_pin_order`
-312. `20261231200000_draw_previews_again`
-313. `20270101080000_picture_heavy_games_again`
+310. `20261231105500_maker_words_from_older_orbit`
+311. `20261231110000_discover_maker_pages_always_on`
+312. `20261231132000_profile_pin_order`
+313. `20261231200000_draw_previews_again`
+314. `20270101080000_picture_heavy_games_again`
 <!-- migrations:end -->
 
 **Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. If the new Orbit does not come up within that time, run the same `UPDATE` once more when it does, at least three minutes after the last old Orbit stopped: a job that one left half done only then counts as tried.
+
+**Maker pages across the change of Orbit (`20261231105500_maker_words_from_older_orbit`).** It adds one trigger on `discover_makers` and one on `users`, and rewrites no row, so that what an older Orbit saves during the deploy or after a rollback stays in step with the profile. It runs before the copy in `20261231110000`. It waits at most five seconds for its lock: if it gives up, run `prisma migrate resolve --rolled-back 20261231105500_maker_words_from_older_orbit`, then deploy again. A game from before one profile keeps working with this Orbit.
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
 
