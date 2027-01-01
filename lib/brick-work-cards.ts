@@ -8,6 +8,7 @@ import { getServerLimitsOrThrow } from './bot-limits';
 import { UNIVERSE_AI_REF } from './universe-ai';
 import { windowStart } from './reply-limits';
 import { goalsRoom, MAX_TRIES } from './brick-items';
+import { countedSince } from './usage-window';
 import { askForMore, openRequestFor } from './meter-requests';
 import { cancelWorkActions, sweepWorkActions } from './bot-actions';
 import { privatePeers, privateStarter, workOwner } from './brick-work-access';
@@ -202,7 +203,8 @@ async function admit(tx: Tx, row: Card, route: WorkRoute, now: Date) {
     }
   }
   // `held` names the run the place below is kept for, so that run can hand it back after the job closed
-  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, held: row.claim, reported: 0 };
+  // `at:<try>` is when this try was let in: its calls count in that window
+  const admitted = { ...(row.admitted as Prisma.JsonObject), [row.attempts]: route, [`at:${row.attempts}`]: now.toISOString(), held: row.claim, reported: 0 };
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { toRoute: route, admitted, heldUntil: row.leaseUntil } });
   return null;
 }
@@ -216,12 +218,13 @@ async function admitRound(tx: Tx, row: Card, now: Date) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'brick-runs:' + row.ownerId}))`;
   const settings = await roomSettings(tx);
   const room = await goalsRoom(row.ownerId, now, tx, settings, row.id);
-  if (!room.ok && room.whole) return 'usage';
+  // A job under way finishes: only usage that is really spent stops it, not what is still on its way
+  if (!room.ok && room.whole && !room.busy) return 'usage';
   const since = await windowStart('ua:person:' + row.ownerId, settings.windowHours, now, tx);
   // The calls of this try already counted: the place is held until there is one more
   const reported = await tx.botsAiUsage.count({ where: {
     brickRunId: row.id, botId: row.toId, talkedPersonId: row.ownerId, channel: 'task', reportKey: { startsWith: `w${row.attempts}-` },
-    keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since },
+    keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(since),
   } });
   const admitted = { ...(row.admitted as Prisma.JsonObject), held: row.claim, reported };
   await tx.brickWorkCard.update({ where: { id: row.id }, data: { admitted, heldUntil: row.leaseUntil } });

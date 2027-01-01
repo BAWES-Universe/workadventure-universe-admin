@@ -1,3 +1,4 @@
+import { countedSince } from '@/lib/usage-window';
 import { prisma } from '@/lib/db';
 import { resolveUsagePerson } from '@/lib/usage-person';
 import { ReplyAllowanceError, windowStart } from '@/lib/reply-limits';
@@ -95,7 +96,7 @@ const usedReplies = (db: Pick<typeof prisma, 'botsAiUsage'>, person: { personId:
       greeting: false,
       // So is a look Universe AI's vision took at an image: the person's use, never a reply
       imageRead: false,
-      timestamp: { gte: since },
+      ...countedSince(since),
     },
   });
 

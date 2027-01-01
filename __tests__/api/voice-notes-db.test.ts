@@ -86,6 +86,8 @@ import { saveMeterSettings } from '@/lib/meter';
 import { leaseVoiceNoteStage, recordVoiceNote, reserveVoiceNote, sweepStaleReservations, type Reservation } from '@/lib/voice-note-turns';
 import { saveServerLimits } from '@/lib/bot-limits';
 import { checkVoiceAllowance, releaseVoiceReply } from '@/lib/voice-allowance';
+import { checkReplyAllowance } from '@/lib/reply-limits';
+import { givePlacesBack } from '@/lib/reply-places';
 import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
 import { NextRequest } from 'next/server';
@@ -869,6 +871,23 @@ run('voice notes for every bot, in a real database', () => {
       // The lease runs out with nothing reported: it holds no place
       await prisma.voiceNoteTurn.update({ where: { id: first.id }, data: { leaseUntil: new Date(Date.now() - 1_000) } });
       expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: true });
+    });
+
+    it('counts a typed reply that is being made, and counts a note once after its reply has taken a place', async () => {
+      const capped = await newBot('Capped typed');
+      await prisma.bot.update({ where: { id: capped }, data: { dailyReplyCap: 2 } });
+      const person = `typed-${randomUUID()}`;
+      const ask = (replyId: string) => checkReplyAllowance(capped, { userId: person, isGuest: true, source: 'own-key', replyId });
+      expect(await ask('$typed')).toEqual({ allowed: true });
+      const clientTurnId = turnId();
+      turnOf(await reserveFor(capped, person, { seconds: 10, clientTurnId }));
+      expect(await reserveFor(capped, person, { seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit' });
+      // The note's reply takes over the note's own place: it is not counted as a second one
+      expect(await ask(clientTurnId)).toEqual({ allowed: true });
+      expect(await ask('$other')).toMatchObject({ allowed: false, limit: 'bot' });
+      // The typed reply ends with no usage: its place is free
+      await givePlacesBack([{ botId: capped, replyId: '$typed' }]);
+      expect(await ask('$other')).toEqual({ allowed: true });
     });
 
     it('pairs each reported reply with one note being answered: two notes, one reply reported, leaves one on the way', async () => {

@@ -1677,6 +1677,10 @@ model BrickItemRun {
   universeAi Boolean   @default(true) @map("universe_ai")
   /// The try (`attempts`) that was checked against its owner's usage for Universe AI. `universeAi` says any try used it
   universeAttempt Int?      @map("universe_attempt")
+  /// When this try was let in: every step of it counts in the usage window of that moment. Null for a run from before this
+  countedAt       DateTime? @map("counted_at")
+  /// The try whose room was looked at again before its first paid step
+  checkedAttempt  Int?      @map("checked_attempt")
   // What it came to: quiet, spoke, waiting, or empty while it runs
   outcome    String?   @db.VarChar(10)
   // The result in a line, for "Everything Brick did"
@@ -2719,6 +2723,12 @@ model BotsAiUsage {
   // commit was lost) and the report is written again, the second write meets this key and the row that is there is the report's row. Null on
   // older rows. Never taken from the request.
   reportKey       String?  @unique @map("report_key") @db.VarChar(36)
+  // The bot server's id for the reply this row counts, the same on every try of it. Null for other calls and from an older bot server
+  replyId         String?   @map("reply_id") @db.VarChar(200)
+  // The moment the reply was asked for, or the try of a goal or task was let in: the usage windows count the row by it. Null: by `timestamp`
+  countedAt       DateTime? @map("counted_at")
+  // A further call of a reply that already has a row (written for what it cost, and not counted a second time)
+  again           Boolean   @default(false)
 
   provider        BotsAiProvider? @relation(fields: [providerId], references: [providerId], onDelete: SetNull)
   talkedPerson    User?          @relation("UsageTalkedPerson", fields: [talkedPersonId], references: [id], onDelete: SetNull)
@@ -2730,7 +2740,29 @@ model BotsAiUsage {
   @@index([talkedPersonId, timestamp])
   @@index([talkedUserId, timestamp])
   @@index([brickRunId])
+  @@index([botId, replyId])
   @@map("bots_ai_usage")
+}
+
+// A reply that is being made holds its place in the person's limits from the moment it is allowed until its usage row is written,
+// it is given back, or nobody has renewed it for two minutes (lib/reply-places.ts). Kept for a day after that, for a late report.
+model ReplyPlace {
+  botId     String    @map("bot_id") @db.VarChar(255)
+  replyId   String    @map("reply_id") @db.VarChar(200)
+  // "person:<user id>" or "guest:<their id>", as the usage windows name them
+  personKey String    @map("person_key") @db.VarChar(300)
+  guest     Boolean
+  // What the reply runs on, fixed before it starts: "universe-ai", "provider" or "own-key"
+  source    String    @db.VarChar(20)
+  askedAt   DateTime  @map("asked_at")
+  renewedAt DateTime  @map("renewed_at")
+  endedAt   DateTime? @map("ended_at")
+
+  @@id([botId, replyId])
+  @@index([personKey])
+  @@index([botId, guest])
+  @@index([renewedAt])
+  @@map("reply_places")
 }
 
 // A reply limit's window (game #1159): when it started for one person, or for all guests on one bot. A window starts at
