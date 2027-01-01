@@ -22,11 +22,16 @@ interface Profile {
   name: string;
   bio: string;
   links: ProfileLink[];
+  /** The web address of your page: the part after /makers/. Empty where there is no page. */
+  address: string;
 }
 
-const EMPTY: Profile = { name: '', bio: '', links: [] };
+const EMPTY: Profile = { name: '', bio: '', links: [], address: '' };
 /** The server's limit; inside the game, the game's own (usually shorter) limit applies. */
 const MAX_NAME_LENGTH = 64;
+
+/** The shape of a page address; the server also keeps some words for itself. */
+const ADDRESS = /^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/;
 
 /** A link other people can open: http(s) only, and with a label. */
 export function profileLinkError(link: ProfileLink): string | null {
@@ -41,8 +46,8 @@ export function profileLinkError(link: ProfileLink): string | null {
 }
 
 /**
- * Your profile as other people see it when they click you in the game or find you in Users: your name, a few words
- * and your links, edited in place. A new name reaches the game too. An empty profile says what it's for and invites
+ * Your profile as other people see it when they click you in the game and on your page: your name, a few words
+ * and your links, edited in place, with your page's address. A new name reaches the game too. An empty profile says what it's for and invites
  * you to set it up. Nothing here is private: your email lives elsewhere on You.
  */
 export function ProfileCard({
@@ -85,6 +90,11 @@ export function ProfileCard({
   }, []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  // A name written on your page before, still shown there until you next save
+  const [pageName, setPageName] = useState<string | null>(null);
+  const penId = useId();
+  const addressErrorId = useId();
   const [justSaved, setJustSaved] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   // Your Woka comes with the shell (known before this card opens); the profile's own answer only fills in when the
@@ -107,8 +117,10 @@ export function ProfileCard({
           name: typeof data.name === 'string' ? data.name : (user.name ?? ''),
           bio: typeof data.bio === 'string' ? data.bio : '',
           links: Array.isArray(data.links) ? data.links : [],
+          address: typeof data.address === 'string' ? data.address : '',
         };
         if (cancelled) return;
+        setPageName(typeof data.pageName === 'string' ? data.pageName : null);
         setSaved(profile);
         setForm(profile);
         setWoka(Array.isArray(data.woka) ? data.woka.filter((url: unknown): url is string => typeof url === 'string') : []);
@@ -136,6 +148,7 @@ export function ProfileCard({
     revert();
     setForm(saved);
     setError(null);
+    setAddressError(null);
     stopEditing();
   }, [revert, saved, stopEditing]);
 
@@ -145,29 +158,41 @@ export function ProfileCard({
       .filter((link) => link.label || link.url);
     const name = form.name.trim();
     const renamed = name !== saved.name;
+    // Only a changed address is sent: the one you have is not claimed again
+    const address = form.address.trim().toLowerCase();
+    const moved = saved.address !== '' && address !== saved.address;
     const nameLimit = Math.min(gameMaxNameLength() ?? MAX_NAME_LENGTH, MAX_NAME_LENGTH);
     const problem = !name
       ? 'Add your name, so people know what to call you.'
       : renamed && name.length > nameLimit
         ? `Names can be up to ${nameLimit} characters.`
         : links.map(profileLinkError).find(Boolean);
-    if (problem) {
-      setError(problem);
-      return;
-    }
+    const badAddress = moved && !ADDRESS.test(address) ? 'Use letters from A to Z, numbers and single hyphens between them.' : null;
+    setError(problem || null);
+    setAddressError(badAddress);
+    if (problem || badAddress) return;
     setSaving(true);
-    setError(null);
     try {
       const response = await authenticatedFetch('/api/admin/profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...(renamed ? { name } : {}), bio: form.bio.trim() || null, links }),
+        body: JSON.stringify({ ...(renamed ? { name } : {}), bio: form.bio.trim() || null, links, ...(moved ? { address } : {}) }),
       });
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
+        // Nothing was saved. An address that can't be had is said beside its field.
+        if (data.error === 'handle_taken') {
+          setAddressError('That address is taken. Try another.');
+          return;
+        }
+        if (Array.isArray(data.details) && data.details.some((issue: { path?: unknown[] }) => issue.path?.[0] === 'address')) {
+          setAddressError('That address isn’t available. Try another.');
+          return;
+        }
         throw new Error(typeof data.error === 'string' ? data.error : 'Couldn’t save your profile. Try again.');
       }
-      const next = { name, bio: form.bio.trim(), links };
+      const next = { name, bio: form.bio.trim(), links, address: moved ? address : saved.address };
+      setPageName(null);
       setSaved(next);
       onLoadedRef.current?.(Boolean(next.bio || next.links.length));
       setForm(next);
@@ -250,7 +275,7 @@ export function ProfileCard({
             {justSaved ? (
               <span role="status">{justSaved}</span>
             ) : (
-              'This is what people see when they click you in the game or find you in Users.'
+              'This is what people see when they click you, and on your page.'
             )}
           </p>
         </>
@@ -265,17 +290,25 @@ export function ProfileCard({
           }}
         >
           {restored && <DraftNotice onDiscard={cancel} />}
-          <label className={styles.field}>
-            <span>Name</span>
-            <Input
-              value={form.name}
-              maxLength={MAX_NAME_LENGTH}
-              autoComplete="nickname"
-              onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
-              placeholder="What people call you"
-              ref={nameRef}
-            />
-          </label>
+          <div className={styles.field}>
+            <label className={styles.field}>
+              <span>Name</span>
+              <Input
+                value={form.name}
+                maxLength={MAX_NAME_LENGTH}
+                autoComplete="nickname"
+                aria-describedby={pageName ? penId : undefined}
+                onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
+                placeholder="What people call you"
+                ref={nameRef}
+              />
+            </label>
+            {pageName && (
+              <p id={penId} className={styles.hint}>
+                Your page still says <bdi>{pageName}</bdi>. Saving shows this name there too.
+              </p>
+            )}
+          </div>
           <label className={styles.field}>
             <span>About you</span>
             <Textarea
@@ -312,12 +345,40 @@ export function ProfileCard({
               Add a link
             </Button>
           </fieldset>
+          {saved.address && (
+            <div className={styles.field}>
+              <label className={styles.field}>
+                <span>Page address</span>
+                <span className={styles.address} dir="ltr">
+                  <span aria-hidden="true">…/makers/</span>
+                  <input
+                    value={form.address}
+                    maxLength={39}
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    aria-invalid={addressError ? true : undefined}
+                    aria-describedby={addressError ? addressErrorId : undefined}
+                    onChange={(event) => {
+                      setAddressError(null);
+                      setForm((current) => ({ ...current, address: event.target.value }));
+                    }}
+                  />
+                </span>
+              </label>
+              {addressError && (
+                <p id={addressErrorId} className={styles.error} role="alert">
+                  {addressError}
+                </p>
+              )}
+            </div>
+          )}
           {error && (
             <p className={styles.error} role="alert">
               {error}
             </p>
           )}
-          <p className={styles.explain}>People see this when they click you in the game or find you in Users.</p>
+          <p className={styles.explain}>People see this when they click you, and on your page.</p>
           <div className={styles.actions}>
             <Button type="submit" disabled={saving} className="h-11 px-6">
               {saving ? 'Saving…' : 'Save profile'}

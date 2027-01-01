@@ -45,6 +45,30 @@ run('language choices saved at once, in a real database', () => {
     expect(showOwnersScreens).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps legacy language saves ahead of the saved revision even when the server clock is behind', async () => {
+    const ahead = new Date(Date.now() + 60_000);
+    await prisma.userPreference.create({ data: { userId, key: 'language', value: 'en-US', updatedAt: ahead } });
+    const repeat = await (await put('en-US')).json();
+    expect((await put('fr-FR', ahead.toISOString())).status).toBe(409);
+    expect(Date.parse(repeat.updatedAt)).toBeGreaterThan(ahead.getTime());
+    const chosen = await (await put('ar-SA')).json();
+    expect(Date.parse(chosen.updatedAt)).toBeGreaterThan(Date.parse(repeat.updatedAt));
+    expect((await put('fr-FR', repeat.updatedAt)).status).toBe(409);
+    expect((await read()).value).toBe('ar-SA');
+    expect(showOwnersScreens).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives concurrent legacy saves different revisions, including first creation', async () => {
+    const results = await Promise.all(['ar-SA', 'fr-FR', 'en-US'].map(async (language) => {
+      const saved = await put(language);
+      expect(saved.status).toBe(200);
+      return saved.json();
+    }));
+    const revisions = results.map((result) => Date.parse(result.updatedAt));
+    expect(new Set(revisions).size).toBe(3);
+    expect((await read()).updatedAt.getTime()).toBe(Math.max(...revisions));
+  });
+
   it('allows one concurrent first save, then only one save for the same revision', async () => {
     const pair = (rev: string | null) => Promise.all([put('fr-FR', rev), put('ar-SA', rev)]);
     const first = await pair(null);

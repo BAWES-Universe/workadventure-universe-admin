@@ -129,7 +129,9 @@ describe('/api/me/preferences', () => {
     for (const value of ['ar-SA', 'ar-SA', 'en-US']) expect((await put({ key: 'language', value })).status).toBe(200);
     expect(showOwnersScreens).toHaveBeenCalledTimes(2);
     // Only the first save creates the row: nothing writes after the compare-and-write, so a save cannot undo a later one
-    expect(prisma.userPreference.upsert).toHaveBeenCalledTimes(1);
+    expect(prisma.userPreference.createMany).toHaveBeenCalledTimes(1);
+    expect(prisma.userPreference.updateMany).toHaveBeenCalledTimes(2);
+    expect(prisma.userPreference.upsert).not.toHaveBeenCalled();
     expect(await (await put({ key: 'language', value: 'en-US' })).json()).toMatchObject({ key: 'language', value: 'en-US' });
   });
 

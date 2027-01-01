@@ -101,6 +101,16 @@ export async function answerRequestsOfMany(personIds: readonly string[], grantKe
  */
 export async function reopenRequests(grantKey: string, programId: string, within: Prisma.TransactionClient, now: Date = new Date()): Promise<string[]> {
   await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || one.person_id || ':apps')) FROM (SELECT person_id FROM meter_requests WHERE grant_key = ${grantKey} AND what = 'apps' ORDER BY person_id) AS one`);
+  // Older gifts answered every recipient up front. A shared lot alone says nothing about this person.
+  // Keep their answer if the books show that their own App used it, even after the pool runs out.
+  const neverCredited = Prisma.sql`NOT EXISTS (
+    SELECT 1 FROM credit_lots l
+    WHERE l.program_id = ${programId} AND (l.person_id = r.person_id OR (l.person_id IS NULL AND EXISTS (
+      SELECT 1 FROM credit_allocations a JOIN credit_holds h ON h.id = a.hold_id
+      WHERE a.lot_id = l.id AND h.person_id = r.person_id AND h.category = 'instant_apps'
+        AND a.state = 'settled' AND a.settled_micros > 0
+    )))
+  )`;
   // Move an answer only to another individual gift. The caller checks shared amounts against the person's
   // actual usable credit once the request is open again, including pools created before this change.
   await within.$executeRaw(Prisma.sql`
@@ -120,14 +130,14 @@ export async function reopenRequests(grantKey: string, programId: string, within
         AND (g.claim_ends_at IS NULL OR g.claim_ends_at > (${now.toISOString()}::timestamptz AT TIME ZONE 'UTC'))
       JOIN grant_recipients gr ON gr.rule_id = g.id AND gr.user_id = r.person_id
       WHERE r.grant_key = ${grantKey} AND r.what = 'apps'
-        AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.program_id = ${programId} AND l.person_id = r.person_id)
+        AND ${neverCredited}
       GROUP BY r.id
     )
     UPDATE meter_requests AS r SET grant_key = later.grant_key FROM later WHERE r.id = later.id`);
   const opened = await within.$queryRaw<{ person_id: string }[]>(Prisma.sql`
     UPDATE meter_requests AS r SET answered_at = NULL, grant_key = NULL
     WHERE r.grant_key = ${grantKey} AND r.what = 'apps'
-      AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.program_id = ${programId} AND l.person_id = r.person_id)
+      AND ${neverCredited}
       AND NOT EXISTS (SELECT 1 FROM meter_requests o WHERE o.person_id = r.person_id AND o.what = r.what AND o.id <> r.id AND (o.created_at > r.created_at OR o.answered_at IS NULL))
       AND NOT EXISTS (SELECT 1 FROM credit_lots l WHERE l.person_id = r.person_id AND 'instant_apps' = ANY(l.covers) AND l.issued_at >= r.answered_at)
     RETURNING r.person_id`);

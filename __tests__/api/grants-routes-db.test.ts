@@ -21,6 +21,7 @@ import { PUT as putDefault } from '@/app/api/admin/grants/defaults/[category]/ro
 import { POST as postException } from '@/app/api/admin/grants/exceptions/route';
 import { DELETE as deleteException } from '@/app/api/admin/grants/exceptions/[id]/route';
 import { ensureIssued } from '@/lib/credit-issue';
+import { holdCredit, settleHold, releaseHold } from '@/lib/credit-spend';
 import { endPrograms } from '@/lib/credit-rules';
 import { askForMore, openRequestFor } from '@/lib/meter-requests';
 import { POST as postGift } from '@/app/api/admin/grants/gifts/route';
@@ -396,6 +397,37 @@ run('the grants routes, on the real books', () => {
     expect((await prisma.creditLot.updateMany({ where: { programId: id }, data: { expiresAt: new Date() } })).count).toBe(1);
     expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }))).status).toBe(200);
     expect(await openRequestFor(omar, 'apps')).toMatchObject({ id: request.id });
+  });
+
+  it.each([false, true])('keeps an older answer for the person who used the exhausted pool, later gift: %s', async (later) => {
+    const [omar, noor] = [await person('Omar'), await person('Noor')];
+    const amountMicros = 5 * MILLION;
+    const gift = async (grantKey: string, shared: boolean) => {
+      const body = { grantKey, audience: { kind: 'people', userIds: [omar, noor] }, scope: 'apps', amountMicros, shared, endsAt: new Date(Date.now() + 20 * 86_400_000).toISOString(), settlement: 'gift' };
+      const response = await call<{ id: string }>(postGift, '/x', { method: 'POST', body });
+      expect(response.status).toBe(201);
+      return (await response.json()).id;
+    };
+    const { request } = await askForMore(omar, new Date(), 'apps');
+    const other = await askForMore(noor, new Date(), 'apps');
+    const grantKey = randomUUID();
+    const id = await gift(grantKey, true);
+    // Earlier versions answered both requests when the gift was made.
+    await prisma.meterRequest.updateMany({ where: { id: { in: [request.id, other.request.id] } }, data: { answeredAt: new Date(), grantKey: `gift:${grantKey}` } });
+    await ensureIssued(noor);
+    const reserve = async (personId: string) => {
+      const holdKey = randomUUID();
+      expect(await holdCredit({ holdKey, personId, category: 'instant_apps', chargeClass: 'instant_run', amountMicros })).toMatchObject({ ok: true });
+      return holdKey;
+    };
+    await releaseHold({ holdKey: await reserve(noor) });
+    expect(await settleHold({ holdKey: await reserve(omar), customerMicros: amountMicros })).toMatchObject({ state: 'settled' });
+    const next = randomUUID();
+    if (later) await gift(next, false);
+    expect((await call(patchGift, '/x', { method: 'PATCH', body: { action: 'end' } }, ctx({ id }))).status).toBe(200);
+    expect(await prisma.meterRequest.findUniqueOrThrow({ where: { id: request.id } })).toMatchObject({ grantKey: `gift:${grantKey}`, answeredAt: expect.any(Date) });
+    const noorAsk = await prisma.meterRequest.findUniqueOrThrow({ where: { id: other.request.id } });
+    expect(noorAsk).toMatchObject(later ? { grantKey: `gift:${next}`, answeredAt: expect.any(Date) } : { grantKey: null, answeredAt: null });
   });
 
   it('opens a request again when the gift that answered it is ended before any credit was written, and not once it was', async () => {
