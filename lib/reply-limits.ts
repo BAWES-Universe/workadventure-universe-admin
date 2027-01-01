@@ -305,6 +305,7 @@ async function holdPlace(
     const noteAskedAt = note && note.createdAt.getTime() > now.getTime() - ON_THE_WAY_MS ? note.createdAt : null;
     // A typed reply is never dated before a window it was just checked in: a message asked a moment later may have begun it first
     let typedAskedAt = now;
+    // A look that is going on is left out on purpose: a person's own message comes before a Brick's own work
     let onlyOnTheWay: { check: Check; resetsAt: Date; waiting: true } | null = null;
     for (const check of checks) {
       const since = await windowStart(check.key, check.hours, now, tx);

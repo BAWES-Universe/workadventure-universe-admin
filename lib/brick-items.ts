@@ -1257,7 +1257,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           const onUniverse = await paidByUniverse(tx, bot);
           if (onUniverse) {
             // Another try asks the model again, so the room is checked each time. The runs a day only for one that was not counted in them yet.
-            const room = await goalsRoom(item.ownerId, now, tx, roomSettings, id);
+            const room = await goalsRoom(item.ownerId, now, tx, roomSettings, id, await needAgain(tx, id));
             const today = universeAi ? 0 : await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
             // Behind what is still on its way: it stays as it is, and the next ask looks again
             if (!room.ok && room.busy && today < limits.runsPerDay) return null;
@@ -1383,7 +1383,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const room = roomOf.get(one.owner_id)!;
         lookAgain = room.ok || !!room.noUsage !== one.held_no_usage;
         // One that will be taken back as its own run has room without counting what that run itself used
-        if (!lookAgain && one.back_run) lookAgain = (await goalsRoom(one.owner_id, now, prisma, roomSettings, one.back_run)).ok;
+        if (!lookAgain && one.back_run) lookAgain = (await goalsRoom(one.owner_id, now, prisma, roomSettings, one.back_run, await needAgain(prisma, one.back_run))).ok;
         // There is usage again, even one already used up: it no longer says there is none, even while the runs a day still hold it back.
         // What was said no longer holds, so this is a new wait, and the next time it waits for usage that is said
         if (one.held_no_usage && (room.ok || !room.noUsage)) await prisma.brickItem.updateMany({ where: { id: one.id, heldSince: { not: null } }, data: { heldNoUsage: false, heldSince: now, heldToldAt: null, heldNoticeAt: null } });
@@ -1477,7 +1477,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             if (item.heldSince !== null) {
               const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
               if (await paidByUniverse(tx, bot)) {
-                const room = await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id);
+                const room = await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id, takeBack ? await needAgain(tx, takeBack.id) : NORMAL_LOOK);
                 waits = !room.ok && !!room.noUsage === item.heldNoUsage;
               }
             }
@@ -1497,7 +1497,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
             onUniverse = await paidByUniverse(tx, bot);
             // A run taken back was let in before: its own calls do not count against it, as for any other try of a run
-            const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id, takeBack ? 1 : NORMAL_LOOK) : ({ ok: true } as const);
+            const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id, takeBack ? await needAgain(tx, takeBack.id) : NORMAL_LOOK) : ({ ok: true } as const);
             // Not held and nothing said: it stays due, and is looked at again at the next ask
             if (!room.ok && room.busy) {
               busyOwners.add(item.ownerId);
@@ -1765,6 +1765,12 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
   // was handed out, and who pays may only be settled now (an own key that stopped serving). Looked at once for each try
   if (paidBy === 'universe' && run.checkedAttempt !== run.attempts && !run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) return admitOnUniverse(run.id, attempt, item, now);
   return { ok: true };
+}
+
+/** The room a look that was let in before asks for again: one reply once it has paid for a step, else a normal look's, as a new one does. */
+async function needAgain(db: Tx | typeof prisma, runId: string): Promise<number> {
+  const begun = await db.botsAiUsage.findFirst({ where: { brickRunId: runId, channel: 'task', keyOwnerId: null, error: false }, select: { id: true } });
+  return begun ? 1 : NORMAL_LOOK;
 }
 
 /** A run counts from when it was let in, and never from before the window it was let in under, which a message a moment later may have begun. */

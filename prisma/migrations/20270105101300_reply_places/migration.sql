@@ -1,4 +1,7 @@
 -- A reply holds its place in the usage limits while it is being made, and counts in the window it was asked in
+-- The columns take a short lock on the tables they are added to: give up after 5 s rather than queue writers behind a slow one
+SET lock_timeout = '5s';
+
 ALTER TABLE "bots_ai_usage" ADD COLUMN "reply_id" VARCHAR(200),
 ADD COLUMN "counted_at" TIMESTAMP(3),
 ADD COLUMN "again" BOOLEAN NOT NULL DEFAULT false;
@@ -24,3 +27,5 @@ CREATE INDEX "reply_places_renewed_at_idx" ON "reply_places"("renewed_at");
 
 ALTER TABLE "brick_item_runs" ADD COLUMN "counted_at" TIMESTAMP(3),
 ADD COLUMN "checked_attempt" INTEGER;
+
+RESET lock_timeout;

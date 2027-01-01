@@ -19,7 +19,7 @@ import { prisma } from '@/lib/db';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
 import { POST as placesRoute } from '@/app/api/bots/reply-places/route';
 import { ensureDefaultBrick } from '@/lib/brick-default';
-import { NORMAL_LOOK, checkRun, claimWork, createItem, finishRun } from '@/lib/brick-items';
+import { NORMAL_LOOK, checkRun, claimWork, createItem, finishRun, markHeldTold } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, replyRoomNow } from '@/lib/reply-limits';
 import { givePlacesBack, renewPlaces } from '@/lib/reply-places';
@@ -344,6 +344,51 @@ run('a reply holds its place while it is being made', () => {
       await prisma.botsAiUsage.deleteMany({ where: { id: (await prisma.botsAiUsage.findFirstOrThrow({ where: { talkedPersonId: who.id, channel: 'dm' } })).id } });
       const second = await claim(at(HOUR + 4 * MIN), ...items);
       expect(second.runs.map((one) => one.itemId)).toEqual(items.filter((id) => id !== first.runs[0].itemId));
+    });
+
+    it('holds a look whose first try ran out of time before paying for a step, and says so once', async () => {
+      const who = await person('rplapsed');
+      const item = await watch(who, 'Flight');
+      expect((await claim(at(HOUR + MIN), item)).runs).toHaveLength(1);
+      await used(who, 28, 'dm', HOUR + 2 * MIN);
+      // Its server stops: the try runs out, and the asks that follow hand out nothing
+      const first = await claim(at(HOUR + 20 * MIN), item);
+      expect(first.held).toHaveLength(1);
+      // The bot server says it told them, so nothing more is said of this wait
+      await markHeldTold(item, first.held[0].waitId);
+      const later = [await claim(at(HOUR + 26 * MIN), item), await claim(at(HOUR + 32 * MIN), item)];
+      expect([first, ...later].flatMap((work) => work.runs)).toEqual([]);
+      expect(later.flatMap((work) => work.held)).toEqual([]);
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: item } })).toMatchObject({ heldSince: expect.any(Date) });
+    });
+
+    it('hands a look that had paid for a step out again where there is room for one more', async () => {
+      const who = await person('rppaid');
+      const item = await watch(who, 'Flight');
+      const [first] = (await claim(at(HOUR + MIN), item)).runs;
+      expect(await checkRun(first.runId, first.attempt, at(HOUR + 2 * MIN), 'universe')).toEqual({ ok: true });
+      await step(who, first.runId, at(HOUR + 2 * MIN));
+      await used(who, 27, 'dm', HOUR + 2 * MIN);
+      const [second] = (await claim(at(HOUR + 20 * MIN), item)).runs;
+      expect(second).toMatchObject({ runId: first.runId, attempt: 2 });
+      expect(await checkRun(second.runId, second.attempt, at(HOUR + 21 * MIN), 'universe')).toEqual({ ok: true });
+    });
+
+    // The voted rule, so nobody takes it for a mistake later
+    it('answers a person’s own messages beside a look that has begun, and turns down what comes after it', async () => {
+      const who = await person('rpbeside');
+      await used(who, 27);
+      const item = await watch(who, 'Flight');
+      const [look] = (await claim(at(HOUR + MIN), item)).runs;
+      expect(await checkRun(look.runId, look.attempt, at(HOUR + 2 * MIN), 'universe')).toEqual({ ok: true });
+      for (const replyId of ['$own1', '$own2', '$own3']) {
+        expect(await allowed(who, replyId, at(HOUR + 3 * MIN))).toBe(true);
+        await report(who, { replyId, timestamp: at(HOUR + 3 * MIN).toISOString() });
+      }
+      for (let index = 0; index < 3; index += 1) await step(who, look.runId, at(HOUR + 4 * MIN + index * SEC));
+      await done(look, at(HOUR + 5 * MIN));
+      expect(await counted(who)).toBe(33);
+      expect(await allowed(who, '$next', at(HOUR + 6 * MIN))).toBe(false);
     });
 
     it('counts a look let in a moment before the window was begun in that window', async () => {
