@@ -518,6 +518,11 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsCh
     await tx.discoverListing.updateMany({ where: { itemId: item.id, versionNumber: options.wordsChanged, heldReason: { not: null } }, data: { heldReason: null } });
   }
   if (desired === null) return;
+  // A new version ends a request to look at a refusal of an older one: nobody has to answer it, and the new version is checked on its own
+  const older = item.listings.filter((listing) => listing.versionNumber !== desired).map((listing) => listing.id);
+  if (older.length) {
+    await tx.discoverCase.updateMany({ where: { itemId: item.id, closedAt: null, reviewListingId: { in: older }, heldRev: { startsWith: 'check:' } }, data: { closedAt: now, nextAlertAt: null } });
+  }
   const found = item.listings.find((listing) => listing.versionNumber === desired);
   // A listing whose counter differs from the subject's went through an end of its publication that nothing here saw (an older Orbit, see readGate):
   // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
@@ -867,6 +872,8 @@ export interface DiscoverStatus {
     auto: string | null;
   };
   tags: { chosen: string[]; source: 'maker' | 'auto' | null };
+  /** Only for a version a check refused (see isRefused): whether the maker can ask a person, has asked, or was answered "no". */
+  review?: ReviewState;
 }
 
 /**
@@ -953,7 +960,8 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   if (releasedAfter(listing, released) !== null) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf, second, tags };
   // "On Discover since": told only while it is listed
   const since = listing.state === 'on_discover' && listing.listedAt ? { listedAt: listing.listedAt.toISOString() } : {};
-  return { itemId: item.id, on: true, state: listing.state as ListingState, ...since, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf, second, tags };
+  const review = isRefused(listing) ? { review: await reviewOf(listing) } : {};
+  return { itemId: item.id, on: true, state: listing.state as ListingState, ...since, ...review, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf, second, tags };
 }
 
 // ---- The check engine's side --------------------------------------------------------------------------------------
@@ -1236,7 +1244,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
-    if (!listing || listing.state !== 'needs_changes' || !listing.heldReason || refusalRevision(listing) !== revision) return false;
+    if (!listing || !isRefused(listing) || refusalRevision(listing) !== revision) return false;
     const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
       SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
       LEFT JOIN artifacts a ON a.id = i.artifact_id
@@ -1248,7 +1256,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
       where: { id: listing.id },
       data: { state: 'on_discover', reasonCode: null, heldReason: null, epoch: listing.epoch + 1, checkQueuedAt: null, askedGen: clock, listedAt: now },
     });
-    await logListing(tx, item, listed, 'needs_changes', 'on_discover', null, adminId);
+    await logListing(tx, item, listed, listing.state, 'on_discover', null, adminId);
     await record?.(tx);
     return true;
   });
@@ -1371,6 +1379,59 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
 export const refusalRevision = (listing: { id: string; epoch: number }): string => `check:${listing.id}:${listing.epoch}`;
 export const isRefusalRevision = (revision: string | null): revision is string => !!revision?.startsWith('check:');
 
+type Answered = Pick<DiscoverListing, 'state' | 'reasonCode' | 'heldReason'>;
+
+/**
+ * A check's "no" that the maker can ask a person about: it broke a rule (its verdict is kept in held_reason, which a hold that Universe put
+ * does not set), or it may hold a password or a key. Anything else that "could not be verified" has no answer to disagree with.
+ */
+export const isRefused = (listing: Answered): boolean =>
+  (listing.state === 'needs_changes' && !!listing.heldReason) || (listing.state === 'cant_verify' && listing.reasonCode === 'secret_found');
+
+/**
+ * A person looked at this finding on this version and kept it off: there is no second request for it. Kept as an event, so it holds however
+ * the case row is used later. Another finding on the same version (its title changed and the check found something else) is another question.
+ */
+export async function keptOff(db: Pick<Db, 'discoverEvent'>, listing: Pick<DiscoverListing, 'id' | 'itemId' | 'reasonCode'>): Promise<Date | null> {
+  const found = await db.discoverEvent.findFirst({
+    where: { itemId: listing.itemId, listingId: listing.id, kind: 'review', data: { path: ['reason'], equals: listing.reasonCode ?? '' } },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+  return found?.createdAt ?? null;
+}
+
+/** Where the maker's request stands for a refused version: they can still ask, they asked (and when), or a person kept it off. */
+export type ReviewState = { state: 'open' } | { state: 'asked' | 'kept_off'; at: string };
+
+async function reviewOf(listing: DiscoverListing): Promise<ReviewState> {
+  const kept = await keptOff(prisma, listing);
+  if (kept) return { state: 'kept_off', at: kept.toISOString() };
+  const asked = await prisma.discoverCase.findFirst({
+    where: { itemId: listing.itemId, closedAt: null, reviewAt: { not: null }, heldRev: refusalRevision(listing) },
+    select: { reviewAt: true },
+  });
+  return asked?.reviewAt ? { state: 'asked', at: asked.reviewAt.toISOString() } : { state: 'open' };
+}
+
+/**
+ * A person keeps a check's "no" as it is. Written only while that answer is still the one there (the person was shown it); the case is closed
+ * either way, by `record`, in the same step.
+ */
+export async function keepRefused(listingId: string, revision: string, adminId: string, record: RecordCaseAction): Promise<void> {
+  const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
+  await prisma.$transaction(async (tx) => {
+    if (found) {
+      await lockSubject(tx, refOf(found.item));
+      const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
+      if (listing && isRefused(listing) && refusalRevision(listing) === revision) {
+        await tx.discoverEvent.create({ data: { itemId: listing.itemId, listingId, kind: 'review', actorId: adminId, data: { version: listing.versionNumber, reason: listing.reasonCode } } });
+      }
+    }
+    await record(tx);
+  });
+}
+
 /** Serialize the maker's request with a hold/release. A check that could not finish is not something to review; a check that said no is. */
 export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<{ listingId: string; revision: string | null } | null> {
   const where = { id: itemId, OR: [{ artifact: { ownerId } }, { brickTemplate: { makerId: ownerId } }] };
@@ -1400,8 +1461,10 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
     reaching = await reachingHolds(tx, ref);
   }
   if (!item.universeHold && !heldBy(reaching)) {
-    // Nobody holds it: what is left to ask a person about is a check that said no to what is published now
-    const refused = item.onDiscover ? await tx.discoverListing.findFirst({ where: { itemId, state: 'needs_changes', heldReason: { not: null } }, select: { id: true, epoch: true } }) : null;
+    // Nobody holds it: what is left to ask a person about is a check that said no to what is published now (see isRefused)
+    const refused = item.onDiscover
+      ? await tx.discoverListing.findFirst({ where: { itemId, OR: [{ state: 'needs_changes', heldReason: { not: null } }, { state: 'cant_verify', reasonCode: 'secret_found' }] }, select: { id: true, epoch: true } })
+      : null;
     return refused ? { listingId: refused.id, revision: refusalRevision(refused) } : null;
   }
   // A listing held back only because of how it was copied (a chain longer than the limit, no hold of anybody on it) has nothing a review could
