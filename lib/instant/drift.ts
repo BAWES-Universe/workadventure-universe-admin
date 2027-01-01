@@ -24,11 +24,11 @@ function firstDollars(words: string): number | null {
   return match ? usdToMicros(match[1]) : null;
 }
 
-export async function checkPriceDrift(adapter: ReadyMadeAdapter | null = getAdapter(), pause: (reason: string) => Promise<unknown> = pauseInstant): Promise<DriftReport> {
+export async function checkPriceDrift(adapter: ReadyMadeAdapter | null = getAdapter(), pause: (reason: string) => Promise<unknown> = pauseInstant, only?: string): Promise<DriftReport> {
   const report: DriftReport = { checkedAt: new Date().toISOString(), up: [], changed: [], gone: [], unreachable: [] };
   const instant = adapter?.instant;
   if (!instant) return report;
-  for (const row of instantListedPrices()) {
+  for (const row of instantListedPrices().filter((one) => !only || one.tool === only)) {
     try {
       const live = await instant.tool(row.tool);
       if (!live || !live.instantSupported) {

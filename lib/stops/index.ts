@@ -5,10 +5,12 @@ import { getCapabilityPause } from '@/lib/capability-pause';
 import { isWindingDown, windingDownSince } from '@/lib/computer';
 import { getComputerProvider } from '@/lib/computer-provider';
 import { giveBackOverview } from '@/lib/computer-fault-ops';
+import { heldInstantTools, heldWaitMinutes } from '@/lib/instant/held';
+import { instantPauseNow, instantRetryAt } from '@/lib/instant/recover';
 import { getInstantLimits, getInstantPause, type InstantPause } from '@/lib/instant/state';
-import { instantAppOf } from '@/lib/instant/values';
+import { instantActionName, instantAppOf } from '@/lib/instant/values';
 import { peopleStopped, type StopKey } from '@/lib/stops/noticed';
-import { getCodeJobPause } from '@/lib/workbench/state';
+import { codeJobPauseNow, codeJobRetryAt, getCodeJobPause } from '@/lib/workbench/state';
 
 export type { StopKey };
 
@@ -42,6 +44,12 @@ interface Reading {
   jobsWaiting?: number;
   /** The stop's own reason: when it changes while still stopped, the admins are told again. */
   why: string;
+  /** How often an empty balance is tried again, in minutes. */
+  everyMinutes?: number;
+  /** A second App action cost too much, so every one of them is resting. */
+  second?: boolean;
+  /** The App actions resting on their own. */
+  held?: { actions: string[]; all: boolean; due: boolean; times: number; waits: [number, number, number] };
 }
 
 export interface Stop extends Reading {
@@ -73,6 +81,7 @@ export interface Overview {
 
 const NAMES = {
   instant: ['Instant Apps', 'التطبيقات الفورية'],
+  'instant-price': ['Instant Apps', 'التطبيقات الفورية'],
   'code-jobs': ['code jobs', 'مهام البرمجة'],
   'computer-route': ['Brick computers', 'أجهزة Brick'],
   apps: ['connected Apps', 'التطبيقات المرتبطة'],
@@ -84,9 +93,62 @@ const digits = (n: number) => n.toLocaleString('ar-SA');
 const minutesWords = (minutes: number): string =>
   minutes === 1 ? 'minute' : minutes === 60 ? 'hour' : minutes >= 2880 && minutes % 1440 === 0 ? `${minutes / 1440} days` : minutes > 60 && minutes % 60 === 0 ? `${minutes / 60} hours` : `${minutes} minutes`;
 
+/** An amount of time in Arabic, in the largest whole unit. */
+function arabicMinutes(minutes: number): string {
+  const [amount, one, two, few, many] =
+    minutes >= 1440 && minutes % 1440 === 0 ? [minutes / 1440, 'يوم', 'يومين', 'أيام', 'يومًا']
+    : minutes >= 60 && minutes % 60 === 0 ? [minutes / 60, 'ساعة', 'ساعتين', 'ساعات', 'ساعة']
+    : [minutes, 'دقيقة', 'دقيقتين', 'دقائق', 'دقيقة'];
+  if (amount === 1) return one;
+  if (amount === 2) return two;
+  return `${digits(amount)} ${amount % 100 >= 3 && amount % 100 <= 10 ? few : many}`;
+}
+
+const ACTION_NAMES_AR: Record<string, string> = { EXA_SEARCH: 'بحث Exa', EXA_ANSWER: 'إجابات Exa', EXA_GET_CONTENTS_ACTION: 'قراءة صفحات Exa', TAVILY_SEARCH: 'بحث Tavily' };
+
+/** What happens next for an action that has cost too much this many times in a row. */
+function nextTries({ times, waits: [first, second, later] }: NonNullable<Reading['held']>, ar: boolean): string {
+  if (ar) {
+    const when = (minutes: number) => (minutes === 1440 ? 'غدًا' : `بعد ${arabicMinutes(minutes)}`);
+    if (times <= 1) return `تُجرى محاولة جديدة ${when(first)}. إذا بقيت التكلفة مرتفعة، فبعد ${arabicMinutes(second)} ثم ${arabicMinutes(later)}.`;
+    if (times === 2) return `تُجرى محاولة جديدة ${when(second)}. إذا بقيت التكلفة مرتفعة، فبعد ${arabicMinutes(later)}.`;
+    return `تُجرى محاولة جديدة ${when(later)}.`;
+  }
+  const inWords = (minutes: number) => (minutes === 1440 ? 'tomorrow' : `after ${minutesWords(minutes)}`);
+  // "7 days, then 30": the second unit is not said twice when it is the same
+  const sameUnit = second % 1440 === 0 && later % 1440 === 0 && second >= 2880;
+  if (times <= 1) return `It tries again ${inWords(first)}. Still too much? Then after ${minutesWords(second)}, then ${sameUnit ? later / 1440 : minutesWords(later)}.`;
+  if (times === 2) return `It tries again ${inWords(second)}. Still too much? Then after ${sameUnit ? later / 1440 : minutesWords(later)}.`;
+  return `It tries again ${inWords(later)}.`;
+}
+
+/** The card for App actions resting for having cost more than Universe charges for them. */
+function heldWords(stop: Reading & { held: NonNullable<Reading['held']> }, ar: boolean): Stop {
+  const { actions, all, due } = stop.held;
+  const one = actions.length === 1;
+  const names = actions.map((tool) => (ar ? ACTION_NAMES_AR[tool] ?? tool : instantActionName(tool))).join(ar ? ' و' : ' and ');
+  const count = stop.people === 1 ? 'شخص واحد' : stop.people === 2 ? 'شخصان' : `${digits(stop.people)} ${stop.people % 100 >= 3 && stop.people % 100 <= 10 ? 'أشخاص' : 'شخصًا'}`;
+  // With every action resting too, the others are not said to work
+  const who = all || stop.people === 0 ? undefined
+    : ar ? `${count}. يستخدم Brick خدمة أخرى مؤقتًا.`
+    : stop.people === 1 ? '1 person. Their Brick uses something else for now.' : `${stop.people.toLocaleString('en')} people. Their Bricks use something else for now.`;
+  return {
+    ...stop,
+    ...(who ? { who } : {}),
+    title: ar ? `${names} ${one ? 'متوقف' : 'متوقفة'} مؤقتًا` : `${names} ${one ? 'is' : 'are'} resting`,
+    cause: ar
+      ? `تجاوزت التكلفة ما كان متوقعًا، فأوقف Universe ${one ? 'هذه العملية' : 'هذه العمليات'}.${all ? '' : ' بقية التطبيقات تعمل.'}`
+      : `${one ? 'It' : 'They'} cost more than expected, so Universe stopped ${one ? 'it' : 'them'}.${all ? '' : ' All other Apps still work.'}`,
+    fix: ar ? 'لا يلزمك إجراء أي شيء. يتحقق Universe من السعر تلقائيًا.' : 'Nothing for you to do. Universe checks the price by itself.',
+    after: due ? (ar ? 'تُجرى محاولة جديدة بعد التحقق من السعر.' : 'It tries again once the price checks out.') : nextTries(stop.held, ar),
+    link: null,
+  };
+}
+
 /** The same reading can be sent to several people, each in their own language. */
 export function localizeStop(stop: Reading, ar: boolean): Stop {
   const link = { label: ar ? 'افتح صفحة الحساب لدى الخدمة' : 'Open the service’s account page', href: 'https://dashboard.composio.dev' };
+  if (stop.held) return heldWords({ ...stop, held: stop.held }, ar);
   if (stop.key === 'computer-route' && stop.windowMinutes !== undefined) {
     const window = stop.windowMinutes;
     const duration = window === 60 ? 'ساعة' : window === 1 ? 'دقيقة' : `${digits(window)} دقيقة`;
@@ -120,13 +182,12 @@ export function localizeStop(stop: Reading, ar: boolean): Stop {
       link: null,
     };
   }
-  const retry = ar ? 'حاول مرة أخرى بعد زوال المشكلة. إذا استمرت، فسيتوقف العمل من جديد.' : 'Try again once the problem is fixed. It stops again if the fault is still there.';
   if (stop.key === 'code-jobs') {
     return {
       ...stop, title,
       cause: ar ? 'استخدمت خدمة الذكاء الاصطناعي أدواتها الخاصة أثناء مهمة، وهذا غير مسموح به في Universe. لن تبدأ أي مهمة جديدة.' : 'The AI service ran tools of its own during a job, which Universe does not allow, so no new job starts.',
       fix: ar ? 'يجب أن تكفّ الخدمة عن ذلك. اسأل Brick إذا تكرر الأمر.' : 'The service has to stop doing that. Ask your Brick if it happens again.',
-      after: retry,
+      after: ar ? 'يعيد Universe تجربة مهمة واحدة تلقائيًا، وتتضاعف مدة الانتظار كلما تكرر الأمر.' : 'Universe tries one job again by itself, waiting twice as long each time it happens again.',
       link: null,
     };
   }
@@ -144,7 +205,7 @@ export function localizeStop(stop: Reading, ar: boolean): Stop {
       ...stop, title, link,
       cause: ar ? 'تقول الخدمة التي تشغّلها إن رصيد حسابها نفد.' : 'The service they run on says its account is out of credit.',
       fix: ar ? 'أضف رصيدًا لدى تلك الخدمة.' : 'Add credit at that service.',
-      after: ar ? 'حاول مرة أخرى بعد إضافة الرصيد.' : 'Try again once you have added credit.',
+      after: ar ? `تُجرى محاولة كل ${arabicMinutes(stop.everyMinutes ?? 5)}، ويعود العمل تلقائيًا.` : `It tries again every ${minutesWords(stop.everyMinutes ?? 5)} and starts by itself.`,
     };
   }
   if (stop.why === 'price_over_top' || stop.why === 'price_drift') {
@@ -152,10 +213,10 @@ export function localizeStop(stop: Reading, ar: boolean): Stop {
     return {
       ...stop, title,
       cause: ar
-        ? drift ? 'ارتفعت أسعار الخدمة فوق ما يتقاضاه Universe.' : 'تجاوزت تكلفة إحدى العمليات الحد الذي يسمح به Universe لها.'
-        : drift ? 'The service’s prices went above what Universe charges.' : 'A run cost more than the most Universe allows for it.',
+        ? drift ? 'ارتفعت أسعار الخدمة فوق ما يتقاضاه Universe.' : stop.second ? 'تجاوزت عملية ثانية في التطبيقات التكلفة المتوقعة.' : 'تجاوزت تكلفة إحدى العمليات الحد الذي يسمح به Universe لها.'
+        : drift ? 'The service’s prices went above what Universe charges.' : stop.second ? 'A second App action cost more than expected.' : 'A run cost more than the most Universe allows for it.',
       fix: ar ? 'يجب تحديث السعر في Universe أو أن تخفّض الخدمة سعرها.' : 'Universe needs the new price, or the service has to bring it down.',
-      after: ar ? 'عند المحاولة من جديد، يتحقق Universe من الأسعار أولًا. يستأنف العمل فقط إذا لم يكن أي سعر أعلى.' : 'When you try again, Universe checks the prices first. It starts only when none is higher.',
+      after: ar ? 'يقرأ Universe الأسعار من جديد تلقائيًا، ولا يستأنف العمل إلا إذا لم يكن أي سعر أعلى.' : 'It reads the prices again by itself and starts only when none is higher.',
       link: null,
     };
   }
@@ -169,7 +230,7 @@ export function localizeStop(stop: Reading, ar: boolean): Stop {
   return {
     ...stop, title, cause,
     fix: ar ? 'غالبًا لا يلزمك شيء. يجب أن تستجيب الخدمة من جديد.' : 'Usually nothing: the service has to start answering again.',
-    after: retry,
+    after: ar ? 'تُجرى محاولة جديدة تلقائيًا، وتطول مدة الانتظار مع كل إخفاق جديد.' : 'It tries again by itself, waiting longer each time it fails again.',
     link: null,
   };
 }
@@ -189,8 +250,8 @@ async function failureCounts(pause: InstantPause): Promise<Reading['failures']> 
   return { count, total: Math.max(done, count), app: instantAppOf(most.toolkit)?.name ?? most.toolkit };
 }
 
-async function instantStop(): Promise<Reading | null> {
-  const pause = await getInstantPause();
+async function instantStop(now: Date): Promise<Reading | null> {
+  const pause = await instantPauseNow(now);
   if (!pause.paused) {
     // After an empty balance, only a successful run after the restart proves the service is working again.
     if (!pause.emptySince || !pause.resumedAt) return null;
@@ -201,19 +262,46 @@ async function instantStop(): Promise<Reading | null> {
     };
   }
   const since = pause.since ?? pause.at;
+  const limits = await getInstantLimits();
+  const self = pause.reason !== 'manual' && pause.reason !== 'unreadable';
   return {
     key: 'instant', why: pause.reason ?? 'unknown', since, people: await peopleStopped('instant', since),
     ...(pause.reason === 'failure_rate' ? { failures: await failureCounts(pause) } : {}),
-    retryAt: null, action: pause.reason === 'unreadable' ? null : pause.reason === 'manual' ? 'start-again' : 'try-again',
+    ...(pause.reason === 'provider_empty' ? { everyMinutes: limits.emptyRetryMinutes } : {}),
+    ...(pause.reason === 'price_over_top' && Object.keys(await heldInstantTools(now)).length > 1 ? { second: true } : {}),
+    retryAt: self ? instantRetryAt(pause, limits) : null, action: pause.reason === 'unreadable' ? null : pause.reason === 'manual' ? 'start-again' : 'try-again',
   };
 }
 
-async function codeJobStop(): Promise<Reading | null> {
-  const pause = await getCodeJobPause();
+/** App actions resting for having cost more than Universe charges for them (lib/instant/held). */
+async function heldToolStop(now: Date): Promise<Reading | null> {
+  const held = await heldInstantTools(now);
+  const actions = Object.keys(held).sort();
+  if (actions.length === 0) return null;
+  const limits = await getInstantLimits();
+  const since = new Date(Math.min(...actions.map((tool) => Date.parse(held[tool].at)))).toISOString();
+  // The one that comes back first says when
+  const dueAt = (tool: string) => Date.parse(held[tool].at) + heldWaitMinutes(held[tool].times, limits) * 60_000;
+  const next = [...actions].sort((a, b) => dueAt(a) - dueAt(b))[0];
+  const due = now.getTime() >= dueAt(next);
+  return {
+    key: 'instant-price',
+    why: actions.map((tool) => `${tool}:${held[tool].times}`).join(','),
+    since,
+    people: await peopleStopped('instant-price', since),
+    held: { actions, all: (await getInstantPause()).paused, due, times: held[next].times, waits: [limits.heldFirstMinutes, limits.heldSecondMinutes, limits.heldLaterMinutes] },
+    ...(!due && heldWaitMinutes(held[next].times, limits) === 1440 ? { tomorrowAt: new Date(dueAt(next)).toISOString() } : {}),
+    retryAt: null,
+    action: null,
+  };
+}
+
+async function codeJobStop(now: Date): Promise<Reading | null> {
+  const pause = await codeJobPauseNow(now, await getCodeJobPause());
   if (!pause.paused) return null;
   return {
     key: 'code-jobs', why: pause.reason ?? 'unknown', since: pause.at, people: await peopleStopped('code-jobs', pause.at),
-    retryAt: null, action: pause.reason === 'unreadable' ? null : pause.reason === 'manual' ? 'start-again' : 'try-again',
+    retryAt: await codeJobRetryAt(pause, await getInstantLimits()), action: pause.reason === 'unreadable' ? null : pause.reason === 'manual' ? 'start-again' : 'try-again',
   };
 }
 
@@ -250,6 +338,7 @@ async function computersStop(): Promise<Reading | null> {
 
 const SOURCES: { key: StopKey; read: (now: Date) => Promise<Reading | null> }[] = [
   { key: 'instant', read: instantStop },
+  { key: 'instant-price', read: heldToolStop },
   { key: 'code-jobs', read: codeJobStop },
   { key: 'computer-route', read: computerRouteStop },
   { key: 'apps', read: appsStop },

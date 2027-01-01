@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { LANGUAGE_KEY } from '@/lib/user-preferences';
 import { tellPerson, withdrawTellings, type TellButton } from '@/lib/brick-tell';
+import { instantPauseNow } from '@/lib/instant/recover';
 import { localizeStop, readStops, type Stop, type StopKey } from '@/lib/stops';
 
 /**
@@ -22,6 +23,7 @@ interface Told {
 
 const BACK: Record<StopKey, string> = {
   instant: 'Instant Apps are working again.',
+  'instant-price': 'The App action that was resting is offered again.',
   'code-jobs': 'Code jobs are working again.',
   'computer-route': 'Computer work is going again.',
   apps: 'Apps are working again.',
@@ -30,6 +32,7 @@ const BACK: Record<StopKey, string> = {
 
 const BACK_AR: Record<StopKey, string> = {
   instant: 'عادت التطبيقات الفورية للعمل.',
+  'instant-price': 'عادت العملية التي كانت متوقفة في التطبيقات.',
   'code-jobs': 'عادت مهام البرمجة للعمل.',
   'computer-route': 'استؤنف العمل على الكمبيوتر.',
   apps: 'عادت التطبيقات للعمل.',
@@ -72,10 +75,14 @@ async function readTold(): Promise<Partial<Record<StopKey, Told>>> {
 // An idle period is not evidence that automatic recovery worked.
 async function working(key: StopKey, told: Told): Promise<boolean> {
   if (told.byHand) return true;
+  // It is offered again only once its price has been read and found covered: that read is the proof
+  if (key === 'instant-price') return true;
   if (key === 'computer-route') {
     if (!told.clearedAt) return false;
-    return !!(await prisma.computerJobFault.findFirst({
-      where: { kind: 'answered', source: 'universe-ai', at: { gte: new Date(told.clearedAt) } },
+    // An arrival row says only that a call reached the relay. A job that made such a call since and then finished is the proof
+    const cleared = new Date(told.clearedAt);
+    return !!(await prisma.computerJob.findFirst({
+      where: { status: 'done', endedAt: { gte: cleared }, faults: { some: { kind: 'answered', source: 'universe-ai', at: { gte: cleared } } } },
       select: { id: true },
     }));
   }
@@ -90,17 +97,20 @@ async function working(key: StopKey, told: Told): Promise<boolean> {
 
 /** One at a time: two bot servers asking together would each say a stop that has no time of its own. */
 export async function announceStops(now: Date = new Date()): Promise<void> {
+  // A stop whose wait is over is tried again before the lock is taken: a slow price read must not outlast the transaction
+  await instantPauseNow(now).catch((error) => console.error('[Stops] Could not try to come back:', error instanceof Error ? error.message : 'unknown'));
   await prisma.$transaction(
     async (tx) => {
       const [lock] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext('stops:announce')) AS locked`;
       // Someone else is at it: what they keep is read by the next ask
-      if (lock?.locked) await announce(now);
+      if (lock?.locked) await announce(now, tx);
     },
     { timeout: 30_000 },
   );
 }
 
-async function announce(now: Date): Promise<void> {
+/** The notices and what was told are written together, so one is never kept without the other. */
+async function announce(now: Date, tx: Prisma.TransactionClient): Promise<void> {
   const admins = await superAdmins();
   if (admins.length === 0) return;
   const stops = await readStops(now);
@@ -118,15 +128,15 @@ async function announce(now: Date): Promise<void> {
       continue;
     }
     // What was said before and not yet delivered is out of date
-    if (was) await withdrawTellings([tellingKey(stop.key, was)]);
+    if (was) await withdrawTellings([tellingKey(stop.key, was)], tx);
     const said = { since: stop.since ?? now.toISOString(), why: stop.why };
-    await prisma.brickTelling.updateMany({
+    await tx.brickTelling.updateMany({
       where: { key: { startsWith: `back:${stop.key}:` }, saidAt: null, failedWhy: null },
       data: { failedWhy: 'stale' },
     });
     for (const { userId, ar } of admins) {
       const { text, buttons } = stopWords(localizeStop(stop, ar), ar);
-      await tellPerson({ userId, key: tellingKey(stop.key, said), text, card: { buttons } });
+      await tellPerson({ userId, key: tellingKey(stop.key, said), text, card: { buttons } }, tx);
     }
     // A price stop comes back only after the prices were read and none is higher, so it needs no proof after that
     next[stop.key] = { ...said, byHand: stop.action === 'start-again' || stop.why === 'price_drift' || stop.why === 'price_over_top' };
@@ -136,19 +146,26 @@ async function announce(now: Date): Promise<void> {
   for (const key of Object.keys(told) as StopKey[]) {
     let was = told[key];
     if (!Object.hasOwn(BACK, key) || !was || stops.some((stop) => stop.key === key)) continue;
+    // Only the check had failed, and it reads again: take back what was not said. That is no proof the thing itself worked, so nothing says it did
+    if (was.why === 'unreadable') {
+      await withdrawTellings([tellingKey(key, was)], tx);
+      delete next[key];
+      changed = true;
+      continue;
+    }
     if (key === 'computer-route' && !was.clearedAt) {
       was = { ...was, clearedAt: now.toISOString() };
       next[key] = was;
       changed = true;
     }
     if (!(await working(key, was))) continue;
-    await withdrawTellings([tellingKey(key, was)]);
-    for (const { userId, ar } of admins) await tellPerson({ userId, key: `back:${key}:${was.since}`, text: (ar ? BACK_AR : BACK)[key] });
+    await withdrawTellings([tellingKey(key, was)], tx);
+    for (const { userId, ar } of admins) await tellPerson({ userId, key: `back:${key}:${was.since}`, text: (ar ? BACK_AR : BACK)[key] }, tx);
     delete next[key];
     changed = true;
   }
 
   if (!changed) return;
   const value = next as unknown as Prisma.InputJsonValue;
-  await prisma.appSetting.upsert({ where: { key: TOLD_KEY }, create: { key: TOLD_KEY, value }, update: { value } });
+  await tx.appSetting.upsert({ where: { key: TOLD_KEY }, create: { key: TOLD_KEY, value }, update: { value } });
 }
