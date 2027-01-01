@@ -140,7 +140,14 @@ export function fileSearchSql(scope: SearchScope, filters: SearchFilters, page: 
         AND ((f.owner_id IS NOT NULL AND f.owner_id = $2::text) OR (f.chat_kind = $3 AND f.chat_ref = $4))
         -- For a reply other people read (game #1993): only a file every reader was there for. With no reader named,
         -- nobody can be checked, so nothing is found
-        AND (NOT $13::boolean OR (cardinality($14::text[]) > 0 AND f.seen_by @> $14::text[]))
+        AND (NOT $13::boolean OR (cardinality($14::text[]) > 0 AND (
+          f.seen_by @> $14::text[]
+          -- A reader recorded by email, by the release before #505, is the same reader (storedPlayerId)
+          OR ARRAY(
+            SELECT CASE WHEN s ~ '^[^@[:space:]]+@[^@[:space:]]+$' AND s !~ U&'[\\00A0\\1680\\2000-\\200A\\2028\\2029\\202F\\205F\\3000\\FEFF]' THEN 'unverified-' || left(encode(sha256(convert_to(s, 'UTF8')), 'hex'), 32) ELSE s END
+            FROM unnest(f.seen_by) s
+          ) @> $14::text[]
+        )))
         AND (f.expires_at IS NULL OR f.expires_at > ${at(5)})
         AND ($6::text IS NULL OR f.created_at > ${at(6)})
         AND ($7::text[] IS NULL OR f.kind = ANY($7::text[]))

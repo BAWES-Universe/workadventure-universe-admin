@@ -21,7 +21,6 @@ jest.mock('@/lib/db', () => ({
 }));
 jest.mock('@/lib/oidc', () => ({ authenticateRequest: jest.fn() }));
 jest.mock('@/lib/user-outfits', () => ({ currentOutfit: jest.fn().mockResolvedValue(null), recordOutfitPick: jest.fn().mockResolvedValue(undefined) }));
-jest.mock('@/lib/discord', () => ({ notifyRoomAccess: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('@/lib/woka-wearable', () => ({
   wearableHere: jest.fn().mockResolvedValue({ wearable: true }),
   companionWearableHere: jest.fn().mockResolvedValue({ wearable: true }),
@@ -112,7 +111,7 @@ describe('GET /api/room/access, permissions from roles', () => {
     db.worldMember.findUnique.mockResolvedValue({ id: 'm', tags: ['admin'] });
     db.universeMember.findUnique.mockResolvedValue(null);
     const body = await enter();
-    expect(body.permissions).toBe(String(524287 | 512));
+    expect(body.permissions).toBe(String(1048575 | 512));
     expect(body.canEdit).toBe(true);
   });
 

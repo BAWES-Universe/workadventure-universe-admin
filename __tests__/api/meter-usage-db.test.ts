@@ -14,6 +14,7 @@ import { NextRequest } from 'next/server';
 jest.mock('@/lib/service-tokens', () => ({ requireServiceToken: jest.fn() }));
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/super-admin', () => ({ isSuperAdmin: jest.fn((email: string | null) => email === 'admin@example.test') }));
+jest.mock('@/lib/credit-replies', () => ({ repliesPerWindowFor: jest.fn(jest.requireActual('@/lib/credit-replies').repliesPerWindowFor) }));
 
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
@@ -25,6 +26,7 @@ import { memberUsage } from '@/lib/meter-usage';
 import { personUsage } from '@/lib/meter-person';
 import { GIVEN_RECENT, costsReport, readDay } from '@/lib/meter-costs';
 import { checkReplyAllowance } from '@/lib/reply-limits';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
 import { readMeterEvent, type MeterEventInput } from '@/lib/meter-values';
 import { GET as usageGet } from '@/app/api/me/usage/route';
 import { POST as askThroughBrick } from '@/app/api/bricks/[id]/usage/ask-for-more/route';
@@ -530,6 +532,19 @@ run('usage for people, and cost for us, in a real database', () => {
       expect(usage.computer?.left).toBeCloseTo(0.8, 5);
     });
 
+    it('keeps an ask for replies waiting when the person has none to multiply', async () => {
+      await setUp();
+      const sara = await person('sara');
+      await askForMore(sara.id, new Date(), 'replies');
+      asAdmin();
+      const give = (amount: string) => personPost(body('POST', `/api/admin/users/${sara.id}/extra-usage`, { grantKey: randomUUID(), amount, endsAt: new Date(Date.now() + 10 * 86_400_000).toISOString(), settlement: 'gift' }), { params: Promise.resolve({ id: sara.id }) });
+      (repliesPerWindowFor as jest.Mock).mockResolvedValueOnce(0);
+      expect((await give('double')).status).toBe(201);
+      expect(await openRequests()).toHaveLength(1);
+      expect((await give('none')).status).toBe(201);
+      expect(await openRequests()).toEqual([]);
+    });
+
     it('leaves a newer ask open when an old grant is sent again', async () => {
       await setUp();
       const sara = await person('sara');
@@ -1005,7 +1020,7 @@ run('usage for people, and cost for us, in a real database', () => {
       await recordMeterEvent(event({ kind: 'app_use', pool: 'chat', unit: 'use', quantity: 3, personKey: `person:${sara.id}`, personId: sara.id, botId: sara.brickId, brick: true, costMicros: 0, basis: 'estimated' }));
       await spendComputer(sara, 500_000);
       const report = await costsReport(range.from, range.to, NOW);
-      expect(report.totals).toMatchObject({ costMicros: 7_500_000, people: 2, guests: 0, bricks: 2, computers: 1 });
+      expect(report.totals).toMatchObject({ costMicros: 7_500_000, partEstimated: true, people: 2, guests: 0, bricks: 2, computers: 1 });
       const models = report.goes.find((row) => row.key === 'models')!;
       expect(models).toMatchObject({ ourMicros: 7_000_000, unpriced: 1, sure: 'Estimated' });
       expect(report.goes.find((row) => row.key === 'apps')).toMatchObject({ uses: 3, sure: 'Estimated' });
@@ -1025,7 +1040,7 @@ run('usage for people, and cost for us, in a real database', () => {
       await recordMeterEvent(event({ kind: 'model_call', pool: 'chat', unit: 'call', personKey: `person:${sara.id}`, personId: sara.id, botId: sara.brickId, brick: true, payerKind: 'person', payerPersonId: sara.id, basis: 'paid_by_other', costMicros: 9_000_000, detail: { error: false } }));
       await recordMeterEvent(event({ kind: 'model_call', pool: 'chat', unit: 'call', personKey: `person:${sara.id}`, personId: sara.id, botId: sara.brickId, brick: true, basis: 'unknown', costMicros: null, detail: { error: false } }));
       const report = await costsReport(range.from, range.to, NOW);
-      expect(report.totals.costMicros).toBe(0);
+      expect(report.totals).toMatchObject({ costMicros: 0, partEstimated: false });
       expect(report.goes.find((row) => row.key === 'models')).toMatchObject({ ourMicros: null, unpriced: 1, sure: 'Unknown' });
       expect(report.bricks.rows[0]).toMatchObject({ costMicros: 0, ownKeyReplies: 1 });
       const own = await costsReport(range.from, range.to, NOW);
