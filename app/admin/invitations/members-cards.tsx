@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { ArrowRight, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { RolePill } from '../components/ds';
+import { RolePill, roleNameAr } from '../components/ds';
+import { useScrollRow } from '../components/orbit/scroll-row';
 import { ProfileLinks, WokaAvatar } from '../components/profile-card';
 
 export interface InvitationMember {
@@ -26,7 +27,7 @@ export function topRole(tags: string[] | undefined): string | null {
 const roleName = (role: string | null) => (role ? role.charAt(0).toUpperCase() + role.slice(1) : 'Member');
 
 /** One face: the Woka with its role badge on the bottom edge, and the name on up to two lines. */
-function Face({ member, selected }: { member: InvitationMember; selected: boolean }) {
+function Face({ member, selected, arabic }: { member: InvitationMember; selected: boolean; arabic: boolean }) {
   const role = topRole(member.tags);
   const name = member.name || 'A member';
   return (
@@ -39,7 +40,7 @@ function Face({ member, selected }: { member: InvitationMember; selected: boolea
             data-role={role}
           >
             {role === 'owner' && <i className="h-1.5 w-1.5 rounded-full bg-[var(--brand-gold)]" aria-hidden="true" />}
-            {roleName(role)}
+            {arabic ? roleNameAr(role) : roleName(role)}
           </span>
         )}
       </span>
@@ -68,8 +69,10 @@ export function MembersCards({
   const [direction, setDirection] = useState<1 | -1>(1);
   const [caret, setCaret] = useState<number | null>(null);
   const [shift, setShift] = useState(0);
-  const root = useRef<HTMLDivElement>(null);
-  const faces = useRef<HTMLUListElement>(null);
+  const { arrows, rowProps, edges, arabic } = useScrollRow<HTMLUListElement>(
+    { en: 'invitation members', ar: 'أعضاء الدعوة' }, `${total}|${members.map(member => member.id).join('|')}`,
+  );
+  const faces = rowProps.ref;
   const card = useRef<HTMLDivElement>(null);
   const swipeStart = useRef<number | null>(null);
 
@@ -77,7 +80,8 @@ export function MembersCards({
   useEffect(() => {
     if (picked === null) return;
     const outside = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setPicked(null);
+      const target = event.target as Node;
+      if (!faces.current?.contains(target) && !card.current?.contains(target)) setPicked(null);
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setPicked(null);
@@ -88,7 +92,7 @@ export function MembersCards({
       document.removeEventListener('pointerdown', outside);
       document.removeEventListener('keydown', escape);
     };
-  }, [picked]);
+  }, [picked, faces]);
 
   // The picked face stays in view as the card moves on, and the card's pointer follows it. On a wide page the card
   // is card-sized and sits under the picked face; on a phone it spans the row.
@@ -98,19 +102,23 @@ export function MembersCards({
     const face = row.children[picked] as HTMLElement | undefined;
     if (!face) return;
     const place = () => {
-      const center = face.offsetLeft - row.scrollLeft + face.offsetWidth / 2;
+      const rect = face.getBoundingClientRect();
       const box = card.current;
+      const center = rect.left + rect.width / 2 - (box?.parentElement?.getBoundingClientRect().left ?? 0);
       const room = box?.parentElement?.clientWidth ?? 0;
       setCaret(center);
       setShift(box && room >= 560 ? Math.max(0, Math.min(center - 56, room - box.offsetWidth)) : 0);
     };
-    if (face.offsetLeft < row.scrollLeft || face.offsetLeft + face.offsetWidth > row.scrollLeft + row.clientWidth) {
-      row.scrollTo({ left: face.offsetLeft - 8, behavior: 'smooth' });
+    const bounds = row.getBoundingClientRect();
+    const rect = face.getBoundingClientRect();
+    if (rect.left < bounds.left || rect.right > bounds.right) {
+      const delta = arabic ? rect.right - bounds.right + 8 : rect.left - bounds.left - 8;
+      row.scrollTo({ left: row.scrollLeft + delta, behavior: 'smooth' });
     }
     place();
     row.addEventListener('scroll', place, { passive: true });
     return () => row.removeEventListener('scroll', place);
-  }, [picked]);
+  }, [picked, faces, arabic]);
 
   function go(next: number) {
     if (next < 0 || next >= members.length) return;
@@ -124,14 +132,20 @@ export function MembersCards({
   const name = member?.name || 'A member';
 
   return (
-    <div ref={root} className="relative" data-testid="invitation-members">
+    <div className="relative" data-testid="invitation-members" dir={arabic ? 'rtl' : undefined}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <p className="text-xs font-semibold text-muted-foreground">
+          {arabic ? 'الأعضاء' : 'Members'}<span className="font-normal">{arabic ? ' · اضغط على أحدهم لرؤية بطاقته' : ' · tap someone to see their card'}</span>
+        </p>
+        {arrows}
+      </div>
       <ul
-        ref={faces}
-        className="-mx-1 flex gap-1 overflow-x-auto px-1 pt-1 [scrollbar-width:none]"
+        {...rowProps}
+        className={cn('-mx-1 flex gap-1 overflow-x-auto px-1 pt-1 [scrollbar-width:none]', edges)}
         onKeyDown={(event) => {
           if (picked === null) return;
-          if (event.key === 'ArrowRight') go(picked + 1);
-          if (event.key === 'ArrowLeft') go(picked - 1);
+          if (event.key === 'ArrowRight') go(picked + (arabic ? -1 : 1));
+          if (event.key === 'ArrowLeft') go(picked + (arabic ? 1 : -1));
         }}
       >
         {members.map((person, index) => (
@@ -139,11 +153,11 @@ export function MembersCards({
             <button
               type="button"
               aria-pressed={picked === index}
-              aria-label={`${person.name || 'A member'}, ${roleName(topRole(person.tags))}`}
+              aria-label={`${person.name || 'A member'}, ${arabic ? roleNameAr(topRole(person.tags) ?? 'member') : roleName(topRole(person.tags))}`}
               onClick={() => (picked === index ? setPicked(null) : go(index))}
               className="rounded-2xl pb-2 pt-2 transition-[background-color,transform] hover:-translate-y-0.5 hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Face member={person} selected={picked === index} />
+              <Face member={person} selected={picked === index} arabic={arabic} />
             </button>
           </li>
         ))}
@@ -155,7 +169,7 @@ export function MembersCards({
                 className="grid w-[68px] justify-items-center gap-1.5 text-center text-[12px] text-muted-foreground hover:text-foreground"
               >
                 <span className="grid h-12 w-12 place-items-center rounded-full border border-border text-xs font-semibold">+{more}</span>
-                <span className="mt-1.5">See all</span>
+                <span className="mt-1.5">{arabic ? 'عرض الكل' : 'See all'}</span>
               </Link>
             ) : (
               <span className="grid w-[68px] justify-items-center">
@@ -180,9 +194,9 @@ export function MembersCards({
           <div
             key={member.id}
             ref={card}
-            style={{ marginLeft: shift }}
+            style={{ marginLeft: shift, marginRight: arabic ? 'auto' : undefined }}
             role="group"
-            aria-label={`${name}’s card`}
+            aria-label={arabic ? `بطاقة ${name}` : `${name}’s card`}
             onPointerDown={(event) => {
               swipeStart.current = event.clientX;
             }}
@@ -190,7 +204,7 @@ export function MembersCards({
               if (swipeStart.current === null || picked === null) return;
               const moved = event.clientX - swipeStart.current;
               swipeStart.current = null;
-              if (Math.abs(moved) > 40) go(picked + (moved < 0 ? 1 : -1));
+              if (Math.abs(moved) > 40) go(picked + ((moved < 0) !== arabic ? 1 : -1));
             }}
             className={cn(
               'w-full max-w-md touch-pan-y space-y-3 rounded-[18px] border border-border bg-card p-4 shadow-[0_18px_48px_-12px_rgb(0_0_0/0.85)]',
@@ -202,11 +216,11 @@ export function MembersCards({
             <div className="flex items-start gap-3">
               <p className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="truncate text-[16px] font-semibold">{name}</span>
-                {role && <RolePill role={role} />}
+                {role && <RolePill role={role} arabic={arabic} />}
               </p>
               <button
                 type="button"
-                aria-label="Close card"
+                aria-label={arabic ? 'إغلاق البطاقة' : 'Close card'}
                 onClick={() => setPicked(null)}
                 className="-mr-2 -mt-2 grid h-9 w-9 flex-none place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
               >
@@ -216,7 +230,7 @@ export function MembersCards({
             {member.bio?.trim() ? (
               <p className="line-clamp-3 whitespace-pre-line text-sm leading-relaxed text-foreground/85 [overflow-wrap:anywhere]">{member.bio}</p>
             ) : (
-              <p className="text-sm text-muted-foreground">{name} hasn’t written anything about themselves yet.</p>
+              <p className="text-sm text-muted-foreground">{arabic ? `لم يكتب ${name} نبذة بعد.` : `${name} hasn’t written anything about themselves yet.`}</p>
             )}
             {(member.links?.length ?? 0) > 0 && <ProfileLinks links={member.links ?? []} />}
             <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
@@ -224,30 +238,30 @@ export function MembersCards({
                 href={`/admin/users/${member.id}`}
                 className="inline-flex min-h-9 items-center gap-1.5 text-sm font-semibold text-foreground/90 hover:text-foreground"
               >
-                Open profile
-                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                {arabic ? 'فتح الملف الشخصي' : 'Open profile'}
+                <ArrowRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
               </Link>
               <span className="flex items-center gap-1.5">
                 <span className="text-xs tabular-nums text-muted-foreground">
-                  {(picked ?? 0) + 1} of {members.length}
+                  {(picked ?? 0) + 1} {arabic ? 'من' : 'of'} {members.length}
                 </span>
                 <button
                   type="button"
-                  aria-label="Previous member"
+                  aria-label={arabic ? 'العضو السابق' : 'Previous member'}
                   disabled={picked === 0}
                   onClick={() => go((picked ?? 0) - 1)}
                   className="grid h-9 w-9 place-items-center rounded-full border border-foreground/15 hover:bg-foreground/5 disabled:opacity-35"
                 >
-                  <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  <ChevronLeft className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
-                  aria-label="Next member"
+                  aria-label={arabic ? 'العضو التالي' : 'Next member'}
                   disabled={picked === members.length - 1}
                   onClick={() => go((picked ?? 0) + 1)}
                   className="grid h-9 w-9 place-items-center rounded-full border border-foreground/15 hover:bg-foreground/5 disabled:opacity-35"
                 >
-                  <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  <ChevronRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
                 </button>
               </span>
             </div>

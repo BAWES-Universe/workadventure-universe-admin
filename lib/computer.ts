@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
-import { Agent37Error } from '@/lib/agent37/client';
 import { prisma } from '@/lib/db';
 import { ownsBrick } from '@/lib/brick';
 import { getMeterSettings, recordMeterEvent } from '@/lib/meter';
@@ -44,7 +43,7 @@ import { reconcileComputers } from '@/lib/computer-reconcile';
 import { bringBackFromCold, coldStep, consumePendingProof, dropColdCopiesIfNewer } from '@/lib/computer-cold';
 import { holdCopiesSkippedBy } from '@/lib/computer-archives';
 import { computerQuote, connectedApp, routeJob, stepsReview, type RoutePlan } from '@/lib/computer-route';
-import { freeName, removeCommand, shownName } from '@/lib/computer-job-files';
+import { removeCommand } from '@/lib/computer-job-files';
 import { hasGone } from '@/lib/bot-files';
 import { sweepLeftoverInputs } from '@/lib/computer-inputs';
 import { clearLeftoversIfAsked } from '@/lib/computer-leftovers-run';
@@ -106,7 +105,7 @@ import type { MachineMark } from '@/lib/computer-fence-script';
 import { carryOnFrom, type FreshBecause, type NamedJob } from '@/lib/computer-continue';
 import { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { WakeReplaced } from '@/lib/computer-wake-replaced';
-import { LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
+import { ARCHIVE_TIMEOUT_MS, LONGEST_ACCOUNT_CALL_MS } from '@/lib/agent37/client';
 import { endPowerOp, openPowerOpOf, pauseWhenRowFree, powerTiming, PROVIDER_MARGIN_MS, prunePowerOps, recordPowerOp, recordPowerOpIn, rowLockWait, setRowLockWaitForTests, underPowerOp, waitForPowerOps, type OpenPowerOp } from '@/lib/computer-power';
 export { CONSENT_WINDOW_MS, ISSUE_SKEW_MS, issuedOfKey, startAnswerBody } from '@/lib/computer-start-answer';
 import { claimCommandIn, commandRow, keepOutcome, recordResumeDecision, seenCommand, settlePendingResumesIn, type Command } from '@/lib/computer-commands';
@@ -158,6 +157,8 @@ export interface JobView {
   pausedWhy: PausedWhy | null;
   /** The job was paused before and has its work so far (a job "Do this next" put back in line carries on by itself, next). */
   pausedBefore: boolean;
+  /** A paused job's computer time so far, in whole seconds, from what was recorded at its pauses. Only on a paused job that has run. */
+  pausedSeconds?: number;
   /** The names of the chat files the job was asked to work on, given when it started ("with 1 file"): not a promise that each one was copied, which the copy's own answer says. Never a link, a path or a size. Empty for every job that has none. */
   files: string[];
 }
@@ -226,6 +227,8 @@ type JobRow = {
   pausedAt?: Date | null;
   pausedWhy?: string | null;
   pauses?: number;
+  secondsRun?: number;
+  secondsBilled?: number;
   effects?: { effectKey: string; kind: string; state: string; evidence: string | null }[];
   /** The chat file(s) the person said yes to copy onto the computer for this job (file reading, step 5). */
   inputs?: { name: string }[];
@@ -247,6 +250,7 @@ function jobView(row: JobRow): JobView {
       const [what, where] = (effect.evidence ?? '').split(DETAILS_SEPARATOR);
       return { key: effect.effectKey, what: what ?? '', where: where ?? '' };
     });
+  const pausedSeconds = row.queuedFor === 'paused' ? (row.secondsRun ?? 0) + (row.secondsBilled ?? 0) : 0;
   return {
     id: row.id,
     title: row.title,
@@ -268,8 +272,9 @@ function jobView(row: JobRow): JobView {
     pausedAt: row.queuedFor === 'paused' ? (row.pausedAt ?? null) : null,
     pausedWhy: row.queuedFor === 'paused' ? ((row.pausedWhy ?? null) as PausedWhy | null) : null,
     pausedBefore: (row.pauses ?? 0) > 0,
+    ...(pausedSeconds > 0 ? { pausedSeconds } : {}),
     // The names of the files the job was asked to work on (given when it started): not a list of copies that finished, which the broker's own answer says
-    files: (row.inputs ?? []).map((input) => shownName(input.name)),
+    files: (row.inputs ?? []).map((input) => input.name),
   };
 }
 
@@ -789,7 +794,7 @@ export async function ackStart(botId: string, personId: string, startKey: string
  * The oldest start of this person on this Brick that the game has not confirmed, when a start under ANOTHER key would meet it (`earlier`), or null. Read only: the route asks it BEFORE the spend rule, so a retry under a new key
  * is answered with the job the game asked for earlier even when that job used what a chat-stated rule leaves (never a false `rule`). The decision that makes or refuses a job stays the one under the person's lock in `beginJob`.
  */
-export async function earlierUnconfirmedStart(botId: string, personId: string, startKey: string, asked: Date | null = null): Promise<EarlierStart | null> {
+export async function earlierUnconfirmedStart(botId: string, personId: string, startKey: string): Promise<EarlierStart | null> {
   const same = await prisma.computerJob.findUnique({ where: { botId_personId_startKey: { botId, personId, startKey } }, select: { id: true } });
   if (same) return null;
   // An older start of this person on this Brick that is still going on (its attempt is open and beating, no job yet) is the earlier start too: the game adopts its key and looks it up
@@ -806,25 +811,11 @@ export async function earlierUnconfirmedStart(botId: string, personId: string, s
       return keptAnswerOf(botId, personId, startKey);
     }
   }
-  const earlier = await prisma.computerJob.findFirst({ where: unconfirmedStarts(botId, personId, asked), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+  const earlier = await prisma.computerJob.findFirst({ where: { botId, personId, startAckedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
   if (!earlier) return null;
   // Finding 1: kept before it is answered (it acknowledges nothing: the earlier job stays unconfirmed until ITS key is acknowledged)
   if (await answerAttemptIn(prisma, { botId, personId, startKey }, { jobId: earlier.id })) return { id: earlier.id, status: earlier.status, state: startStateOf(earlier.status), attempt: earlier.startKey };
   return keptAnswerOf(botId, personId, startKey);
-}
-
-/**
- * The unconfirmed jobs of a person on a Brick that hold back their next start. Two kinds are not among them:
- * a job that is over and never ran (no time on the machine, nothing ever sent to the agent: a start that broke), which spent nothing; and a job that was already over when the person sent what
- * they are asking now (#1114). `asked` is when they sent it, on this server's clock (`askedOnOurClock`), so a job that ended before it can never be that same message delivered again, and telling them
- * of the dead job instead would start nothing. A job still on, or one that ended after they wrote, holds back as before: there the new key may be the same ask sent twice.
- */
-function unconfirmedStarts(botId: string, personId: string, asked: Date | null): Prisma.ComputerJobWhereInput {
-  // Said as what DOES hold back: still on or finished, or anything that shows it ran
-  const spent: Prisma.ComputerJobWhereInput = { OR: [{ status: { notIn: ['failed', 'stopped'] } }, { secondsRun: { gt: 0 } }, { secondsBilled: { gt: 0 } }, { stepDone: { gt: 0 } }, { firstTurnSentAt: { not: null } }, { turnSeenAt: { not: null } }] };
-  // Nothing says when they asked: every such job holds back
-  const current: Prisma.ComputerJobWhereInput[] = asked ? [{ OR: [{ status: { notIn: ['done', 'failed', 'stopped'] } }, { endedAt: null }, { endedAt: { gte: asked } }] }] : [];
-  return { botId, personId, startAckedAt: null, AND: [spent, ...current] };
 }
 
 /**
@@ -1253,7 +1244,7 @@ export interface JobOrigin {
   ref: string;
 }
 
-type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** When the person asked, on this server's clock (`askedOnOurClock`). Nothing said: a finished job the game never confirmed holds the start back (#1114). */ asked?: Date | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number; number?: number }>; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number; number?: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
+type StartInput = { botId: string; /** The start says the game acks it (header `X-Computer-Start-Acks`): its job is made unconfirmed, and a start under another key meets an unconfirmed one as `earlier`. Without it the job is confirmed when it is made, as before. */ acks?: boolean; personId: string; title: string; brief?: string | null; writes?: boolean; runId?: string | null; /** The caller's key for this one start: a start repeating it answers the job it made. */ startKey?: string | null; plan?: RoutePlan | null; origin?: JobOrigin | null; /** "Try again" of an ended job (piece 8): the job to carry on in the conversation of. Orbit decides from its own record whether it does (lib/computer-continue); when it does not, the start is an ordinary fresh job. */ continuesJobId?: string | null; /** Round 8, A1: the moment the request began (the route's first statement): the attempt's own time, and the line every "made after this one began" compares with. */ began?: Date; /** Round 8, A1: the route registered this start already (attempt open and beating, mark kept): it is reused, never opened twice. */ registration?: Registration; /** The chat file the person said yes to copy onto the computer for this job (file reading, step 5), as Orbit's own record of it (lib/computer-job-files): made WITH the job, in the same transaction. */ files?: Array<{ id: string; name: string; bytes: number }>; /** The look at that chat file, made only when this start would MAKE a job (after the job its run or key made, or the one it carries on, was found): a start that is answered by an existing job never meets a file that was removed since. */ fileCheck?: () => Promise<{ ok: true; files: Array<{ id: string; name: string; bytes: number }> } | { ok: false; reason: 'file_gone' | 'file_not_yours' | 'file_too_big' | 'file_not_dm' }> };
 type Begun = { done: Started } | { created: { id: string } };
 
 export async function startJob(input: StartInput, now: Date = new Date()): Promise<Started> {
@@ -1319,7 +1310,7 @@ export async function startKeyHasJob(botId: string, personId: string, startKey: 
  * that names it. A file that has passed its time to be found (its own end time, or the days the super admin keeps files findable) while the start was under way is as good as gone, even when the daily pruning has not removed its row: it is read
  * again on the held row, with the time of NOW. True when every one is still there (nothing named is also true).
  */
-export async function filesStillThere(tx: Prisma.TransactionClient, files: Array<{ id: string }> | undefined): Promise<boolean> {
+async function filesStillThere(tx: Prisma.TransactionClient, files: Array<{ id: string }> | undefined): Promise<boolean> {
   if (!files?.length) return true;
   const ids = [...new Set(files.map((file) => file.id))];
   const rows = await tx.$queryRaw<{ id: string; expires_at: Date | null; created_at: Date }[]>`SELECT "id", "expires_at", "created_at" FROM "bot_files" WHERE "id" IN (${Prisma.join(ids)}) FOR SHARE`;
@@ -1480,17 +1471,9 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
     }
     return null;
   };
-  // "Try again" carries the files of the job it carries on: they gave them for this work, and the computer's copies went when that job ended. Each is copied as a file added to the job, so one that
-  // was removed or is no longer theirs is left out and Brick is told, never a reason to refuse the retry. A file named for this start is not doubled
-  const earlierFiles = link ? (await prisma.computerJobInput.findMany({ where: { jobId: link.continuesJobId }, select: { botFileId: true, name: true, bytes: true, fileNumber: true }, orderBy: { createdAt: 'asc' } })).filter((one) => !files?.some((file) => file.id === one.botFileId)) : [];
-  const inputs = [...(files ?? []).map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes, fileNumber: file.number ?? null })), ...earlierFiles.map((one) => ({ botFileId: one.botFileId, name: shownName(one.name), bytes: one.bytes, fileNumber: one.fileNumber, added: true }))];
-  // A file's name on the job is its name on the computer: two of one name are told apart here (see `freeName`)
-  inputs.forEach((one, at) => {
-    one.name = freeName(one.name, inputs.slice(0, at).map((before) => before.name));
-  });
   let created;
   try {
-    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(inputs.length ? { inputs: { create: inputs } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
+    const data = { botId: input.botId, personId: input.personId, title: input.title.trim().slice(0, 200) || 'A job', brief: input.brief?.trim().slice(0, 4000) || null, writes: input.writes !== false, runId: input.runId ?? null, startKey: input.startKey ?? null, route: routed.route, expectedMicros: BigInt(routed.expectedMicros), originKind: input.origin?.kind ?? null, originRef: input.origin?.ref.slice(0, 255) ?? null, ...(files?.length ? { inputs: { create: files.map((file) => ({ botFileId: file.id, name: file.name.slice(0, 255), bytes: file.bytes })) } } : {}), ...(link ? { continuesJobId: link.continuesJobId, agentSessionId: link.agentSessionId } : {}) };
     if (input.acks && input.startKey) {
       // A start that acks: decided under the person's lock in the SAME transaction that makes the job, so two starts at once cannot both pass. An earlier start of this person on this Brick that the game has not confirmed
       // (the oldest is named) makes this one make nothing; a job this very key made (a start of it at the same moment) is the answer instead
@@ -1548,7 +1531,7 @@ async function beginJob(input: StartInput, now: Date): Promise<Begun> {
               return { earlier: { id: null, status: null, state: 'starting' as const, attempt: older.startKey } };
             }
           }
-          const earlier = await tx.computerJob.findFirst({ where: unconfirmedStarts(input.botId, input.personId, input.asked ?? null), orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
+          const earlier = await tx.computerJob.findFirst({ where: { botId: input.botId, personId: input.personId, startAckedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, status: true, startKey: true } });
           if (earlier) {
             // Finding 1: kept before it is answered; it acknowledges nothing (the earlier job stays unconfirmed until its own key is acknowledged)
             if (!(await answerAttemptIn(tx, ownKey, { jobId: earlier.id })) && (await storedAnswerIn(tx, ownKey))) return { reanswer: true as const };
@@ -1815,7 +1798,7 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
           where: { id: job.id, status: 'queued', ...NOT_PAUSED },
           // A job that carries on is not ready to be worked on until its own browser is back (or a clean one is proved clean): `prep_state` keeps it out of the runnable list, refuses a claim and refuses every call until then (GPT round 6, finding 7).
           // Nothing is billable before readiness: `stretch_started` stays NULL (a stretch computed from NULL is 0 s) and is written by the ready write, never here; `started_at` stays, the restore timeout reads it (round 8, B2)
-          data: { status: 'running', queuedFor: null, reservationKey: key, startedAt: now, stretchStarted: null, ...(options.restoring ? { prepState: 'restoring' as const } : {}) },
+          data: { status: 'running', queuedFor: null, reservationKey: key, startedAt: now, stretchStarted: null, countedFrom: null, ...(options.restoring ? { prepState: 'restoring' as const } : {}) },
         });
         return { ok: true as const, count: done.count };
       },
@@ -1836,7 +1819,7 @@ async function claimMachineFor(job: { id: string; botId: string; writes: boolean
 async function markReady(jobId: string, key: string, at: Date): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const done = await prisma.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = ${at} WHERE "id" = ${jobId} AND "status" IN ('running', 'waiting') AND "reservation_key" = ${key} AND "prep_state" IS NULL AND "stretch_started" IS NULL`;
+      const done = await prisma.$executeRaw`UPDATE "computer_jobs" SET "stretch_started" = ${at}, "counted_from" = ${at} WHERE "id" = ${jobId} AND "status" IN ('running', 'waiting') AND "reservation_key" = ${key} AND "prep_state" IS NULL AND "stretch_started" IS NULL`;
       return done === 1;
     } catch (error) {
       console.error('[Computer] Could not mark a job ready:', error instanceof Error ? error.message : 'unknown');
@@ -2143,8 +2126,6 @@ async function tryStartOnce(jobId: string, now: Date, options: { quiet?: boolean
       return 'queued';
     }
     console.error('[Computer] A machine did not start:', error instanceof Error ? error.message : 'unknown');
-    // Told to Sentry too: the container's log is all that had it, so why a start broke could not be read afterwards
-    Sentry.captureMessage('A computer did not start', { level: 'error', tags: { area: 'computer', step: 'machine-start', ...(error instanceof Agent37Error ? { status: String(error.status), code: error.code ?? 'none' } : {}) }, extra: { jobId: job.id, error: error instanceof Error ? error.message.slice(0, 200) : 'unknown' } });
     // Another job holds this machine (it is waking it, or working on it): its state is theirs, and this failure does not rewrite it.
     // Only when this job was the only one asking is the machine marked, so a failed second start never breaks a machine that works
     // and never resets one that is still being made.
@@ -2255,7 +2236,9 @@ async function restIfUnheld(botId: string, now: Date, exceptJobId?: string): Pro
     return false;
   }
   // Its work is saved before it rests, and a save that failed is not claimed
+  const savingAt = Date.now();
   await saveCopy(botId, row.providerRef, provider);
+  console.log(`[Computer] Bot ${botId}: copy of the files before rest took ${Date.now() - savingAt} ms`);
   // A look or an inventory that is still reading it ends before the sleep is sent, on this server or another: the rest is claimed, so no new one sends
   await untilLooked(botId);
   await untilLookedElsewhere(botId);
@@ -2511,13 +2494,12 @@ async function bringUpMachine(botId: string, provider: Provider, now: Date, kept
       clearInterval(beat);
     }
     // Back from cold storage on the older copy: the person is told which day their files are from (restoredFrom); the newest copy is no event to tell
-    // A wake from `broken` restores nothing (the computer keeps its own disk, it is only started again), so it never says its files are from an earlier day
-    let from: Date | null = cameBack?.olderCopyUsed ? cameBack.from : null;
+    let from: Date | null = restoring ? (row.filesSavedAt ?? now) : cameBack?.olderCopyUsed ? cameBack.from : null;
     let older = cameBack?.olderCopyUsed ?? false;
     if (!replaced && cameBack === null) {
       // This call restored nothing from cold storage: a second job that came in while the machine was waking after a return keeps what that return said, as the files on the machine are still those.
       // It is cleared only when the files were saved after the return finished: the saved-copy date that stood when the return began (the newest copy's, which an older-copy
-      // return leaves in place) is not a save made since. A wake from `broken` clears the flag whatever the dates say.
+      // return leaves in place) is not a save made since. A wake from `broken` (the files come back from the last saved copy) writes its own date and clears the flag whatever the dates say.
       const kept = await prisma.brickComputer.findUniqueOrThrow({ where: { botId }, select: { restoredFrom: true, olderCopyUsed: true, filesSavedAt: true, returnedAt: true } });
       const outOfDate = !!kept.returnedAt && !!kept.filesSavedAt && kept.filesSavedAt.getTime() > kept.returnedAt.getTime();
       const clears = restoring || outOfDate;
@@ -2662,13 +2644,19 @@ async function wakeStillWanted(botId: string): Promise<boolean> {
 /**
  * Progress a running job reports: step n of m. Only the job's own running or waiting state may report it, and only its OWNER: the write is conditional on the owner epoch (a worker that was replaced never overwrites the owner's step), and
  * answers whether it landed (`applied`); `superseded` says the worker that asked does not own the job.
+ * `background` (game #2170): the step in hand has no browser page to show (commands, installs, long runs). It is kept with the step label, for Activity's answer.
  */
-export async function reportProgressAs(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null }, owner: { epoch?: EpochSaid } = {}): Promise<{ job: JobView | null; applied: boolean; superseded: boolean }> {
+export async function reportProgressAs(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null; background?: boolean | null }, owner: { epoch?: EpochSaid } = {}): Promise<{ job: JobView | null; applied: boolean; superseded: boolean }> {
   const stepDone = Math.max(0, Math.trunc(progress.stepDone));
   const stepTotal = progress.stepTotal === null || progress.stepTotal === undefined ? undefined : Math.max(1, Math.trunc(progress.stepTotal));
   const done = await prisma.computerJob.updateMany({
     where: { id: jobId, status: { in: ['running', 'waiting'] }, ...ownerWhere(owner.epoch) },
-    data: { stepDone, ...(stepTotal !== undefined ? { stepTotal } : {}), ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label) } : {}) },
+    data: {
+      stepDone,
+      ...(stepTotal !== undefined ? { stepTotal } : {}),
+      // A report that names a step also says whether it has no browser page (the runner knows the tool); one that does not say (an older runner) leaves it unsaid, never the previous step's answer
+      ...(progress.label !== undefined ? { stepLabel: cleanStepLabel(progress.label), stepBackground: progress.background ?? null, stepReportedAt: new Date() } : {}),
+    },
   });
   // Activity: a new step the owner reported is kept in the job's list of steps (the same owner rule, in its own conditional write)
   if (done.count === 1) await appendStep(jobId, progress.label, owner);
@@ -2679,7 +2667,7 @@ export async function reportProgressAs(jobId: string, progress: { stepDone: numb
 }
 
 /** `reportProgressAs` for a caller that only wants the job as it stands. */
-export async function reportProgress(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null }, owner: { epoch?: EpochSaid } = {}): Promise<JobView | null> {
+export async function reportProgress(jobId: string, progress: { stepDone: number; stepTotal?: number | null; label?: string | null; background?: boolean | null }, owner: { epoch?: EpochSaid } = {}): Promise<JobView | null> {
   return (await reportProgressAs(jobId, progress, owner)).job;
 }
 
@@ -2925,7 +2913,7 @@ const saidByIntent = (intent: { outcome: string; why: string | null; cause: stri
 async function finishWith(
   jobId: string,
   said: Said,
-  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt'>,
+  guard: Pick<EndGuard, 'generation' | 'brick' | 'intentFirst' | 'owner' | 'startNextAt' | 'later'>,
   /** Whether the next job in line may start once this one is over. False for a Stop of everything: nothing in line may start while that Stop ends them all. */
   advance = true,
 ): Promise<{ stale: boolean; superseded: boolean; ended: boolean; notBrick: boolean; job: JobView | null }> {
@@ -2946,7 +2934,7 @@ async function finishWith(
       // The run the runner reported is carried whatever else it named: it is where the relay's arrival is looked for (never another run's). Which fault rows are read does not follow it (no turn named: every row of the job)
       const runner = mine.outcome !== 'failed' ? null : { turns: mine.turns ?? null, run: mine.run ?? null, hint: ours ? ('ours' as const) : mine.cause === 'agent' ? ('agent' as const) : ('none' as const) };
       // A finish honors a pool cutoff Orbit decided for this job (`finish`): such a job ends as `pool` (ours, given back), never as the outcome the runner reports after its keys were ended for our own capacity
-      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt }, report);
+      await endJob(jobId, mine.outcome, ours ? 'error' : null, mine.now, advance, undefined, true, runner, true, { generation: guard.generation, brick: guard.brick, intentFirst: guard.intentFirst && round === 0, owner: round === 0 ? guard.owner : undefined, note, startNextAt: guard.startNextAt, later: guard.later }, report);
     }
     if (!report.intent) break;
   }
@@ -2971,6 +2959,8 @@ export async function finishJobUnder(
   turns?: number[] | null,
   run?: string | null,
   epoch?: EpochSaid,
+  /** Runs the machine's copy and rest after the caller has answered (`EndGuard.later`). */
+  later?: Later,
 ): Promise<{ stale: boolean; /** Stale because another worker owns the job (not the control generation). */ superseded?: boolean; job: JobView | null }> {
   const intent = await prisma.computerFinishIntent.findUnique({ where: { jobId } });
   // A kept intent is the committed word that stands whoever sends the finish (a replacement, a worker that never claimed): it is completed as it said, so it is never turned away by the epoch
@@ -2984,7 +2974,7 @@ export async function finishJobUnder(
   }
   const at = now ?? new Date();
   const said: Said = intent ? saidByIntent(intent, at) : { outcome, now: at, why, cause, turns, run };
-  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null } });
+  const done = await finishWith(jobId, said, { generation, intentFirst: !intent, owner: intent ? undefined : { epoch: epoch ?? null }, later });
   return { stale: done.stale, ...(done.superseded ? { superseded: true } : {}), job: done.job };
 }
 
@@ -3386,6 +3376,11 @@ interface EndGuard {
   startNextAt?: Date;
   /** One start's own room key: an ending decided while bringing the machine up lands only while that try's room is still the job's (GPT round 6, finding 3b). A pause and resume in between gave the job another room, so the old try's outcome lands on nothing and the job that runs now is left alone. */
   reservation?: string;
+  /**
+   * Runs what follows the message (the copy of the files, the machine's rest, the next job's turn), so that a request which ends the job can be answered first (the copy can take minutes, and a proxy gives up on an answer
+   * after about two minutes). Without it they are done before the ending returns. Either way they run only after the ending is closed, so the person is never told before the files and the bill are kept.
+   */
+  later?: Later;
   /** The person was told this job had NOT started (a Cancel that carries `expected: 'not_started'`): the ending is written only while the job is still in line, never paused, never run and with no step done, in the very write that lands it. A job that started since is left alone and the report says `started`. */
   notStarted?: boolean;
 }
@@ -3402,6 +3397,37 @@ interface EndReport {
   /** The ending was for a job that had not started, and it has (see `EndGuard.notStarted`): nothing was written. */
   started?: boolean;
   intent?: Prisma.ComputerFinishIntentGetPayload<Record<string, never>> | null;
+}
+
+/** Runs a piece of work that nothing waits for, or (where there is no request to answer first) returns it to be waited for. */
+export type Later = (work: () => Promise<void>) => void | Promise<void>;
+
+/** An ending that takes longer than this before the person can be told is reported, with the time of each step. */
+const SLOW_ENDING_MS = 30_000;
+
+/** How many times a job's ending writes its time to the books before it is left to the sweep, and how long the first wait between tries is. */
+const BILL_TRIES = 3;
+const BILL_RETRY_MS = 200;
+
+/** The longest a save of the computer's files can still be at work after it was written down: the archive's own limit, and then putting the copy in place. */
+const SAVE_AT_WORK_MS = ARCHIVE_TIMEOUT_MS + 12 * 60_000;
+
+/** Times the steps of one ending, for the one line that says where an end's time went. */
+function stepClock(): { time: <T>(step: string, work: () => Promise<T>) => Promise<T>; took: Record<string, number>; total: () => number } {
+  const took: Record<string, number> = {};
+  const began = Date.now();
+  return {
+    took,
+    total: () => Date.now() - began,
+    time: async (step, work) => {
+      const at = Date.now();
+      try {
+        return await work();
+      } finally {
+        took[step] = (took[step] ?? 0) + (Date.now() - at);
+      }
+    },
+  };
 }
 
 /** How many times an end is tried again when the job's state moved between reading it and writing the end. */
@@ -3663,29 +3689,38 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
   // Someone else ended it between the read and the write: that one counts and settles
   if (!job || ended.count === 0) return;
   report.ended = true;
+  const clock = stepClock();
   const held = job.status === 'running' || job.status === 'waiting';
   // Who had the computer as the job ended, asked before anything here waits or gives it back
   const atEnd = outside && held ? await prisma.brickComputer.findUnique({ where: { botId: job.botId }, select: { controlState: true, controlEpoch: true } }).catch(() => null) : null;
   // The job's computer holds no key from here on: a call it makes after this is refused
   await revokeJobTokens(jobId, now).catch((error) => console.error('[Computer] Could not revoke a job’s keys:', error instanceof Error ? error.message : 'unknown'));
   // A turn the agent was still running is cancelled, so it does not go on working (and spending) for a job that is over
-  if (outside && held && job.agentResponseId) await cancelAgentTurn(job.botId, job.agentResponseId);
+  const turn = job.agentResponseId;
+  if (outside && held && turn) await clock.time('turn', () => cancelAgentTurn(job.botId, turn));
   // A job that was ever paused may have its sign-ins put away: they go with its ending, whatever the ending
-  if (outside && job.pauses > 0) await dropProfile(job.botId, jobId, now).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
+  const { botId, pauses } = job;
+  if (outside && pauses > 0) await clock.time('profile', () => dropProfile(botId, jobId, now)).catch((error) => console.error('[Computer] Could not drop an ended job’s browser:', error instanceof Error ? error.message : 'unknown'));
 
   // A job that finished well hands over the files it made while its machine is still awake for it (the file card). The time that takes is the machine held for the
   // job, so it is counted with the job's; one that cannot be handed over is only named in the message. It never holds up the end of the job for long: it is limited by time.
   // The message about it waits for the ending to be closed below, so it never goes without its cards.
-  if (outside && held && status === 'done') seconds += await handOverJobFiles(job, now);
+  const ran = job;
+  if (outside && held && status === 'done') seconds += await clock.time('files', () => handOverJobFiles(ran, now));
   // The chat files copied onto the computer for this job go with its ending, whatever the ending (file reading, step 5). Before the list of files after a job is taken, so a copy is never listed as the person's file
   // A job that was paused and is still in line (not held) keeps its copy while it waits for its turn; ended there (the person stopped it), the copy goes too. `removeJobInputs` leaves a computer that is not working alone, so no sleeping machine is woken for it
-  if (outside && (held || job.pauses > 0)) await removeJobInputs(job.id, job.botId);
+  if (outside && (held || pauses > 0)) await clock.time('inputs', () => removeJobInputs(jobId, botId));
 
+  const billedAt = Date.now();
+  // Whether the job's time is in the books (a job with nothing to bill has nothing to wait for): the person is not told of an ending before it is
+  let billed = !(job.reservationKey && held);
   try {
     if (job.reservationKey) {
       if (held) {
         // What ran is written to the books first, and a write that fails is written again by the next sweep (same event id, so never twice)
-        const cost = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil);
+        const { cost, recorded } = await recordComputerTime({ id: job.id, botId: job.botId, personId: job.personId, runId: job.runId, startedAt: job.startedAt, reservationKey: job.reservationKey }, seconds, now, { endedBy, status }, undefined, pricedUntil, BILL_TRIES);
+        // A time of nothing owes nothing, and the sweep does not come for it: it is not waited for
+        billed = recorded || seconds <= 0;
         await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now);
       } else {
         await releaseRoom({ key: job.reservationKey }, now);
@@ -3695,6 +3730,7 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
     // The job is over either way: the machine still rests and the line still moves, and the sweep gives the room back
     console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown');
   }
+  clock.took.bill = Date.now() - billedAt;
   // A job that ended as a failure still waiting for its give-back to be decided may have been decided while its time was being written (the decision found no event to
   // detach): it is read again NOW, after the event exists, and a given-back job's time is written against nobody (the sweep does the same for one this does not reach)
   if (status === 'failed' && endedBy === null && job.startedAt) {
@@ -3708,10 +3744,12 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
 
   // The list taken as THIS job ended is kept on the job, so a later job's list can never be read as this one's; none taken (another job still held the machine) says no files
   let endFiles: FilesList | null = null;
+  // What is still being read off the machine once its files are listed: the person is not made to wait for it, only the rest of the machine does
+  const reading: Promise<unknown>[] = [];
   const moves = advance && endedBy !== 'off' && endedBy !== 'deleted';
   if (held) {
     // Where the computer's browser went during the job is read before anything can clear it (the browser is cleared below once no job holds the machine)
-    if (outside) await recordJobVisits(job, now);
+    if (outside) await clock.time('visits', () => recordJobVisits(ran, now));
     // The person's hold on the computer ends with their last job: control goes back to Brick's so the next job can start
     await releaseIfUnheld(job.botId).catch((error) => console.error('[Computer] Could not release control:', error instanceof Error ? error.message : 'unknown'));
     // A pause beside a job that was still working left its browser to be emptied once none is left on the machine, and the machine holds every job in line until then: this ending may be the last one, so the wipe is tried now,
@@ -3721,18 +3759,41 @@ async function endJob(jobId: string, status: 'done' | 'stopped' | 'failed', ende
       if (pending) await finishParkOf(job.botId, pending, guard.startNextAt ?? now).catch((error) => console.error('[Computer] Could not finish a paused job’s browser after a job ended:', error instanceof Error ? error.message : 'unknown'));
     }
     if (outside) {
-      const reading: Promise<unknown>[] = [];
       const began = (job.startFiles as { controlEpoch?: unknown } | null)?.controlEpoch;
-      endFiles = await closeOutIfUnheld(job.botId, reading, atEnd, { folder: outputFolder(job.id), began: typeof began === 'number' ? began : null });
-      // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
-      if (await underTurnHold(job.botId)) await settleTurnHold(job.botId);
-      else await restAfterReads(job.botId, now, job.id, reading);
+      endFiles = await clock.time('list', () => closeOutIfUnheld(botId, reading, atEnd, { folder: outputFolder(jobId), began: typeof began === 'number' ? began : null }));
     }
   }
-  // Everything this ending does is finished: only now may Brick tell the person how it went (its time is in the books, its files are listed)
-  await prisma.computerJob.updateMany({ where: { id: jobId }, data: { endClosedAt: new Date(), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
-  // The turn passes to the next job in line, except while a Stop is ending everything
-  if (moves) await startNext(job.botId, guard.startNextAt ?? now);
+  // The person is told from here: the job's time is in the books and its files are handed over and listed. What is left (saving a copy of the computer's files and putting it to sleep) is housekeeping they need not wait for.
+  // A time that could not be written leaves the ending open: the sweep writes it and closes the ending then (the report has its own time limit, so it is never held for ever)
+  const closing: Prisma.ComputerJobUpdateManyMutationInput = { ...(billed ? { endClosedAt: new Date() } : {}), ...(endFiles ? { endFiles: endFiles as unknown as Prisma.InputJsonValue } : {}) };
+  if (Object.keys(closing).length > 0) await prisma.computerJob.updateMany({ where: { id: jobId }, data: closing }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
+  noteEnding(jobId, status, clock, billed);
+
+  const afterwards = async (): Promise<void> => {
+    if (held && outside) {
+      // A machine under a hold (a turn of this or an earlier job may still run on it) is put to sleep and proved, not only rested
+      if (await underTurnHold(botId)) await settleTurnHold(botId);
+      // The rest is claimed at the time it is made, not at the time the job ended: the sweep takes an old claim for one a stopped server left
+      else await restAfterReads(botId, new Date(now.getTime() + clock.total()), jobId, reading);
+    }
+    // The turn passes to the next job in line, except while a Stop is ending everything
+    if (moves) await startNext(botId, guard.startNextAt ?? now);
+  };
+  if (!guard.later) return afterwards();
+  await guard.later(() =>
+    afterwards().catch((error) => {
+      // Nothing is lost: the sweep rests a machine nobody holds and starts the job in line
+      Sentry.captureException(error, { tags: { area: 'computer', step: 'after_ending' }, extra: { jobId } });
+      console.error('[Computer] Could not finish the housekeeping after a job ended:', error instanceof Error ? error.message : 'unknown');
+    }),
+  );
+}
+
+/** One line per ending that says where its time went before the person could be told; a slow one goes to Sentry too. */
+function noteEnding(jobId: string, status: string, clock: ReturnType<typeof stepClock>, billed: boolean): void {
+  const total = clock.total();
+  console.log(`[Computer] Job ${jobId} ${status}: ${billed ? 'ready to tell' : 'left open, its time is not in the books yet,'} after ${total} ms ${JSON.stringify(clock.took)}`);
+  if (total > SLOW_ENDING_MS) Sentry.captureMessage('A computer job took long to close', { level: 'warning', tags: { area: 'computer', step: 'slow_ending' }, extra: { jobId, totalMs: total, steps: clock.took } });
 }
 
 /**
@@ -3745,12 +3806,12 @@ async function removeJobInputs(jobId: string, botId: string): Promise<void> {
     const row = await prisma.brickComputer.findUnique({ where: { botId } });
     const provider = providerFor(row);
     if (!row?.providerRef || !provider || row.machine !== 'working') return;
-    const own = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed', 'removing', 'dropped'] } } });
+    const own = await prisma.computerJobInput.count({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } } });
     if (own > 0) {
       // A removal that fails or cannot be asked leaves this job's rows on the list (the next job's end takes them); it never keeps the older folders from being tried
       try {
         const answer = await provider.exec(row.providerRef, removeCommand(jobId), { timeoutMs: 30_000 });
-        if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed', 'removing', 'dropped'] } }, data: { state: 'removed' } });
+        if (answer.exitCode === 0) await prisma.computerJobInput.updateMany({ where: { jobId, state: { in: ['pending', 'copying', 'copied', 'failed'] } }, data: { state: 'removed' } });
       } catch (error) {
         console.error('[Computer] Could not remove the copied files of a job:', error instanceof Error ? error.message : 'unknown');
       }
@@ -3846,9 +3907,10 @@ async function handOver(job: { id: string; botId: string; personId: string; titl
 
 /**
  * Writes what a job ran into the meter's books as one event under the job's id; asked twice it is the same event. Returns the cost
- * it worked out (null when the provider has no price). The write never throws: a failure is logged and the sweep writes it again.
+ * it worked out (null when the provider has no price) and whether the event is in the books. The write never throws: it is tried
+ * `tries` times, a failure is logged and the sweep writes it again.
  */
-async function recordComputerTime(job: { id: string; botId: string; personId: string; runId?: string | null; startedAt?: Date | null; reservationKey?: string | null }, seconds: number, at: Date, why: { endedBy: EndedBy | null; status: string }, /** A pause writes its own stretch under its own id (lib/computer-job-controls); the job's ending writes the stretch since it last started under the job's. */ eventId: string = `computer:${job.id}:time`, /** Only the seconds a machine was proved awake were priced: the price window ends at that proof (`pricedUntil`), not at `at`, which stays the event's own time. */ pricedUntil: Date | null = null): Promise<number | null> {
+async function recordComputerTime(job: { id: string; botId: string; personId: string; runId?: string | null; startedAt?: Date | null; reservationKey?: string | null }, seconds: number, at: Date, why: { endedBy: EndedBy | null; status: string }, /** A pause writes its own stretch under its own id (lib/computer-job-controls); the job's ending writes the stretch since it last started under the job's. */ eventId: string = `computer:${job.id}:time`, /** Only the seconds a machine was proved awake were priced: the price window ends at that proof (`pricedUntil`), not at `at`, which stays the event's own time. */ pricedUntil: Date | null = null, /** A job's ending tries again at once, as the person is not told until it is written; the others leave it to the next sweep. */ tries = 1): Promise<{ cost: number | null; recorded: boolean }> {
   const row = await prisma.brickComputer.findUnique({ where: { botId: job.botId } });
   const provider = providerFor(row);
   // The job is priced at what its lease was priced at as each stretch was taken (the rates the room was held by), never at the provider's rate at the moment it
@@ -3894,8 +3956,16 @@ async function recordComputerTime(job: { id: string; botId: string; personId: st
         await lockPool(tx);
         return recordMeterEvent(timeEvent, tx);
       }, { timeout: 15_000, maxWait: 15_000 });
-  await publish().catch((error) => console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown'));
-  return cost;
+  for (let attempt = 1; attempt <= tries; attempt++) {
+    try {
+      await publish();
+      return { cost, recorded: true };
+    } catch (error) {
+      console.error('[Computer] Could not record computer time:', error instanceof Error ? error.message : 'unknown');
+      if (attempt < tries) await new Promise((resolve) => setTimeout(resolve, BILL_RETRY_MS * attempt));
+    }
+  }
+  return { cost, recorded: false };
 }
 
 /** The next job in line for this Brick's computer gets its turn: the highest rank ("Do this next", a resume), then the oldest. A paused job is skipped. */
@@ -3934,7 +4004,9 @@ async function recordMissingComputerTime(now: Date, batch: number, botId?: strin
     ORDER BY j."ended_at" ASC
     LIMIT ${batch}`);
   for (const job of ended) {
-    const cost = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
+    const { cost, recorded } = await recordComputerTime(job, job.secondsRun, job.endedAt ?? now, { endedBy: job.endedBy as EndedBy | null, status: job.status }, undefined, job.pricedUntil);
+    // An ending that was left open for want of this write is closed now, so the person is told
+    if (recorded) await prisma.computerJob.updateMany({ where: { id: job.id, endClosedAt: null }, data: { endClosedAt: new Date() } }).catch((error) => console.error('[Computer] Could not mark an ending closed:', error instanceof Error ? error.message : 'unknown'));
     // Its room is closed at what it ran too, when the end that wrote the time did not get to (a room already closed stays as it closed): so the time is in the
     // books and the room is settled, never one of them only
     await settleRoom({ key: job.reservationKey, settledMicros: Math.max(1, cost ?? 1) }, now).catch((error) => console.error('[Computer] Could not settle a job’s room:', error instanceof Error ? error.message : 'unknown'));
@@ -4179,6 +4251,8 @@ export async function sweepComputers(now: Date = new Date(), batch: number = SWE
   for (const machine of stuck) {
     // A sleep of ours that can still land (live, or a dead sender's inside its life, longer than these 5 minutes) keeps the claim: the machine is not called working under it
     if (machine.providerRef && (await openPowerOpOf(prisma, machine.providerRef))) continue;
+    // A rest whose copy of the files is still being saved is not a stopped server's: a copy may take much longer than these 5 minutes
+    if ((await prisma.savedCopyWrite.count({ where: { botId: machine.botId, startedAt: { gt: new Date(now.getTime() - SAVE_AT_WORK_MS) } } })) > 0) continue;
     if ((await prisma.computerJob.count({ where: { botId: machine.botId, status: { in: ['running', 'waiting'] } } })) === 0) {
       // Only the claim that was seen to be stale: a rest that finished since, or a newer claim, is left as it is
       await prisma.brickComputer.updateMany({ where: { botId: machine.botId, machine: 'resting', restClaimedAt: machine.restClaimedAt }, data: { machine: 'working', restClaimedAt: null } });
@@ -5619,12 +5693,12 @@ export async function runnableJobsPage(limit = 50, cursor?: string | null): Prom
     orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
     take: size + 1,
     select: { id: true, botId: true, title: true, brief: true, writes: true, agentResponseId: true, startedAt: true, continuesJobId: true, // Every file the job was started with that is not taken off yet (a copy under way and a failed one too): the runner asks to bring them before its first turn, and a failed one is answered by that ask with its reason (never dropped from the list)
-    inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed', 'removing', 'dropped'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
+    inputs: { where: { state: { in: ['pending', 'copying', 'copied', 'failed'] } }, select: { name: true }, orderBy: { createdAt: 'asc' } } },
   });
   const page = rows.slice(0, size);
   const last = page[page.length - 1];
   return {
-    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => shownName(input.name)) })),
+    jobs: page.map((row) => ({ jobId: row.id, botId: row.botId, title: row.title, brief: row.brief, writes: row.writes, hasTurn: row.agentResponseId !== null, continuesJobId: row.continuesJobId, files: row.inputs.map((input) => input.name) })),
     nextCursor: rows.length > size && last?.startedAt ? cursorOf(last.startedAt, last.id) : null,
   };
 }

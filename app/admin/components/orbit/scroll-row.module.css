@@ -25,7 +25,10 @@
   /* ‹ › place the cards, so a mouse row scrolls freely. */
   .row { scroll-snap-type: none; }
 }
+.edges { --toward: to right; }
+.edges:dir(rtl) { --toward: to left; }
+.arrows:dir(rtl) svg { transform: scaleX(-1); }
 /* Every row fades on the side that has more, on touch too: at the screen's edge on a phone, at the column's with a mouse. */
-.row[data-next='true'] { mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent); }
-.row[data-back='true'] { mask-image: linear-gradient(to right, transparent, #000 var(--fade)); }
-.row[data-back='true'][data-next='true'] { mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); }
+.edges[data-next='true'] { mask-image: linear-gradient(var(--toward), #000 calc(100% - var(--fade)), transparent); }
+.edges[data-back='true'] { mask-image: linear-gradient(var(--toward), transparent, #000 var(--fade)); }
+.edges[data-back='true'][data-next='true'] { mask-image: linear-gradient(var(--toward), transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); }

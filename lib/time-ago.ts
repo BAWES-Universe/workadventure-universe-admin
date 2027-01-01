@@ -32,3 +32,17 @@ export function timeAgoShort(date: Date, now: Date = new Date()): string {
   if (days < 365) return `${Math.floor(days / 30)} mo`;
   return `${Math.floor(days / 365)} y`;
 }
+
+/** Short Arabic captions for visits, using the same units as the English row. */
+export function visitTimeAr(date: Date, now: Date = new Date()): string {
+  const minutes = Math.floor((now.getTime() - date.getTime()) / 60_000);
+  if (minutes < 1) return 'الآن';
+  const format = new Intl.RelativeTimeFormat('ar-SA', { style: 'short' });
+  const days = Math.floor(minutes / 1440);
+  if (minutes < 60) return format.format(-minutes, 'minute');
+  if (!days) return format.format(-Math.floor(minutes / 60), 'hour');
+  if (days < 7) return format.format(-days, 'day');
+  if (days < 30) return format.format(-Math.floor(days / 7), 'week');
+  if (days < 365) return format.format(-Math.floor(days / 30), 'month');
+  return format.format(-Math.floor(days / 365), 'year');
+}

@@ -41,11 +41,6 @@ export function setOwnVersionsForTests(versions: Record<string, OwnAppVersion> |
   override = versions;
 }
 
-/** Whether any App at all has a version of our own. */
-export function hasOwnVersions(): boolean {
-  return Object.keys(override ?? OWN_VERSIONS).length > 0;
-}
-
 export function ownVersionFor(key: string): OwnAppVersion | null {
   const registry = override ?? OWN_VERSIONS;
   // Own entries only: a key like "constructor" must not find something inherited from Object

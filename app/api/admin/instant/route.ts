@@ -6,13 +6,28 @@ import { instantFundsAreWired } from '@/lib/instant/funds';
 import { sessionCheckStatus } from '@/lib/instant/sessions';
 import { getInstantLimits, getInstantPause, saveInstantLimits } from '@/lib/instant/state';
 import { exposureIn } from '@/lib/instant/executor';
-import { instantRetryAt } from '@/lib/instant/recover';
 import { prisma } from '@/lib/db';
-import { INSTANT_PRICE_VERSION, INSTANT_PRICES_READ_ON, checkInstantLimits, instantCatalog, instantLimitViews, missingInstantLimits, type InstantLimits } from '@/lib/instant/values';
+import { INSTANT_LIMIT_LABELS, INSTANT_LIMIT_RANGES, INSTANT_LIMITS_RECOMMENDED, INSTANT_NEEDED, INSTANT_PRICE_VERSION, INSTANT_PRICES_READ_ON, checkInstantLimits, instantCatalog, missingInstantLimits, type InstantLimits } from '@/lib/instant/values';
 
 export const runtime = 'nodejs';
 
 const refused = () => NextResponse.json({ error: 'Unauthorized: Super admin access required' }, { status: 403 });
+
+/** Every limit with its value (null when empty), range, recommended value (null when there is none: the number is the super admin's) and words. */
+function shape(limits: InstantLimits) {
+  return Object.fromEntries(
+    (Object.keys(INSTANT_LIMIT_RANGES) as (keyof InstantLimits)[]).map((key) => [
+      key,
+      {
+        value: limits[key],
+        range: INSTANT_LIMIT_RANGES[key],
+        recommended: key in INSTANT_LIMITS_RECOMMENDED ? INSTANT_LIMITS_RECOMMENDED[key as keyof typeof INSTANT_LIMITS_RECOMMENDED] : null,
+        ...INSTANT_LIMIT_LABELS[key],
+        required: INSTANT_NEEDED.includes(key),
+      },
+    ]),
+  );
+}
 
 /** What Instant may owe the provider now, against its ceiling (held for runs not finished, charges not known yet, this month's settled charges); null when it cannot be read. */
 async function exposure(): Promise<{ usedMicros: number } | null> {
@@ -24,19 +39,13 @@ async function exposure(): Promise<{ usedMicros: number } | null> {
   }
 }
 
-async function stopNow(limits: InstantLimits) {
-  const pause = await getInstantPause();
-  return { ...pause, retryAt: instantRetryAt(pause, limits) };
-}
-
 async function answer() {
   const limits = await getInstantLimits();
   return {
-    limits: instantLimitViews(limits),
+    limits: shape(limits),
     exposure: await exposure(),
     missing: missingInstantLimits(limits),
-    // While it has stopped itself: why, since when and when it is next tried. Nothing here starts or stops it
-    pause: await stopNow(limits),
+    pause: await getInstantPause(),
     readiness: {
       providerAdapterOn: !!getAdapter()?.instant,
       creditSourceWired: instantFundsAreWired(),
@@ -46,7 +55,7 @@ async function answer() {
   };
 }
 
-/** GET /api/admin/instant - Instant's limits (each with value, range, recommended value and words), what is missing, whether it has stopped itself, and what it still needs before it can run. Super admins only. */
+/** GET /api/admin/instant - Instant's limits (each with value, range, recommended value and words), what is missing, whether it is paused, and what it still needs before it can run. Super admins only. */
 export async function GET(request: NextRequest) {
   const user = await getSessionUser(request);
   if (!user || !isSuperAdmin(user.email)) return refused();

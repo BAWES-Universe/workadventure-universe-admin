@@ -142,18 +142,6 @@ export function inputNameOf(name: string): string {
   return `${kept}${ending}` || 'file';
 }
 
-/**
- * The name one more of a job's files is copied under, given the names its other files were copied under. Two files that would take one name on disk (two uploads called `song.mp3`, or `a:b.txt` and `a?b.txt`)
- * never write over each other: the later one is numbered. It is chosen when the file is put on the job and is the row's own `name`, so no file given later can move it and the path is rebuilt from the name alone.
- * `copyCommand` and `copiedPath` both make it safe (`inputNameOf`).
- */
-export function freeName(name: string, taken: readonly string[]): string {
-  const held = new Set(taken.map(inputNameOf));
-  let free = name;
-  for (let number = 2; held.has(inputNameOf(free)); number++) free = `(${number}) ${cardName(name)}`;
-  return free;
-}
-
 /** A link the computer may fetch: https, no login in it, plain characters only (it is put between quotes in one command), not long. */
 export function linkOk(link: unknown): link is string {
   if (typeof link !== 'string' || link.length > 2048 || !/^https:\/\/[^\s'"\\`$<>|;]+$/.test(link)) return false;
@@ -163,36 +151,6 @@ export function linkOk(link: unknown): link is string {
   } catch {
     return false;
   }
-}
-
-/**
- * Whether a copy's file is on the computer: under its name, with the recorded size (a file gets its name only after its size is checked, so one that is there is that copy). Exit 0: there. 1: not there.
- * Anything else says nothing.
- */
-export function arrivedCommand(jobId: string, name: string, bytes: number): string {
-  return [
-    'cd "${HOME:-/home/node}" 2>/dev/null || exit 2',
-    `f=${shellQuote(copiedPath(jobId, name))}`,
-    '[ -f "$f" ] && [ ! -L "$f" ] || exit 1',
-    `[ "$(wc -c < "$f" | tr -d '[:space:]')" = "${bytes}" ] || exit 1`,
-  ].join('\n');
-}
-
-/**
- * Takes ONE copy off the computer and leaves the job's other files. Exit 0: it is not there. Anything else (a link where a folder should be, a removal that did not happen) says
- * nothing was made sure of: the caller takes the job's whole folder off (`removeCommand`).
- */
-export function removeOneCommand(jobId: string, name: string): string {
-  const folder = inputFolder(jobId);
-  return [
-    'cd "${HOME:-/home/node}" 2>/dev/null || exit 3',
-    `d=${shellQuote(folder)}`,
-    '[ ! -L Inputs ] && [ -d "$d" ] && [ ! -L "$d" ] || exit 3',
-    `[ "$(cd "$d" 2>/dev/null && pwd -P)" = "$(pwd -P)/${folder}" ] || exit 3`,
-    `f=${shellQuote(copiedPath(jobId, name))}`,
-    'rm -f -- "$f" 2>/dev/null',
-    '[ ! -e "$f" ] && [ ! -L "$f" ] || exit 3',
-  ].join('\n');
 }
 
 /** How a copy that did not work is told apart (at most 20 characters, they are kept on the file's row). */
@@ -390,12 +348,6 @@ export function strayRemoveCommand(ids: string[]): string {
 
 /** The path of a copied file from the home folder: where the agent is told it is. */
 export const copiedPath = (jobId: string, name: string): string => `${inputFolder(jobId)}/${inputNameOf(name)}`;
-
-/**
- * A file's name as people read it. A file put back on a job after it was taken off has a name on the computer that the job never used before (`(again 7) song.mp3`, see `giveFileIn`): that mark is about the
- * computer's paths, never shown.
- */
-export const shownName = (name: string): string => name.replace(/^\(again \d+\) /, '');
 
 /** What the job's file rows say, for the job's own records: the names of the files, the state of each. */
 export async function filesOfJob(jobId: string) {

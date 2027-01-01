@@ -83,6 +83,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         // look takes out all the others, so the counter is not held for long
         await nextFileNumber(tx, id);
         await deleteFileRowsIn(tx, files);
+        await tx.brickCorrection.deleteMany({ where: { botId: id } });
         return rows.count;
       }, { first: locks });
       if (deleted === null) return json(request, { error: 'Brick not found' }, 404);
@@ -187,6 +188,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       for (const name of names) {
         if (name) await tx.$executeRaw`UPDATE "bot_files" SET "seen_by" = array_remove("seen_by", ${name}) WHERE "bot_id" = ${id} AND ${name} = ANY("seen_by")`;
       }
+      if (ownerId) await tx.brickCorrection.deleteMany({ where: { botId: id, ownerId } });
       if (removed) return 'gone' as const;
       // One person, even where the row picked was folded into their other one a moment ago
       return picked.count || Math.min(others.count, 1);

@@ -4,3 +4,7 @@
  */
 export const SEARCH_TOOLKITS: readonly string[] = ['exa', 'tavily'];
 export const isSearchToolkit = (toolkit: string): boolean => SEARCH_TOOLKITS.includes(toolkit.trim().toLowerCase());
+
+/** Known Search directory entries, normalized like the stored name and slug. This list is only for browsing. */
+export const SEARCH_APP_KEYS: readonly string[] = ['exa', 'tavily', 'tinyfish', 'firecrawl', 'parallel', 'perplexity', 'perplexityai', 'brave', 'bravesearch', 'serper', 'serpapi'];
+export const isSearchAppKey = (key: string): boolean => SEARCH_APP_KEYS.includes(key.toLowerCase().replace(/[^a-z0-9]/g, ''));

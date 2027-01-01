@@ -1,5 +1,7 @@
 'use client';
 
+import { useAdminLanguage } from '../../use-admin-language';
+
 /**
  * Orbit's building blocks. Every page is made of these, so a universe, a world, a room, a star or a person looks and
  * reads the same wherever it appears. The style page (/admin/style) shows each one.
@@ -184,13 +186,23 @@ export function VisitLine({ you, latest, youWereLast }: { you?: string | null; l
 
 const ROLE_ORDER = ['owner', 'admin', 'editor', 'member'];
 
+export function roleNameAr(role: string) {
+  switch (role) {
+    case 'owner': return 'المالك';
+    case 'admin': return 'مشرف';
+    case 'editor': return 'محرر';
+    case 'member': return 'عضو';
+    default: return role;
+  }
+}
+
 /** Someone's role in a world or universe: one neutral style; owner carries the gold dot. */
-export function RolePill({ role }: { role: string }) {
+export function RolePill({ role, arabic = false }: { role: string; arabic?: boolean }) {
   const name = role.toLowerCase();
   return (
     <span className={styles.pill} data-role={name}>
       {name === 'owner' && <i className={styles.ownerDot} aria-hidden="true" />}
-      {name.charAt(0).toUpperCase() + name.slice(1)}
+      {arabic ? roleNameAr(role) : name.charAt(0).toUpperCase() + name.slice(1)}
     </span>
   );
 }
@@ -501,8 +513,9 @@ export function Figures({ children }: { children: ReactNode }) {
 
 /** A list still on its way: quiet placeholder rows, not a spinner. */
 export function LoadingRows({ label, rows = 2 }: { label: string; rows?: number }) {
+  const { ar } = useAdminLanguage();
   return (
-    <div className={styles.loadingRows} role="status" aria-label={`Loading ${label}`}>
+    <div className={styles.loadingRows} role="status" aria-label={ar ? `جارٍ تحميل ${label}` : `Loading ${label}`}>
       {Array.from({ length: rows }, (_, index) => (
         <span key={index} className="orbit-skeleton" />
       ))}
@@ -512,11 +525,12 @@ export function LoadingRows({ label, rows = 2 }: { label: string; rows?: number 
 
 /** A list that couldn't load says so, with one way to try again. */
 export function LoadError({ label, retry }: { label: string; retry: () => void }) {
+  const { ar } = useAdminLanguage();
   return (
     <div className={styles.loadError} role="alert">
-      <span>We couldn’t load {label}.</span>
+      <span>{ar ? `تعذّر تحميل ${label}.` : `We couldn’t load ${label}.`}</span>
       <button type="button" onClick={retry}>
-        Try again
+        {ar ? 'حاول مجددًا' : 'Try again'}
       </button>
     </div>
   );

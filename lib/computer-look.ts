@@ -24,7 +24,6 @@ import { LONGEST_COMMAND_MS, underLookLock } from '@/lib/computer-look-lock';
 import { readBesideJob } from '@/lib/computer-screen-home';
 import { stepsOf } from '@/lib/computer-job-steps';
 import { BRICK_SHAPE } from '@/lib/agent37/rates';
-import { shownName } from '@/lib/computer-job-files';
 
 export const LOOK_VIEWS = ['overview', 'files', 'read', 'search', 'jobs'] as const;
 export type LookView = (typeof LOOK_VIEWS)[number];
@@ -294,7 +293,7 @@ async function jobsOf(botId: string, personId: string, full: boolean, query: str
   const listed = rows.map((row) => ({ row, made: made(row) }));
   const want = (query ?? '').trim().toLowerCase();
   const named = want
-    ? listed.filter(({ row, made: files }) => [row.title, ...row.inputs.map((input) => shownName(input.name)), ...files].some((text) => text.toLowerCase().includes(want)))
+    ? listed.filter(({ row, made: files }) => [row.title, ...row.inputs.map((input) => input.name), ...files].some((text) => text.toLowerCase().includes(want)))
     : listed;
   const chosen = named.slice(0, full ? JOBS_IN_FULL : JOBS_LISTED);
   const facts = full ? await endingFacts(chosen.map(({ row }) => row)) : null;
@@ -310,7 +309,7 @@ async function jobsOf(botId: string, personId: string, full: boolean, query: str
       askedAt: row.createdAt,
       startedAt: row.startedAt,
       endedAt: row.endedAt,
-      given: row.inputs.map((input) => ({ name: fileNameOf(shownName(input.name)) ?? 'a file', state: input.state, bytes: input.bytes })),
+      given: row.inputs.map((input) => ({ name: fileNameOf(input.name) ?? 'a file', state: input.state, bytes: input.bytes })),
       made: files.slice(0, 20),
     };
     if (full) {
