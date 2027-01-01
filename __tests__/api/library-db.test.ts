@@ -50,6 +50,7 @@ import { acceptOffer, startOffer } from '@/lib/ownership-offer';
 import { POST as teamsRoute } from '@/app/api/library/teams/route';
 import { closePlatformReport, openPlatformReports } from '@/lib/library-platform-reports';
 import { DELETE as putBackRoute, GET as reportsRoute, PATCH as closeRoute, POST as removeRoute } from '@/app/api/admin/library-reports/route';
+import { PATCH as patchUniverse } from '@/app/api/admin/universes/[id]/route';
 import { putBackForUniverse, removedByUniverse, removeForUniverse } from '@/lib/library-platform-removals';
 import { POST as reportRoute } from '@/app/api/library/items/[id]/report/route';
 import { servePassFile } from '@/lib/pass-files';
@@ -539,6 +540,76 @@ run('the team Library (real database)', () => {
       await passOn(team, 'maker');
       expect(await publish(source.id, 2)).toMatchObject([{ result: 'updated' }]);
       expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
+    /** The other way an owner changes: the admin route, as a service calls it. */
+    const passOnByRoute = async (universeId: string, ownerId: string, meanwhile?: () => Promise<unknown>) => {
+      const saved = process.env.ADMIN_API_TOKEN;
+      process.env.ADMIN_API_TOKEN = 'hand-over-token';
+      // Runs between the route's read of the universe and its write: the look-up of the new owner
+      const between = meanwhile && jest.spyOn(prisma.user, 'findUnique').mockImplementationOnce((async () => {
+        await meanwhile();
+        return { id: ownerId };
+      }) as never);
+      try {
+        const request = new NextRequest(`http://orbit.test/api/admin/universes/${universeId}`, { method: 'PATCH', body: JSON.stringify({ ownerId }), headers: { 'content-type': 'application/json', authorization: 'Bearer hand-over-token' } });
+        return (await patchUniverse(request, { params: Promise.resolve({ id: universeId }) })).status;
+      } finally {
+        if (between) between.mockRestore();
+        if (saved === undefined) delete process.env.ADMIN_API_TOKEN;
+        else process.env.ADMIN_API_TOKEN = saved;
+      }
+    };
+    const ownership = (id: string) => prisma.universe.findUniqueOrThrow({ where: { id }, select: { ownerId: true, ownerSince: true, previousOwnerId: true } });
+    const joinedAt = async (universeId: string, who: string) => (await prisma.universeMember.findUniqueOrThrow({ where: { universeId_userId: { universeId, userId: people[who].id } } })).joinedAt;
+
+    test('handed on through the admin route: dated, and an owner who stays a member keeps their follow', async () => {
+      await makeUser('routeheir');
+      const team = await teamToPassOn('routed', 'maker', 'routeheir');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await addTo(team.id, source.id);
+      await later();
+      // A membership of their own only from now, long after they took the team over
+      await join('routed', 'maker');
+      const before = await ownership(team.id);
+      const joined = await joinedAt(team.id, 'maker');
+      // Naming the owner it already has changes nothing
+      expect(await passOnByRoute(team.id, people.maker.id)).toBe(200);
+      expect(await ownership(team.id)).toEqual(before);
+      expect(await joinedAt(team.id, 'maker')).toEqual(joined);
+
+      expect(await passOnByRoute(team.id, people.routeheir.id)).toBe(200);
+      expect(await ownership(team.id)).toEqual({ ownerId: people.routeheir.id, ownerSince: expect.any(Date), previousOwnerId: people.maker.id });
+      expect((await joinedAt(team.id, 'maker')) < joined).toBe(true);
+      expect(await publish(source.id, 2)).toMatchObject([{ result: 'updated' }]);
+      expect(await versions(item.id)).toEqual([1, 2]);
+    });
+
+    test('made owner through the admin route after leaving: the ended follow does not start again', async () => {
+      await makeUser('routepasser');
+      const team = await teamToPassOn('routeleft', 'routepasser', 'maker');
+      const source = await makeArtifact('maker', { versions: 2 });
+      const item = await addTo(team.id, source.id);
+      await later();
+      await leaveUniverse(prisma, team.id, people.maker.id);
+      await join('routeleft', 'maker');
+      expect(await passOnByRoute(team.id, people.maker.id)).toBe(200);
+      expect(await publish(source.id, 2)).toEqual([]);
+      expect(await versions(item.id)).toEqual([1]);
+    });
+
+    test('the admin route writes nothing when the owner changed while it was handing the team on', async () => {
+      await makeUser('routefirst');
+      await makeUser('routesecond');
+      const team = await teamToPassOn('routerace', 'maker', 'routefirst');
+      await later();
+      await join('routerace', 'maker');
+      const joined = await joinedAt(team.id, 'maker');
+      const status = await passOnByRoute(team.id, people.routesecond.id, () => prisma.universe.update({ where: { id: team.id }, data: { ownerId: people.routefirst.id } }));
+      expect(status).toBe(409);
+      expect((await ownership(team.id)).ownerId).toBe(people.routefirst.id);
+      // Nothing of the refused hand-over stays, the membership included
+      expect(await joinedAt(team.id, 'maker')).toEqual(joined);
     });
 
     test('a slower, earlier publish never lands on top of a later one', async () => {
