@@ -216,6 +216,23 @@ export async function placeApp(input: { botId: unknown; userUuid: unknown; appId
   });
 }
 
+/**
+ * The owner tapped to erase what an app has saved on one device. The board erases when it next sees the number higher, so
+ * a device that is offline hears it later. Nothing in the account changes, and it cannot be undone.
+ */
+export async function clearApp(input: { botId: unknown; userUuid: unknown; appId: unknown; deviceId: unknown }): Promise<{ ok: true } | Refusal> {
+  const { deviceId } = input;
+  if (!isId(deviceId)) return badRequest;
+  return prisma.$transaction(async (tx) => {
+    const who = await owned(tx, input.userUuid, input.botId);
+    const app = who ? await ownApp(tx, who, input.appId) : null;
+    if (!who || !app || !(await devicesWith(tx, who)).some((one) => one.id === deviceId)) return noApp;
+    await lockDevice(tx, deviceId);
+    const raised = await tx.brickDeviceAppPlace.updateMany({ where: { deviceId, appId: app.id }, data: { cleared: { increment: 1 } } });
+    return raised.count ? { ok: true as const } : noApp;
+  });
+}
+
 /** Brings the version before back, as a new revision. The one just left is then the one before. */
 async function goBack(tx: Tx, app: { id: string; revision: number }): Promise<number | null> {
   const before = await tx.brickDeviceAppVersion.findUnique({ where: { appId_revision: { appId: app.id, revision: app.revision - 1 } } });
@@ -295,6 +312,7 @@ const held = (tx: Tx, device: { deviceId: string; ownerId: string }, appId?: str
     },
     orderBy: [{ addedAt: 'asc' }, { appId: 'asc' }],
     select: {
+      cleared: true,
       app: {
         select: {
           id: true,
@@ -314,7 +332,7 @@ export async function deviceApps(token: unknown, engine: unknown, now: Date = ne
     const device = await holdByToken(tx, token, now);
     if (!device) return deviceRefused;
     const { appsRev } = await tx.brickDevice.update({ where: { id: device.deviceId }, data: engine === undefined ? {} : { appEngine: engine }, select: { appsRev: true } });
-    const apps = (await held(tx, device)).map(({ app }) => {
+    const apps = (await held(tx, device)).map(({ app, cleared }) => {
       const [version, before] = app.versions;
       return {
         id: app.id,
@@ -329,6 +347,7 @@ export async function deviceApps(token: unknown, engine: unknown, now: Date = ne
         look: version.look,
         // Whether "Old one" has anything good to go back to
         before: !!before && before.revision === app.revision - 1 && !before.endReason,
+        cleared,
       };
     });
     return { ok: true as const, rev: appsRev, apps };

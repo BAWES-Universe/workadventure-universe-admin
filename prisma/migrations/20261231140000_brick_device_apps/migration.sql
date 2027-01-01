@@ -40,6 +40,8 @@ CREATE TABLE "brick_device_app_places" (
     "device_id" TEXT NOT NULL,
     "app_id" TEXT NOT NULL,
     "added_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- Raised each time the owner taps to clear this app's progress on this device; the board erases when it sees it higher
+    "cleared" INTEGER NOT NULL DEFAULT 0,
     CONSTRAINT "brick_device_app_places_pkey" PRIMARY KEY ("device_id", "app_id")
 );
 
@@ -90,7 +92,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER "brick_device_app_list_changed"
-    AFTER INSERT OR DELETE ON "brick_device_app_places"
+    AFTER INSERT OR DELETE OR UPDATE OF "cleared" ON "brick_device_app_places"
     FOR EACH ROW EXECUTE FUNCTION "brick_device_app_list_changed"();
 
 CREATE FUNCTION "brick_device_app_revised"() RETURNS trigger AS $$

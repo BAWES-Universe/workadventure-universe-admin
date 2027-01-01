@@ -5992,6 +5992,7 @@ model BrickDeviceAppPlace {
   deviceId String   @map("device_id")
   appId    String   @map("app_id")
   addedAt  DateTime @default(now()) @map("added_at")
+  cleared  Int      @default(0)
 
   device BrickDevice    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
   app    BrickDeviceApp @relation(fields: [appId], references: [id], onDelete: Cascade)

@@ -11,7 +11,7 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 jest.mock('@/lib/tool-signin', () => ({ syncToolSignInNotices: jest.fn(async () => undefined) }));
 
 import { prisma } from '@/lib/db';
-import { appBack, appEnded, appSource, appsWiped, backApp, deviceApp, deviceApps, listApps, placeApp, saveApp } from '@/lib/brick-device/apps';
+import { appBack, appEnded, appSource, appsWiped, backApp, deviceApp, deviceApps, listApps, placeApp, saveApp, clearApp } from '@/lib/brick-device/apps';
 import { digestOf, signedText } from '@/lib/brick-device/crypto';
 import { approvePairing, confirmPairing, pairingState, sendDigits, startPairing } from '@/lib/brick-device/pairing';
 import { deviceByToken, issueChallenge, signIn } from '@/lib/brick-device/tokens';
@@ -134,6 +134,32 @@ run('small apps for a linked device, in a real database', () => {
     await saved(owner, pip, { appId: app.appId, source: 'function draw() clear(1) end' });
     expect(await deviceByToken(device.token)).toMatchObject({ ok: true, appsRev: rev + 1 });
     expect(await deviceApp('bdt_wrong', app.appId, 2)).toMatchObject({ ok: false, status: 401 });
+  });
+
+  it('raises one number to clear an app on one device, and says the list changed', async () => {
+    const owner = await person('huda');
+    const pip = await brick(owner.id);
+    const first = await linked(owner, [pip]);
+    const second = await linked(owner, [pip]);
+    const { appId } = await saved(owner, pip);
+    const seen = async (token: string) => {
+      const list = await deviceApps(token, undefined);
+      return list.ok ? { rev: list.rev, cleared: list.apps.map((app) => app.cleared) } : list.error;
+    };
+    const was = await seen(first.token);
+    expect(was).toMatchObject({ cleared: [0] });
+    expect(await clearApp({ botId: pip, userUuid: owner.uuid, appId, deviceId: first.id })).toEqual({ ok: true });
+    const now = await seen(first.token);
+    expect(now).toMatchObject({ cleared: [1] });
+    expect((now as { rev: number }).rev).toBeGreaterThan((was as { rev: number }).rev);
+    expect(await seen(second.token)).toMatchObject({ cleared: [0] });
+    // Taken off and put back, it starts over
+    await placeApp({ botId: pip, userUuid: owner.uuid, appId, deviceId: first.id, on: false });
+    expect(await clearApp({ botId: pip, userUuid: owner.uuid, appId, deviceId: first.id })).toMatchObject({ ok: false, status: 404 });
+    await placeApp({ botId: pip, userUuid: owner.uuid, appId, deviceId: first.id, on: true });
+    expect(await seen(first.token)).toMatchObject({ cleared: [0] });
+    const other = await person('majid');
+    expect(await clearApp({ botId: pip, userUuid: other.uuid, appId, deviceId: first.id })).toMatchObject({ ok: false, status: 404 });
   });
 
   it('tells the device whether there is a good version to go back to', async () => {
