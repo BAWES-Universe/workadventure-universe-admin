@@ -12,7 +12,7 @@ import { prisma } from '@/lib/db';
 import { checkAppUse, createConnection, grantToBrick } from '@/lib/app-connections';
 import { createBrick } from '@/lib/brick-create';
 import { moveTool, readServerTools, saveServerSettings, syncCatalog } from '@/lib/mcp-tool-policy';
-import { brickApps } from '@/lib/instant/asker';
+import { brickApps, personOwnResearch } from '@/lib/instant/asker';
 import { GET as listServers } from '@/app/api/bots/[id]/mcp-servers/route';
 
 const run = process.env.ROLES_DB_TEST === 'yes' ? describe : describe.skip;
@@ -50,8 +50,8 @@ run('a person’s own copy of an App comes first, in a real database', () => {
   }
 
   /** Sara's ready-made copy of an App, given to her Brick (the rows only: no provider is asked). */
-  async function readyMade(toolkit = 'exa', name = 'Exa') {
-    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name, serverUrl: `https://ready.example/${tag}/${toolkit}`, source: 'ready_made', providerToolkit: toolkit, providerAccountId: `ca_${toolkit}`, providerConfirmedAt: new Date() } });
+  async function readyMade(toolkit = 'exa', name = 'Exa', connectKind: string | null = null, confirmed = true) {
+    const connection = await prisma.appConnection.create({ data: { ownerId: sara, name, serverUrl: `https://ready.example/${tag}/${toolkit}`, source: 'ready_made', providerToolkit: toolkit, providerAccountId: `ca_${toolkit}`, providerConfirmedAt: confirmed ? new Date() : null, connectKind } });
     const grant = await prisma.botMcpServer.create({ data: { botId: saraBrick, name, serverUrl: '', authType: 'none', connectionId: connection.id } });
     return grant.id;
   }
@@ -331,6 +331,38 @@ run('a person’s own copy of an App comes first, in a real database', () => {
       expect([...(await brickApps(saraBrick))]).toEqual(['tavily']);
       await prisma.botMcpServer.update({ where: { id: own }, data: { enabled: false } });
       expect([...(await brickApps(saraBrick))].sort()).toEqual(['exa', 'tavily']);
+    });
+
+    describe('an App connected from the Apps list with the person’s own key (Khalid, 18 Dec 2026)', () => {
+      it('is their own copy: the Universe-paid one of the same App is neither offered nor run, for the Brick and on the Apps page', async () => {
+        const ready = await readyMade('exa', 'Exa', 'key');
+        expect([...(await brickApps(saraBrick))]).toEqual(['tavily']);
+        expect([...(await personOwnResearch(sara))]).toEqual(['exa']);
+        // The keyed copy itself stays usable: it is not its own "other copy"
+        expect(await checkAppUse(saraBrick, ready, { forOwner: true, callId: `c-${tag}-key` })).toMatchObject({ allowed: true });
+        // Switched off for this Brick, it hides nothing from this Brick (it still shows on the Apps page, which is about the person)
+        await prisma.botMcpServer.update({ where: { id: ready }, data: { enabled: false } });
+        expect([...(await brickApps(saraBrick))].sort()).toEqual(['exa', 'tavily']);
+      });
+
+      it('is not one when it signs in on Universe’s account, needs no sign-in, recorded no kind, or never finished connecting', async () => {
+        for (const [why, kind, confirmed] of [['signIn', 'signIn', true], ['none', 'none', true], ['setup', 'setup', true], ['no kind', null, true], ['not connected', 'key', false]] as const) {
+          await prisma.appConnection.deleteMany({ where: { ownerId: sara } });
+          await readyMade('exa', 'Exa', kind, confirmed);
+          expect({ why, instant: [...(await brickApps(saraBrick))].sort(), person: [...(await personOwnResearch(sara))] }).toEqual({ why, instant: ['exa', 'tavily'], person: [] });
+        }
+      });
+
+      it('never hides an App of the table that is not the same one, and never one whose key stopped working', async () => {
+        const gmail = await readyMade('gmail', 'Gmail', 'key');
+        expect(gmail).toBeTruthy();
+        expect([...(await brickApps(saraBrick))].sort()).toEqual(['exa', 'tavily']);
+        await readyMade('tavily', 'Tavily', 'key');
+        expect([...(await brickApps(saraBrick))]).toEqual(['exa']);
+        await prisma.appConnection.updateMany({ where: { ownerId: sara, providerToolkit: 'tavily' }, data: { signInLostAt: new Date(), signInLostStatus: 401 } });
+        expect([...(await brickApps(saraBrick))].sort()).toEqual(['exa', 'tavily']);
+        expect([...(await personOwnResearch(sara))]).toEqual([]);
+      });
     });
   });
 });

@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { readOverrides, type AppOverride } from '@/lib/app-adapter/settings';
 import { GROUPS } from '@/lib/provider-apps/groups';
+import { SEARCH_APP_KEYS, isSearchAppKey } from '@/lib/search-apps';
 import { closeNames, likeEscape, queryWords } from '@/lib/provider-apps/search';
 import { effectiveConnect, type Connect } from '@/lib/provider-apps/values';
 import { ensureProviderApps, forgetAfterRefresh } from '@/lib/provider-apps/refresh';
@@ -47,6 +48,10 @@ interface Row {
 
 export const logoPath = (key: string): string => `/api/me/apps/logo/${encodeURIComponent(key)}`;
 
+/** The Apps of a group: by the groups kept on the App, and for Search also by name (the list of lib/search-apps.ts, for Apps read before it existed). */
+const inGroup = (group: string): Prisma.Sql =>
+  group === 'search' ? Prisma.sql`(${group} = ANY(p."groups") OR p."name_key" = ANY(${[...SEARCH_APP_KEYS]}::text[]) OR p."slug_key" = ANY(${[...SEARCH_APP_KEYS]}::text[]))` : Prisma.sql`${group} = ANY(p."groups")`;
+
 const disabledKeys = (overrides: Map<string, AppOverride>): string[] => [...overrides].filter(([, override]) => override.enabled === false).map(([key]) => key);
 
 /** What the card of an App shows, with what a super admin changed (the name, a sign-in setup of their own) laid over it. */
@@ -56,7 +61,8 @@ function present(row: Row, overrides: Map<string, AppOverride>, mine: { connecti
     key: row.key,
     name: override?.name ?? row.name,
     blurb: row.blurb,
-    groups: row.groups,
+    // The Search Apps list is by name too, so it never waits for the provider's list to be read again (see inGroup)
+    groups: (isSearchAppKey(row.key) || isSearchAppKey(row.name)) && !row.groups.includes('search') ? [...row.groups, 'search'] : row.groups,
     connect: effectiveConnect(row.connect, !!override?.authConfigId),
     logo: row.logo_url ? logoPath(row.key) : null,
     actions: row.actions_count,
@@ -133,7 +139,7 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
   const { phrase, tokens } = queryWords(query.q);
   const base: Prisma.Sql[] = [Prisma.sql`p."duplicate_of" IS NULL`];
   if (off.length > 0) base.push(Prisma.sql`p."key" <> ALL(${off}::text[])`);
-  if (query.group) base.push(Prisma.sql`${query.group} = ANY(p."groups")`);
+  if (query.group) base.push(inGroup(query.group));
   if (query.skipSetup) {
     const withSetup = [...overrides].filter(([, override]) => override.authConfigId).map(([key]) => key);
     base.push(Prisma.sql`(p."connect" <> 'setup' OR p."key" = ANY(${withSetup}::text[]))`);
@@ -169,7 +175,7 @@ async function searchRows(query: { q: string; group?: string; offset: number; li
   // Nothing holds it (on any page: the page is empty and the matches are none): a typo is forgiven, nearest name first, and the pages are of
   // that same list. Only Apps that can be shown are weighed, so ones turned off or in another group never take the places of those that can.
   if (found.total === 0) {
-    const shown = (await allNames()).filter((app) => !off.includes(app.key) && (!query.group || app.groups.includes(query.group)));
+    const shown = (await allNames()).filter((app) => !off.includes(app.key) && (!query.group || app.groups.includes(query.group) || (query.group === 'search' && (isSearchAppKey(app.key) || isSearchAppKey(app.nameKey)))));
     const close = closeNames(phrase, shown, CLOSE_MAX);
     if (close.length > 0) return run([Prisma.sql`p."key" = ANY(${close}::text[])`], Prisma.sql`array_position(${close}::text[], p."key")`, popularity);
   }
@@ -191,8 +197,10 @@ export async function directoryGroups(ownerId: string): Promise<{ total: number;
   const overrides = await readOverrides();
   const off = disabledKeys(overrides);
   const shown = off.length > 0 ? Prisma.sql`"duplicate_of" IS NULL AND "key" <> ALL(${off}::text[])` : Prisma.sql`"duplicate_of" IS NULL`;
-  const [counts, totals, popularRows] = await Promise.all([
+  const [counts, byName, totals, popularRows] = await Promise.all([
     prisma.$queryRaw<{ g: string; n: bigint }[]>(Prisma.sql`SELECT g, COUNT(*) AS n FROM "provider_apps", unnest("groups") AS g WHERE ${shown} GROUP BY g`),
+    // The Search Apps read before the group existed: counted by name, as inGroup finds them
+    prisma.$queryRaw<{ n: bigint }[]>(Prisma.sql`SELECT COUNT(*) AS n FROM "provider_apps" p WHERE ${shown} AND NOT ('search' = ANY(p."groups")) AND (p."name_key" = ANY(${[...SEARCH_APP_KEYS]}::text[]) OR p."slug_key" = ANY(${[...SEARCH_APP_KEYS]}::text[]))`),
     prisma.$queryRaw<{ n: bigint }[]>(Prisma.sql`SELECT COUNT(*) AS n FROM "provider_apps" WHERE ${shown}`),
     prisma.$queryRaw<Row[]>(Prisma.sql`
       SELECT p."key", p."name", p."blurb", p."groups", p."connect", p."logo_url", p."actions_count", ${used} AS used
@@ -200,6 +208,7 @@ export async function directoryGroups(ownerId: string): Promise<{ total: number;
       ORDER BY ${used} DESC, p."provider_order" ASC, p."key" ASC LIMIT ${POPULAR_MAX}`),
   ]);
   const byGroup = new Map(counts.map((row) => [row.g, Number(row.n)]));
+  if (Number(byName[0]?.n ?? 0) > 0) byGroup.set('search', (byGroup.get('search') ?? 0) + Number(byName[0].n));
   const mine = await mineFor(ownerId, popularRows.map((row) => row.key));
   return {
     total: Number(totals[0]?.n ?? 0),
