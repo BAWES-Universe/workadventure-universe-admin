@@ -65,11 +65,11 @@ jest.mock('@/lib/voice-note-hearing', () => {
       if (run) await run();
       return actual.universeAiHearing(adapters);
     },
-    botHearing: async (id: string, adapters: Set<string>) => {
+    botHearing: async (id: string, adapters: Set<string>, options?: { noStandIn?: boolean }) => {
       if (hearingDown.delete(id)) throw new Error('database away');
       if (atEveryHearing) await atEveryHearing();
       const key = ownerKeyBots.get(id);
-      if (!key) return actual.botHearing(id, adapters);
+      if (!key) return actual.botHearing(id, adapters, options);
       const row = await jest.requireActual('@/lib/db').prisma.voiceProvider.findUniqueOrThrow({ where: { id: key } });
       return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: { id: row.id, adapter: row.adapter, name: row.name, endpoint: null, region: null, apiKeyEncrypted: 'x' }, model: 'stt', language: null };
     },
@@ -84,6 +84,7 @@ import { prisma } from '@/lib/db';
 import { saveVoiceLimits } from '@/lib/voice-limits';
 import { saveMeterSettings } from '@/lib/meter';
 import { leaseVoiceNoteStage, recordVoiceNote, reserveVoiceNote, sweepStaleReservations, type Reservation } from '@/lib/voice-note-turns';
+import { saveServerLimits } from '@/lib/bot-limits';
 import { checkVoiceAllowance, releaseVoiceReply } from '@/lib/voice-allowance';
 import { lockSpeech, speechReserved, SPEECH_LOCK } from '@/lib/speech-reserved';
 import { POST as trackUsage } from '@/app/api/bots/ai-usage/route';
@@ -189,6 +190,42 @@ run('voice notes for every bot, in a real database', () => {
   });
 
   describe('reserving', () => {
+    it('keeps a device turn’s words only until it is answered, a chat note’s beside its answer', async () => {
+      const answeredWords = async (changes: Record<string, unknown>) => {
+        const clientTurnId = (changes.clientTurnId as string | undefined) ?? turnId();
+        const ask = { clientTurnId, contentHash: randomUUID(), ...changes };
+        const user = `kept-${randomUUID()}`;
+        const turn = turnOf(await reserve(user, ask));
+        const hearing = await leaseVoiceNoteStage(turn.id, { stage: 'hearing', adapters: ADAPTERS });
+        if (!hearing.granted) throw new Error('not heard');
+        await recordVoiceNote(turn.id, { event: 'heard', generation: hearing.generation, transcript: 'what was said' });
+        const answering = await leaseVoiceNoteStage(turn.id, { stage: 'answer', adapters: ADAPTERS });
+        if (!answering.granted) throw new Error('not answered');
+        expect(answering.transcript).toBe('what was said');
+        await recordVoiceNote(turn.id, { event: 'answered', generation: answering.generation, answer: 'the answer' });
+        const again = await reserve(user, ask);
+        return again.ok && 'answer' in again ? again.answer : null;
+      };
+      expect(await answeredWords({})).toEqual({ transcript: 'what was said', answer: 'the answer' });
+      expect(await answeredWords({ deviceId: 'device-1', clientTurnId: `dev:device-1:seat:${randomUUID()}` })).toEqual({ transcript: '', answer: 'the answer' });
+    });
+
+    it('a device turn is not handed to Universe AI when the owner’s choice changes before it is heard', async () => {
+      const spoken = await newBot('Device listener');
+      const user = `strict-${randomUUID()}`;
+      const device = turnOf(await reserveFor(spoken, user, { deviceId: 'device-2', clientTurnId: `dev:device-2:seat:${randomUUID()}` }));
+      const note = turnOf(await reserveFor(spoken, user));
+      expect([device.payer, note.payer]).toEqual(['universe-ai', 'universe-ai']);
+      // Now the Brick names a listening key that is gone
+      const profile = { recognition: { providerId: `gone-${tag}`, model: 'stt-rt-v3' }, speech: { providerId: `gone-${tag}`, model: 'v4', voiceId: 'nora' }, expression: 'natural', language: { mode: 'follow' } };
+      await prisma.botVoiceRevision.create({ data: { botId: spoken, number: 1, profile } });
+      await prisma.bot.update({ where: { id: spoken }, data: { voiceRevision: 1 } });
+
+      expect(await leaseVoiceNoteStage(device.id, { stage: 'hearing', adapters: ADAPTERS })).toEqual({ granted: false, reason: 'no-hearing' });
+      // A chat note is still heard by Universe AI in its place, as before
+      expect(await leaseVoiceNoteStage(note.id, { stage: 'hearing', adapters: ADAPTERS })).toMatchObject({ granted: true });
+    });
+
     it('counts a person\'s Universe AI note minutes and the bot\'s day, and says when it carries on', async () => {
       const sara = `sara-${randomUUID()}`;
       for (let n = 0; n < 3; n += 1) expect(await reserve(sara)).toMatchObject({ ok: true, replay: false, turn: { state: 'reserved', payer: 'universe-ai', seconds: 60 } });
@@ -214,12 +251,17 @@ run('voice notes for every bot, in a real database', () => {
         const first = await reserve(`sam-${randomUUID()}`);
         expect(first).toMatchObject({ ok: true });
         await speech(randomUUID(), 60, null);
+        const turnedAway = async (reason: string) => Number((await prisma.limitStop.aggregate({ where: { product: 'speech', reason }, _sum: { times: true } }))._sum.times ?? 0);
+        const before = { month: await turnedAway('month'), notSet: await turnedAway('not_set') };
         const held = await reserve(`sam-${randomUUID()}`);
         expect(held).toMatchObject({ ok: false, reason: 'note-minutes', limit: 'universe' });
+        // Kept, so the Limits page can say speech was turned away
+        expect(await turnedAway('month')).toBe(before.month + 1);
         expect(new Date((held as { resetsAt: string }).resetsAt).getTime()).toBe(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 1));
         // Empty stops it, 0 pauses it
         await saveMeterSettings({ speechCeilingSeconds: null }, makerId);
         expect(await reserve(`sam-${randomUUID()}`)).toMatchObject({ ok: false, reason: 'note-minutes' });
+        expect(await turnedAway('not_set')).toBe(before.notSet + 1);
         await saveMeterSettings({ speechCeilingSeconds: 0 }, makerId);
         expect(await reserve(`sam-${randomUUID()}`)).toMatchObject({ ok: false, reason: 'note-minutes' });
       } finally {
@@ -695,6 +737,25 @@ run('voice notes for every bot, in a real database', () => {
       expect(await reserveFor(capped, person, { source: 'own-key', seconds: 10 })).toMatchObject({ ok: true });
       await prisma.botsAiUsage.create({ data: { botId: capped, providerId: 'universe-ai', talkedUserId: person, talkedGuest: true } });
       expect(await reserveFor(capped, person, { source: 'own-key', seconds: 10 })).toMatchObject({ ok: false, reason: 'reply-limit', allowance: { allowed: false, limit: 'bot' } });
+    });
+
+    it('notes that a signed-in person ran out of replies when their note is refused for it, under the lock too', async () => {
+      const before = await prisma.appSetting.findUnique({ where: { key: 'bot-limits' }, select: { value: true } });
+      await prisma.botsAiProvider.upsert({ where: { providerId: 'universe-ai' }, create: { providerId: 'universe-ai', name: 'Universe AI', type: 'universe-ai', enabled: true }, update: {} });
+      const signed = await prisma.user.create({ data: { uuid: `out-${randomUUID()}`, email: `out-${randomUUID()}@example.test`, name: 'Out' } });
+      people.push(signed.id);
+      const stops = () => prisma.limitStop.count({ where: { product: 'replies', personId: signed.id, reason: 'person' } });
+      await saveServerLimits({ fairUsage: { signedIn: 1 } }, makerId);
+      try {
+        const bot = await newBot('Out of replies');
+        const results = await Promise.all([reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 }), reserveFor(bot, signed.uuid, { isGuest: false, source: 'universe-ai', seconds: 10 })]);
+        expect(results.filter((result) => result.ok)).toHaveLength(1);
+        expect(results.find((result) => !result.ok)).toMatchObject({ reason: 'reply-limit', allowance: { limit: 'universe-ai' } });
+        expect(await stops()).toBe(1);
+      } finally {
+        if (before) await prisma.appSetting.update({ where: { key: 'bot-limits' }, data: { value: before.value as never } });
+        else await prisma.appSetting.deleteMany({ where: { key: 'bot-limits' } });
+      }
     });
 
     it('takes the last reply under the reservation lock: two notes at the same instant never both get it', async () => {

@@ -11,6 +11,8 @@ const mockDb = {
 };
 jest.mock('@/lib/db', () => ({ get prisma() { return mockDb; } }));
 jest.mock('@/lib/bot-limits', () => ({ getUniverseAiReplyLimits: async () => ({ signedIn: 60, windowHours: 5 }) }));
+jest.mock('@/lib/limit-extras', () => ({ readExtraFor: async () => 0 }));
+jest.mock('@/lib/connected-app-receipts', () => ({ connectedAppReceipts: async () => [] }));
 jest.mock('@/lib/credit-replies', () => ({ repliesPerWindowFor: async () => 60 }));
 jest.mock('@/lib/meter', () => ({ getMeterSettingsStrict: async () => ({ memberAllowanceMicros: 2_000_000 }) }));
 jest.mock('@/lib/meter-allowance', () => ({

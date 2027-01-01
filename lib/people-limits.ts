@@ -3,7 +3,7 @@ import { prisma } from '@/lib/db';
 import { NOT_SYSTEM_USER, NOT_SYSTEM_USER_SQL } from '@/lib/system-user';
 import { FAIR_USAGE_WINDOW_HOURS } from '@/lib/bot-limit-values';
 import { getServerLimitsOrThrow } from '@/lib/bot-limits';
-import { goalsRoom } from '@/lib/brick-items';
+import { countedDayRuns, goalsStanding } from '@/lib/brick-items';
 import { currentRules, personFacts } from '@/lib/credit-store';
 import { baseRank, pickBase, reaches, type CategoryId, type RuleFacts } from '@/lib/credit-values';
 import { moneyLine } from '@/lib/credit-usage';
@@ -14,7 +14,6 @@ import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
 export type PeopleTab = 'waiting' | 'requests' | 'exceptions' | 'everyone';
 // Same page size as app/api/admin/users/route.ts. Never truncate the set of people before filtering.
 const PAGE_SIZE = 50;
-const day = 24 * 60 * 60 * 1000;
 
 // Resolve the same audiences as reaches(), server-side, without scanning the whole user table in the client.
 function target(rule: RuleFacts): Prisma.Sql {
@@ -40,6 +39,9 @@ export async function peopleList(tab: PeopleTab, search: string, offset: number,
     const targets = (await currentRules(prisma, { now })).filter((r) => r.programKind === 'exception').map(target);
     targets.push(Prisma.sql`EXISTS (
       SELECT FROM meter_grants g WHERE g.person_id = u.id AND g.cancelled_at IS NULL AND g.starts_at <= ${now} AND g.ends_at > ${now}
+    )`);
+    targets.push(Prisma.sql`EXISTS (
+      SELECT FROM limit_extras e WHERE e.person_id = u.id AND e.ended_at IS NULL AND e.starts_at <= ${now} AND e.ends_at > ${now}
     )`);
     scope = Prisma.join(targets, ') OR (', '(', ')');
   }
@@ -73,24 +75,16 @@ async function inspectPerson(id: string, now: Date, tx: Prisma.TransactionClient
   const replyRule = ruleFor('universe_ai');
   const replies = !replyRule ? signedIn : replyRule.schedule === 'none' ? 0 : replyRule.amount;
   const chat = await chatBar(id, now, extra, { tx, limits: settings, perWindow: replies });
-  const gate = await goalsRoom(id, now, tx, settings);
+  const gate = await goalsStanding(id, now, tx, settings);
   const window = await tx.replyWindow.findUnique({ where: { key: `ua:person:${id}` }, select: { startedAt: true } });
   const live = window && window.startedAt.getTime() + settings.windowHours * 3_600_000 > now.getTime();
   const calls = live ? await tx.botsAiUsage.groupBy({
-    by: ['botId', 'channel', 'brickRunId'],
+    by: ['botId', 'channel'],
     where: { talkedPersonId: id, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.startedAt } },
     _count: { _all: true },
   }) : [];
-  // Explain reservations separately, using the same snapshot as goalsRoom. An errored call does not release a place.
-  // Eligibility itself comes from goalsRoom, never from this display calculation.
-  const claims = live && !extra?.noLimit ? await tx.brickItemRun.findMany({
-    where: { state: 'claimed', leaseUntil: { gt: now }, item: { ownerId: id, kind: { not: 'reminder' }, bot: { aiProviderRef: UNIVERSE_AI_REF } } },
-    select: { id: true },
-  }) : [];
-  const pending = new Set(claims.map((claim) => claim.id));
   const usage = new Map<string, { chat: number; steps: number }>();
   for (const row of calls) {
-    if (row.channel === 'task' && row.brickRunId) pending.delete(row.brickRunId);
     const used = usage.get(row.botId) ?? { chat: 0, steps: 0 };
     used[row.channel === 'task' ? 'steps' : 'chat'] += row._count._all;
     usage.set(row.botId, used);
@@ -113,18 +107,19 @@ async function inspectPerson(id: string, now: Date, tx: Prisma.TransactionClient
     orderBy: { heldSince: 'asc' },
   });
   const requests = await tx.meterRequest.findMany({ where: { personId: id, answeredAt: null }, select: { what: true, createdAt: true } });
-  const runs = await tx.brickItemRun.count({ where: {
-    item: { ownerId: id, kind: { not: 'reminder' } }, universeAi: true, state: { not: 'queued' },
-    NOT: { state: 'dropped', attempts: 0 }, claimedAt: { gt: new Date(now.getTime() - day) },
-  } });
-  const usualWithExtra = signedIn * (extra?.multiplier ?? 1);
+  const runs = await tx.brickItemRun.count({ where: countedDayRuns(id, now) });
+  if (chat.words === 'out' || gate.hold === 'share_full') {
+    const category = chat.words === 'out' ? 'replies' : 'tasks';
+    Object.assign(chat, { canAskForMore: true, asked: requests.some((request) => request.what === category) });
+  }
+  const usualWithExtra = gate.total;
   return {
     id, name: person.name?.trim() || person.email,
     chat, goalsShare, runs, runsPerDay, usualWithExtra,
-    shareSteps: extra?.noLimit ? null : Math.max(1, Math.floor((usualWithExtra * goalsShare) / 100)),
-    heldSteps: pending.size,
+    shareSteps: gate.noLimit ? null : gate.share,
+    heldSteps: gate.noLimit ? 0 : gate.inFlight,
     countedSteps: calls.reduce((n, c) => n + (c.channel === 'task' ? c._count._all : 0), 0),
-    checkAgain: gate.ok ? null : gate.resumesAt.toISOString(),
+    checkAgain: gate.hold && !gate.noUsage && gate.resumesAt ? gate.resumesAt.toISOString() : null,
     sources: { chat: source('universe_ai'), computer: source('computers'), apps: source('instant_apps') },
     waiting: waiting.map((row) => ({ name: row.bot.name, kind: row.kind })),
     requests: requests.map((row) => ({ category: row.what, at: row.createdAt.toISOString() })),

@@ -8,8 +8,12 @@ import { runningExtra, type RunningExtra } from '@/lib/meter-grants';
 import { openRequestFor } from '@/lib/meter-requests';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { nextMonthStart, usageWords, type UsageWords } from '@/lib/meter-values';
+import { connectedAppReceipts, type ConnectedAppReceipt } from '@/lib/connected-app-receipts';
 import { activityFor, type ActivityItem } from '@/lib/task-receipts';
+import { goalUsage, type GoalUsage } from '@/lib/goal-usage';
 import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { readExtraFor } from '@/lib/limit-extras';
+import { sharedBrickUse, type SharedBrickUse } from '@/lib/brick-shared-use';
 import { creditUsage, type CreditEntry, type MoneyLine, type Unavailable } from '@/lib/credit-usage';
 
 /**
@@ -38,6 +42,9 @@ export interface UsageBar {
   extra?: { multiplier: number | null; noLimit: boolean; until: string };
   /** The numbers could not be read. */
   unavailable?: true;
+  /** While all replies or the share for goals is used up, the same request for more replies can be offered. */
+  canAskForMore?: true;
+  asked?: boolean;
 }
 
 export interface ComputerBar {
@@ -72,10 +79,15 @@ export interface MemberUsage {
   extra: { until: string } | null;
   /** One line for each finished task, newest first (paying spec 3, part O4): what it used and who paid. Empty when none, or when it could not be read. */
   activity: ActivityItem[];
+  connectedApps?: ConnectedAppReceipt[];
   /** Instant Apps credit, in dollars. Missing (null) when nobody has been given any: no section. */
   apps?: (MoneyLine & { heldMicros?: number; spentMicros?: number }) | Unavailable | null;
   /** Extra credit someone has now, one amount for everything it covers. */
   credit?: CreditEntry[] | Unavailable;
+  /** Goals and tasks: their share, what waits and why, and this window's runs (universe-ux #71). Says so when it can't be read. */
+  goals?: GoalUsage | Unavailable;
+  /** Their own replies on each Brick a team shares, in the last 30 days. Left out when they are in none, or when it could not be read. */
+  shared?: SharedBrickUse[];
 }
 
 /**
@@ -90,10 +102,11 @@ export async function chatBar(personId: string, now: Date, extra: RunningExtra |
   const endsAt = row ? new Date(row.startedAt.getTime() + limits.windowHours * 3_600_000) : null;
   // What the replies check enforces: Limits' number, or a super admin's exception for this person, times any extra running
   const perWindow = snapshot?.perWindow ?? await repliesPerWindowFor(personId, limits.signedIn, now);
-  const total = perWindow * (extra?.multiplier ?? 1);
+  const total = perWindow * (extra?.multiplier ?? 1) + (await readExtraFor(personId, 'replies', now, db));
   const extraWords = extra ? { multiplier: extra.noLimit ? null : extra.multiplier, noLimit: extra.noLimit, until: extra.endsAt.toISOString() } : undefined;
   if (extra?.noLimit) return { left: 1, words: 'plenty', fullAgainAt: null, extra: extraWords };
-  if (!row || !endsAt || endsAt <= now) return { left: perWindow > 0 ? 1 : 0, words: perWindow > 0 ? 'plenty' : 'out', fullAgainAt: null, replies: { available: total, total, running: false, windowHours: limits.windowHours }, ...(extraWords ? { extra: extraWords } : {}) };
+  // Extra replies count here too: someone whose own number is 0 and was given some has them, and has nothing to ask for
+  if (!row || !endsAt || endsAt <= now) return { left: total > 0 ? 1 : 0, words: total > 0 ? 'plenty' : 'out', fullAgainAt: null, replies: { available: total, total, running: false, windowHours: limits.windowHours }, ...(extraWords ? { extra: extraWords } : {}) };
   // Replies Universe AI paid for, from every Brick and bot: a reply a person's own key paid for is nobody's here
   const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: row.startedAt } } });
   const left = total > 0 ? Math.min(1, Math.max(0, 1 - used / total)) : 0;
@@ -196,6 +209,20 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     console.error('[Usage] Could not read the chat bar:', error instanceof Error ? error.message : 'unknown');
     return { left: 0, words: 'out', fullAgainAt: null, unavailable: true };
   });
+  const goals = await goalUsage(personId, now).catch((error): Unavailable => {
+    console.error('[Usage] Could not read goals and tasks:', error instanceof Error ? error.message : 'unknown');
+    return { unavailable: true };
+  });
+  // Extra replies raise the goals share as well. The waiting card reads the same ask without changing what chat has left.
+  const shareFull = 'state' in goals && goals.state === 'share_full';
+  if (!chat.unavailable && (chat.words === 'out' || shareFull)) {
+    // An ask that could not be looked up is left out, never reported as not made. Asking twice keeps one
+    const open = await openRequestFor(personId, chat.words === 'out' ? 'replies' : 'tasks').catch((error) => {
+      console.error('[Usage] Could not read the open ask:', error instanceof Error ? error.message : 'unknown');
+      return undefined;
+    });
+    Object.assign(chat, { canAskForMore: true, ...(open !== undefined && { asked: open !== null }) });
+  }
   const money = await creditUsage(personId, now);
   let computer: ComputerBar | null = null;
   let storage: MemberUsage['storage'] = null;
@@ -212,9 +239,17 @@ export async function memberUsage(personId: string, now: Date = new Date()): Pro
     storage = null;
   }
   // A receipt that cannot be read leaves the list empty, never the whole page: the bars above are what the person came for
+  const connectedApps = await connectedAppReceipts(personId, now).catch(() => {
+    console.error('[Usage] Could not read connected Apps');
+    return [];
+  });
   const activity = await activityFor(personId).catch((error) => {
     console.error('[Usage] Could not read Activity:', error instanceof Error ? error.message : 'unknown');
     return [];
   });
-  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: appsUsage(money.apps), credit: money.credit, activity };
+  const shared = await sharedBrickUse(personId, now).catch((error) => {
+    console.error('[Usage] Could not read the shared Bricks:', error instanceof Error ? error.message : 'unknown');
+    return [];
+  });
+  return { version: now.getTime(), chat, computer, storage, extra: extra ? { until: extra.endsAt.toISOString() } : null, apps: appsUsage(money.apps), credit: money.credit, activity, goals, ...(connectedApps.length > 0 ? { connectedApps } : {}), ...(shared.length > 0 ? { shared } : {}) };
 }

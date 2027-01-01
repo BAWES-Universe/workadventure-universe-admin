@@ -12,7 +12,7 @@ const copy = {
     goals: 'Goals and tasks', standard: 'Default', personal: 'Personal exception', group: 'Group exception',
     available: 'Available', held: 'Held', spent: 'Spent', total: 'Total', apps: 'Apps', computer: 'Computers',
     noLimit: 'No personal limit', unavailable: 'Unavailable', none: 'No balance shown', tiny: 'Less than a cent',
-    basis: 'The share uses the usual allowance plus extra usage. A reply exception applies to chat and voice only.',
+    basis: 'The share uses this person’s reply allowance, including extra replies.',
     share: 'Goals and tasks share', range: 'Any whole percentage from 1 to 100', per: 'of', replies: 'Universe AI replies',
     perBrick: 'In this window', other: 'Other replies', own: 'Own key now', chat: 'Chat and voice', steps: 'Task steps',
     checked: 'Next allowance check', schedule: 'The schedule still applies.', daily: 'The daily run allowance is full.',
@@ -26,7 +26,7 @@ const copy = {
     goals: 'الأهداف والمهام', standard: 'الحد الافتراضي', personal: 'استثناء فردي', group: 'استثناء للمجموعة',
     available: 'المتاح', held: 'المحجوز', spent: 'المصروف', total: 'الإجمالي', apps: 'التطبيقات', computer: 'الحواسيب',
     noLimit: 'بلا حدّ شخصي', unavailable: 'غير متاح', none: 'لا يظهر رصيد', tiny: 'أقل من سنت',
-    basis: 'تُحسب الحصة من الحد المعتاد مع الاستخدام الإضافي. يسري استثناء الردود على المحادثة والصوت فقط.',
+    basis: 'تُحسب الحصة من رصيد ردود هذا الشخص، بما فيه الردود الإضافية.',
     share: 'حصة الأهداف والمهام', range: 'أي نسبة صحيحة من 1 إلى 100', per: 'من', replies: 'ردود Universe AI',
     perBrick: 'خلال هذه الفترة', other: 'ردود أخرى', own: 'مفتاح خاص حاليًا', chat: 'المحادثة والصوت', steps: 'خطوات المهام',
     checked: 'التحقق التالي من الحصة في', schedule: 'يبقى الجدول كما هو.', daily: 'نفدت حصة التشغيل اليومية.',
@@ -106,7 +106,7 @@ function Directory({ lang, share }: { lang: Language; share: number }) {
   return (
     <div className="grid gap-3 border-t p-3 text-sm sm:p-4">
       <div className="flex flex-wrap items-center gap-x-2">
-        <a href="#goals-share" className="py-1 font-semibold underline underline-offset-4">{t.share} · {share}%</a>
+        <a href="#limit-goalsShare" className="py-1 font-semibold underline underline-offset-4">{t.share} · {share}%</a>
         <span className="text-xs text-muted-foreground">{t.range}</span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -150,7 +150,7 @@ function Breakdown({ row, lang }: { row: PersonLimits; lang: Language }) {
   return (
     <article className="grid min-w-0 gap-3">
       <h3 className="text-xl font-bold" dir="auto">{row.name || t.unnamed}</h3>
-      {row.requests.map((q) => <p key={q.category}>{t.request} · {q.category === 'apps' ? t.apps : t.computer} · {when(q.at)}</p>)}
+      {row.requests.map((q) => <p key={q.category}>{t.request} · {q.category === 'apps' ? t.apps : q.category === 'replies' ? t.replies : q.category === 'tasks' ? t.goals : t.computer} · {when(q.at)}</p>)}
       <section className="grid gap-1 rounded-xl border bg-background p-3">
         <div className="flex flex-wrap items-center justify-between gap-1">
           <strong>{t.goals}</strong>
@@ -165,7 +165,7 @@ function Breakdown({ row, lang }: { row: PersonLimits; lang: Language }) {
             <p className="text-xs">{t.schedule}</p>
           </div>
         )}
-        {row.shareSteps !== null && <p><bdi>{row.goalsShare}% {t.per} {row.usualWithExtra}</bdi> · {t.standard}</p>}
+        {row.shareSteps !== null && <p><bdi>{row.goalsShare}% {t.per} {row.usualWithExtra}</bdi> · {t[row.sources.chat]}</p>}
         <p className="text-xs text-muted-foreground">{t.basis}</p>
       </section>
       <section>

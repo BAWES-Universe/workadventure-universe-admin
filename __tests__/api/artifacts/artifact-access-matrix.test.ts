@@ -19,7 +19,7 @@ import { GET as privateFile } from '@/app/af/[token]/[number]/[name]/route';
 import { checkBotAccess } from '@/lib/bot-access';
 import { loadBotPrivacy } from '@/lib/bot-privacy';
 import { getSessionUser } from '@/lib/auth-session';
-import { forgetPictures, PICTURE_KEY } from '@/lib/artifact-picture';
+import { previewKey } from '@/lib/artifact-picture';
 import { openByLink, resetPruneClock } from '@/lib/artifact-service';
 import { addBot, addUser, db, legacyLink } from '../../helpers/artifacts-db';
 
@@ -406,9 +406,13 @@ describe('the artifact access matrix', () => {
     let service: jest.SpyInstance;
     beforeEach(() => {
       process.env.ARTIFACT_PICTURES_URL = 'http://pictures:3000';
-      // Every picture is taken afresh, so a count of what was drawn is this test's own
-      forgetPictures();
-      for (const key of db.files.keys()) if (PICTURE_KEY.test(key)) db.files.delete(key);
+      // A completed job has stored a different still and clip for every version. No read starts a render.
+      for (const row of db.versions) {
+        const card = previewKey(row.fileKey, 'card');
+        const clip = previewKey(row.fileKey, 'clip');
+        row.pictures = { card, clip };
+        db.files.set(card, Uint8Array.from([row.number]));
+      }
       service = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response(Uint8Array.from([9])));
     });
     afterEach(() => {
@@ -417,27 +421,37 @@ describe('the artifact access matrix', () => {
     });
 
     it.each(ASKERS)('versions 1 and 2: $label', async ({ view, sees }) => {
-      let drawn = 0;
+
       for (const number of [1, 2]) {
         const got = {} as Record<State, string>;
         for (const state of STATES) {
           const answer = await call(picture, { viewer: view }, { id: WORLD[state], number: String(number) });
           got[state] = answer.status !== 200 ? (answer.body.error as string) : answer.body.picture ? 'picture' : 'no picture';
+          if (answer.status === 200) {
+            const row = db.versions.find((v) => v.artifactId === WORLD[state] && v.number === number)!;
+            expect(answer.body.pictures.card).toEqual(answer.body.picture);
+            if (state === 'justYou') {
+              expect(answer.body.picture).toEqual('data:image/webp;base64,' + Buffer.from([number]).toString('base64'));
+              expect(answer.body.pictures.clip).toBeNull();
+            } else {
+              expect(answer.body.picture).toContain(previewKey(row.fileKey, 'card'));
+              expect(answer.body.pictures.clip).toContain(previewKey(row.fileKey, 'clip'));
+            }
+          } else {
+            expect(answer.body).not.toHaveProperty('pictures');
+          }
         }
         const expected = Object.fromEntries(
           STATES.map((state) => {
             const seen = sees[state];
             if (number === 2 && seen === 1) return [state, 'version_not_found'];
-            // "Just you" has none, for its owner too: the picture would sit at an address anyone who had it could open
-            if (typeof seen === 'number') return [state, state === 'justYou' ? 'no picture' : 'picture'];
+            if (typeof seen === 'number') return [state, 'picture'];
             return [state, seen];
           }),
         ) as Record<State, string>;
         expect({ number, got }).toEqual({ number, got: expected });
-        drawn += Object.values(expected).filter((one) => one === 'picture').length;
       }
-      // Nothing is drawn for a version the asker was refused
-      expect(service).toHaveBeenCalledTimes(drawn);
+      expect(service).not.toHaveBeenCalled();
     });
   });
 

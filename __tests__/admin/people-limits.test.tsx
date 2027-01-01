@@ -28,7 +28,7 @@ it('opens Waiting first, reads only the selected person and searches without put
   fireEvent.click(screen.getByRole('button', { name: /People and limits/ }));
   await screen.findByRole('heading', { name: 'Amber' });
   expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ tab: 'waiting', search: '', offset: 0 });
-  expect(screen.getByRole('link').getAttribute('href')).toBe('#goals-share');
+  expect(screen.getByRole('link').getAttribute('href')).toBe('#limit-goalsShare');
   expect(screen.getByText('$0.01')).toBeTruthy();
   expect(screen.getByText('$0.24')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Everyone' }));

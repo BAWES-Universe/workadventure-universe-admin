@@ -112,7 +112,7 @@ const tomorrow = new Date(now.getTime() + 86_400_000);
     expect(after.countedSteps).toBe(before.countedSteps + 1);
   });
 
-  it('uses the same reply exception as Usage while preserving the separate task basis', async () => {
+  it('uses the same reply exception as Usage and applies it to the current task share', async () => {
     const { programId } = await saveException({
       categoryId: 'universe_ai', amount: 5, schedule: 'once', recipients: { kind: 'people', userIds: [id] },
     }, { userId: id, superAdmin: true }, now);
@@ -123,8 +123,29 @@ const tomorrow = new Date(now.getTime() + 86_400_000);
       expect(detail.sources.chat).toBe('personal');
       expect(detail.chat).toEqual((await memberUsage(id)).chat);
       expect(detail.chat.replies.total).toBe(5);
+      expect(detail.usualWithExtra).toBe(5);
       expect(detail.shareSteps).toBe(Math.max(1, Math.floor(detail.usualWithExtra * detail.goalsShare / 100)));
     } finally {
+      await prisma.grantProgram.delete({ where: { id: programId } });
+    }
+  });
+
+  it('shows zero rather than a made-up step and includes explicit replies on both views', async () => {
+    const { programId } = await saveException({
+      categoryId: 'universe_ai', amount: 0, schedule: 'none', recipients: { kind: 'people', userIds: [id] },
+    }, { userId: id, superAdmin: true }, now);
+    try {
+      const none = await (await read({ id })).json();
+      expect(none.shareSteps).toBe(0);
+      expect(none.checkAgain).toBeNull();
+      expect(none.chat).toEqual((await memberUsage(id)).chat);
+      await prisma.limitExtra.create({ data: { grantKey: tag, personId: id, what: 'replies', amount: 10, givenById: id, startsAt: yesterday, endsAt: tomorrow } });
+      const more = await (await read({ id })).json();
+      expect(more.chat).toEqual((await memberUsage(id)).chat);
+      expect(more.usualWithExtra).toBe(10);
+      expect(more.shareSteps).toBe(Math.max(1, Math.floor(10 * more.goalsShare / 100)));
+    } finally {
+      await prisma.limitExtra.deleteMany({ where: { grantKey: tag } });
       await prisma.grantProgram.delete({ where: { id: programId } });
     }
   });
