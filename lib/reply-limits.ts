@@ -22,6 +22,8 @@ import { takesMyKey, answersNow } from '@/lib/brick-own-key';
  * numbers on the Universe AI page (#666), read through getUniverseAiReplyLimits.
  */
 export const BOT_LIMIT_WINDOW_HOURS = 24;
+/** The channel of a usage row made by a page's AI job (item 45). */
+export const PAGE_CHANNEL = 'page';
 
 /** Whether any Brick answers this person on a key of their own now: one they hold, or their choice on a shared one. A key that is down, or has no model left to answer with, answers none. */
 async function answeredOnOwnKey(userId: string): Promise<boolean> {
@@ -205,7 +207,8 @@ export async function checkReplyAllowance(
       key: `bot:${bot.id}:${personKey}`,
       hours: BOT_LIMIT_WINDOW_HOURS,
       limit: bot.dailyReplyCap,
-      where: (since) => ({ ...personRows, botId: bot.id, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
+      // Not the uses of a page's AI job: visitors made those, and they must not lock the maker out of their own Brick
+      where: (since) => ({ ...personRows, botId: bot.id, error: false, greeting: false, imageRead: false, timestamp: { gte: since }, OR: [{ channel: null }, { channel: { not: PAGE_CHANNEL } }] }),
       pending: { personKey, botId: bot.id, notOwnKey: false },
     });
   }
@@ -230,4 +233,45 @@ export async function checkReplyAllowance(
   // A caller that counts again under its own lock (`collect`) closes the ask itself, once the reply is really theirs
   if (!collect && source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
   return { allowed: true };
+}
+
+/** A signed-in person's Universe AI window as the limits say it now; `limit` is Infinity while a super admin's extra usage lifts it. */
+export interface UniverseAiAllowance {
+  limit: number;
+  hours: number;
+}
+
+/**
+ * Reads the settings, grants and exceptions through the shared client, so a caller with a transaction reads this BEFORE opening it:
+ * asking the pool for another connection while holding one is how a burst of callers uses up the pool.
+ */
+export async function universeAiAllowance(personId: string, now: Date = new Date()): Promise<UniverseAiAllowance> {
+  const limits = await getUniverseAiReplyLimits();
+  const extra = await runningExtra(personId, now);
+  if (extra?.noLimit) return { limit: Number.POSITIVE_INFINITY, hours: limits.windowHours };
+  return { limit: (await repliesPerWindowFor(personId, limits.signedIn, now)) * (extra?.multiplier ?? 1), hours: limits.windowHours };
+}
+
+const universeRepliesOf = (personId: string, since: Date): Prisma.BotsAiUsageWhereInput => ({ talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } });
+
+/**
+ * How many more replies a signed-in person has on Universe AI in their running window, starting a window when none runs. For a use that
+ * is not a chat reply but counts as one (a page's AI job, item 45): a bot's own cap per person never applies to it. Uses only `db`.
+ */
+export async function universeAiRoom(personId: string, allowance: UniverseAiAllowance, now: Date = new Date(), db: Pick<typeof prisma, '$queryRaw' | 'botsAiUsage'> = prisma): Promise<number> {
+  const since = await windowStart(`ua:person:${personId}`, allowance.hours, now, db);
+  if (allowance.limit === Number.POSITIVE_INFINITY) return allowance.limit;
+  const used = await db.botsAiUsage.count({ where: universeRepliesOf(personId, since) });
+  return Math.max(0, allowance.limit - used);
+}
+
+/** The same figure for showing it: starts no window. `resetsAt` is when the running window ends, null when none runs. */
+export async function universeAiLeft(personId: string, now: Date = new Date()): Promise<{ left: number; resetsAt: Date | null }> {
+  const allowance = await universeAiAllowance(personId, now);
+  const window = await prisma.replyWindow.findUnique({ where: { key: `ua:person:${personId}` }, select: { startedAt: true } });
+  const resetsAt = window ? new Date(window.startedAt.getTime() + allowance.hours * HOUR) : null;
+  if (!window || !resetsAt || resetsAt <= now) return { left: allowance.limit, resetsAt: null };
+  if (allowance.limit === Number.POSITIVE_INFINITY) return { left: allowance.limit, resetsAt };
+  const used = await prisma.botsAiUsage.count({ where: universeRepliesOf(personId, window.startedAt) });
+  return { left: Math.max(0, allowance.limit - used), resetsAt };
 }

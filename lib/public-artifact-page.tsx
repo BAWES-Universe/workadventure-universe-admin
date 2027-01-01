@@ -6,6 +6,7 @@ import { measurePublicPage } from '@/lib/artifact-analytics/public';
 import { artifactCredit } from '@/lib/artifact-labels';
 import { ArtifactError } from '@/lib/artifacts';
 import { openByLink, type PublicView } from '@/lib/artifact-service';
+import { hasPageAi } from '@/lib/page-ai';
 import { configuredOrigin, getPlayOrigin } from '@/lib/origin-policy';
 
 const PRIVATE: Pick<Metadata, 'robots' | 'referrer'> = { robots: { index: false, follow: false }, referrer: 'no-referrer' };
@@ -61,5 +62,5 @@ export async function publicArtifactElement(id: string, version?: string) {
   const opening = await measurePublicPage(id, typeof found === 'object' ? found.version : found);
   if (found === 'gone') return <LinkNotAvailable universeUrl={universeUrl} />;
   if (found === 'broken') return <LinkNotAvailable universeUrl={universeUrl} tryAgain />;
-  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} />;
+  return <PublicArtifact view={found} universeUrl={universeUrl} artifactId={id} opening={opening} ai={await hasPageAi(id)} />;
 }

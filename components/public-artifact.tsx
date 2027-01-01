@@ -5,6 +5,7 @@ import { ArtifactPageFrame } from '@/components/artifact-frame';
 import type { PublicView } from '@/lib/artifact-service';
 import { PublicArtifactRender, type PublicOpening } from '@/components/public-artifact-render';
 import { PagePaymentsBridge } from '@/components/page-payments-bridge';
+import { PageAiBridge } from '@/components/page-ai-bridge';
 import { DocumentFrame } from '@/components/document-frame';
 import { Emblem } from '@/components/emblem';
 import { SharedPageButton } from '@/components/shared-page-button';
@@ -79,14 +80,15 @@ export function ArtifactBox({ view, mine = false, again }: { view: PublicView; m
  * What anyone with the link sees (Orbit #711): just the artifact, filling the window, with one small button floating in the
  * bottom right corner (`SharedPageButton`), whose card says who it is by. The title and version header stays in the game's window.
  */
-export function PublicArtifact({ view, universeUrl, artifactId, opening }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening }) {
+export function PublicArtifact({ view, universeUrl, artifactId, opening, ai = false }: { view: PublicView; universeUrl: string; artifactId?: string; opening?: PublicOpening; ai?: boolean }) {
   return (
-    <main data-shared-page className="fixed inset-0 bg-[#0A0814] print:relative print:inset-auto" data-testid="publicArtifact">
+    <main data-shared-page className={`fixed inset-0 bg-[#0A0814] print:relative print:inset-auto ${ai ? 'flex flex-col print:block' : ''}`} data-testid="publicArtifact">
       {/* In the page before the frame is, see the script's own note */}
       {view.content === null && view.url ? <script dangerouslySetInnerHTML={{ __html: sharedPageLeftScript(view.url) }} /> : null}
-      <ArtifactFrame view={view} className="block size-full border-0" />
+      <ArtifactFrame view={view} className={`block size-full border-0 ${ai ? 'min-h-0 flex-1' : ''}`} />
       {artifactId && opening ? <PublicArtifactRender artifactId={artifactId} opening={opening} markdown={view.content !== null} /> : null}
       {artifactId && view.url !== null ? <PagePaymentsBridge artifactId={artifactId} version={view.version} /> : null}
+      {ai && artifactId && view.url !== null ? <PageAiBridge artifactId={artifactId} /> : null}
       {/* Never on paper: the pills sit over the page only on screen */}
       <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] right-[max(0.75rem,env(safe-area-inset-right))] z-10 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center justify-end gap-2 print:hidden">
         {view.content !== null ? <DownloadPill title={view.title} markdown={view.content} hasTables={hasTable(view.content)} /> : null}

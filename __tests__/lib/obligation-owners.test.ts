@@ -44,7 +44,7 @@ const OWNERS: Array<[string, string, string[], string]> = [
   ['botFileRemoval', 'bot_file_removal_queue', ['lib/brick-files.ts'], 'a saved file still to delete from the bucket (a unique key per file)'],
   ['botFileRemovalEarlier', 'bot_file_removals', ['lib/brick-files.ts'], 'the same, listed by the release before the queue: read and finished, never added to'],
   ['voiceNoteCleanup', 'voice_note_cleanups', ['lib/voice-note-cleanups.ts'], 'a voice note’s files still to delete at the provider (a lease per row)'],
-  ['botsAiUsage', 'bots_ai_usage', ['app/api/bots/ai-usage/route.ts'], 'a usage report (one id per report, written once)'],
+  ['botsAiUsage', 'bots_ai_usage', ['app/api/bots/ai-usage/route.ts', 'lib/page-ai/index.ts'], 'a usage report (one id per report, written once; a page’s use is its own row, reserved under the pool lock and only ever marked failed by the request that made it)'],
   ['computerEffect', 'computer_effects', ['lib/computer.ts'], 'an effect a computer job planned outside (planned before it is sent, never repeated)'],
   ['meterGrant', 'meter_grants', ['lib/meter-grants.ts'], 'extra usage granted to someone (a unique key per grant)'],
   ['appUse', 'app_uses', ['lib/app-uses.ts'], 'an App use counted against a connection (a lock per connection and universe)'],
