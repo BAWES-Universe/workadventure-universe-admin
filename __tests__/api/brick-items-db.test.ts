@@ -1880,6 +1880,35 @@ run('goals and tasks, in a real database', () => {
       expect(await markHeldTold(watch.id, second.waitId, '$second', second.delivery)).toEqual({ ok: true, told: true });
     });
 
+    it('changes a daily hold to no usage and back without starting a run or keeping a stale time', async () => {
+      const owner = await person('gsdayturn');
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, owner.id);
+      try {
+        const watch = await set(owner, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+        const other = await set(owner, { kind: 'watch', words: 'Other', condition: 'It drops', cadence: { type: 'every', minutes: 600 } });
+        await prisma.brickItemRun.create({ data: { itemId: other.id, dueAt: at(MIN), claimedAt: at(HOUR), leaseUntil: at(2 * HOUR), revision: 1, state: 'done' } });
+        const poll = async (minutes: number) => {
+          const work = await claimWork(at(HOUR + minutes * MIN), 1000);
+          expect(mineIn(work, watch.id)).toEqual([]);
+          return work.held.find(one => one.itemId === watch.id)!;
+        };
+        const daily = await poll(2);
+        expect(daily.resumesAt).toBe(at(25 * HOUR).toISOString());
+        await markHeldTold(watch.id, daily.waitId);
+        await ownNumber(owner, null);
+        const none = await poll(5);
+        expect(none).toMatchObject({ noUsage: true, waitId: at(HOUR + 5 * MIN).toISOString() });
+        await markHeldTold(watch.id, none.waitId);
+        await recordGrant({ personId: owner.id, settlement: 'gift', startsAt: at(0), endsAt: at(4 * HOUR), givenById: owner.id, grantKey: randomUUID(), noLimit: true });
+        const again = await poll(10);
+        expect(again).toMatchObject({ resumesAt: daily.resumesAt, waitId: at(HOUR + 10 * MIN).toISOString(), facts: { reason: 'day_full' } });
+        expect(again.noUsage).toBeUndefined();
+        expect(await runsOf(watch.id)).toHaveLength(0);
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, owner.id);
+      }
+    });
+
     it('a wait that turns from used up to none is a new one, said again without a time', async () => {
       const gsturn = await person('gsturn');
       const watch = await set(gsturn, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
@@ -2321,6 +2350,61 @@ run('goals and tasks, in a real database', () => {
       // When extra usage has ended the usual room applies again, with the work waiting
       const later = await set(gsext, { kind: 'watch', words: 'Oil', condition: 'It falls', cadence: { type: 'every', minutes: 60 } });
       expect(mineIn(await claimWork(at(4 * HOUR + 2 * MIN)), later.id)).toEqual([]);
+    });
+
+    it('keeps the original account through a second hold while another account is down', async () => {
+      const who = await person('reheld-account');
+      await ownNumber(who, null);
+      await ownKey(who, { downSince: NOW });
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
+      const first = at(HOUR + MIN);
+      await claimWork(first);
+      const other = `key2-${who.id}`;
+      await ownKey(who, { downSince: NOW }, other);
+      await wakeWaitingItems(who.id, at(HOUR + 2 * MIN));
+      await claimWork(at(HOUR + 2 * MIN));
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: first, heldGoOnRef: `key-${who.id}` });
+      await prisma.botsAiProvider.update({ where: { providerId: other }, data: { downSince: null } });
+      expect(mineIn(await claimWork(at(HOUR + 3 * MIN)), watch.id)).toEqual([]);
+      expect(await changeItem(who.brickId, watch.id, { action: 'run', userId: who.uuid, key: randomUUID(), onKey: other }, at(HOUR + 4 * MIN))).toMatchObject({ ok: true });
+      expect(mineIn(await claimWork(at(HOUR + 5 * MIN)), watch.id)).toHaveLength(1);
+    });
+
+    it('reports runs over a lowered limit and waits for the first check hours after enough runs expire', async () => {
+      const who = await person('lowered-day');
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:05' } });
+      const other = await set(who, { kind: 'watch', words: 'Other', condition: 'It drops', cadence: { type: 'every', minutes: 600 } });
+      await prisma.brickItemRun.createMany({ data: [-5, -2].map((h) => ({
+        itemId: other.id, dueAt: at(h * HOUR), claimedAt: at(h * HOUR), leaseUntil: at((h + 1) * HOUR), revision: 1, state: 'done', attempts: 1, universeAi: true,
+      })) });
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, who.id);
+      try {
+        const first = await claimWork(at(HOUR + MIN), 1000);
+        // Both runs must expire. The last expires at 07:00 in Kuwait, before the 08:00 opening.
+        const resumesAt = at(23 * HOUR);
+        expect(first.held.find((one) => one.itemId === watch.id)).toMatchObject({
+          resumesAt: resumesAt.toISOString(), facts: { reason: 'day_full', used: 2, share: 1, eligibleAt: resumesAt.toISOString() },
+        });
+        expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ nextDueAt: resumesAt, heldToldUntil: resumesAt });
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, who.id);
+      }
+    });
+
+    it('also respects check hours when another claim takes the last run in the same poll', async () => {
+      const who = await person('same-poll-day');
+      const first = await set(who, { kind: 'watch', words: 'Other', condition: 'It drops', cadence: { type: 'every', minutes: 30 } });
+      const watch = await set(who, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60, from: '08:00', to: '10:01' } });
+      await saveServerLimits({ bricks: { runsPerDay: 1 } }, who.id);
+      try {
+        // The 10:00 occurrence is still within the two-minute grace period. The slot frees tomorrow at 10:02.
+        const work = await claimWork(at(HOUR + 2 * MIN), 1000);
+        expect(mineIn(work, first.id)).toHaveLength(1);
+        const resumesAt = at(47 * HOUR).toISOString();
+        expect(work.held.find((one) => one.itemId === watch.id)).toMatchObject({ resumesAt, facts: { reason: 'day_full', eligibleAt: resumesAt } });
+      } finally {
+        await saveServerLimits({ bricks: { runsPerDay: 24 } }, who.id);
+      }
     });
 
     it('never holds a Brick that runs on its owner’s own key, and never counts a run against the Universe AI bar for it', async () => {
