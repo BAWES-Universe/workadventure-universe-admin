@@ -85,7 +85,7 @@ describe('a real call', () => {
   it('that worked is kept, not reported as a reconnect', async () => {
     worked.mockResolvedValue({ changed: false });
     expect((await call({ state: 'ok', used: true }, 'bot-server-token')).status).toBe(200);
-    expect(worked).toHaveBeenCalledWith('bot-1', 'srv-1', undefined, undefined);
+    expect(worked).toHaveBeenCalledWith('bot-1', 'srv-1', undefined, undefined, false, undefined);
     expect(report).not.toHaveBeenCalled();
   });
 });
@@ -144,6 +144,21 @@ describe('which key it was', () => {
     await call({ state: 'ok', used: true, credential: credentialStamp(row) }, 'bot-server-token');
     await call({ state: 'ok', used: true }, 'bot-server-token');
     expect(worked).toHaveBeenCalledTimes(2);
+  });
+
+  it('carries the checked credential into untimed success and failure writes', async () => {
+    find.mockResolvedValue(row);
+    report.mockResolvedValue({ changed: false });
+    worked.mockResolvedValue({ changed: false });
+    const credential = credentialStamp(row);
+    await call({ state: 'ok', used: true, credential }, 'bot-server-token');
+    await call({ state: 'expired', credential }, 'bot-server-token');
+    const match = expect.objectContaining({
+      connectionId: null,
+      server: expect.objectContaining({ authConfig: row.authConfig, serverUrl: row.serverUrl }),
+    });
+    expect(worked).toHaveBeenCalledWith('bot-1', 'srv-1', undefined, undefined, false, match);
+    expect(report).toHaveBeenCalledWith('bot-1', 'srv-1', expect.objectContaining({ state: 'expired', match }));
   });
 
   it('names the address too, so what was met at the old one is not taken for the new one', () => {

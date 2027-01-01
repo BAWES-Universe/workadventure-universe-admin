@@ -7,6 +7,7 @@ import { canManageBotMcpServers } from '@/lib/bot-permissions';
 import { managesConnection } from '@/lib/app-team-access';
 import { ensureFreshOAuthConfig } from '@/lib/mcp/oauth-refresh';
 import { checkMcpApp, type CheckedResult } from '@/lib/mcp/check-app';
+import { credentialMatch, testRevision } from '@/lib/mcp/credential-stamp';
 import { recordCheck, storedResult } from '@/lib/mcp/record-check';
 import { corsHeaders } from '@/lib/cors';
 import { WITH_CONNECTION, effectiveServer } from '@/lib/app-connections';
@@ -108,7 +109,11 @@ export async function POST(
     // A grant on a person's connection is tested with the connection's link and sign-in (game #2001); the result is the Brick's
     const server = effectiveServer(row);
 
-    // lastTestedAt and lastTestResult are persisted below.
+    const revision = testRevision(server);
+    const requested = request.headers.get('x-mcp-test-revision');
+    if (requested && requested !== revision) {
+      return NextResponse.json({ stale: true }, { status: 409, headers: corsHeaders(request) });
+    }
 
     // Renew the access token before testing (#187). A connection whose token has
     // expired is tested — and reported — on a live token, and a connection that
@@ -151,41 +156,33 @@ export async function POST(
           keyHeader: server.keyHeader,
         });
 
-    // A key, sign-in or address saved while this ran was not what was tested: nothing of it is kept
-    // When it can't be read again, nothing is kept: the Test's answer is still given
+    // A refresh may have renewed the same sign-in. Check its identity, then pin every write to the exact
+    // configuration just read, including the grant's connection. A later reconnect or a newer Test wins.
     const again = await prisma.botMcpServer.findUnique({ where: { id: serverId }, include: WITH_CONNECTION }).catch((dbError) => {
       console.error('Failed to read the app again after its test:', dbError);
       return undefined;
     });
-    const now = again ? effectiveServer(again) : again;
-    const sorted = (headers: unknown) => JSON.stringify(Object.entries((headers as Record<string, string> | null) ?? {}).sort());
-    // The sign-in may be the one the Test started with, or the one it renewed itself
-    const replaced =
-      now === null ||
-      (!!now &&
-        (sorted(now.headers) !== sorted(server.headers) ||
-          now.serverUrl !== server.serverUrl ||
-          now.authType !== server.authType ||
-          now.keyHeader !== server.keyHeader ||
-          (now.authConfig !== server.authConfig && now.authConfig !== authConfigForTest)));
-    if (again && now && !replaced) {
-      await recordCheck(botId, serverId, result, startedAt);
+    let current = false;
+    if (again && testRevision(effectiveServer(again)) === revision) {
+      const match = credentialMatch(again);
       try {
-        // Dated by when the Test began, so a key saved since is newer than it; written only onto the row as it was just read
-        await prisma.botMcpServer.updateMany({
-          where: { id: serverId, serverUrl: again.serverUrl, authType: again.authType, authConfig: again.authConfig, keyHeader: again.keyHeader },
-          data: { lastTestedAt: startedAt, lastTestResult: storedResult(result) },
+        const saved = await prisma.botMcpServer.updateMany({
+          where: { ...match.server, OR: [{ lastTestedAt: null }, { lastTestedAt: { lte: startedAt } }] },
+          data: { lastTestedAt: startedAt, lastTestResult: { ...storedResult(result), testRevision: revision } },
         });
+        current = saved.count === 1;
       } catch (dbError) {
+        // The page can still use this answer after checking the revision on its own fresh read.
         console.error('Failed to persist MCP test result:', dbError);
-        // Don't fail the request — the test already completed
+        current = true;
       }
+      if (current) await recordCheck(botId, serverId, result, startedAt, match);
     }
 
     // The field shapes are for the owner's "what others may ask for" page only (lib/app-share-owner.ts), not for this answer
     // `testedAt` lets the page show this answer even where it could not be kept; not for what was replaced meanwhile
     return NextResponse.json(
-      { ...result, tools: undefined, probe: undefined, called: undefined, refusedOnCall: undefined, refusedAtDoor: undefined, onCall: undefined, ...(replaced ? {} : { testedAt: startedAt.toISOString() }) },
+      { ...result, tools: undefined, probe: undefined, called: undefined, refusedOnCall: undefined, refusedAtDoor: undefined, onCall: undefined, ...(current ? { testedAt: startedAt.toISOString(), testRevision: revision } : {}) },
       { headers: corsHeaders(request) }
     );
   } catch (error) {

@@ -24,7 +24,7 @@ import {
 } from '@/components/ui/select';
 import { EmptyCard, Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, SettingSwitch } from '../../../components/ds';
 import { AppCard, type McpServer } from './app-card';
-import type { CardTestResult } from '@/lib/mcp/app-status';
+import { withLiveTest, type LiveTest } from '@/lib/mcp/app-status';
 import * as cardWords from './app-card-words';
 import { ReplaceKeySheet } from './replace-key-sheet';
 import {
@@ -66,15 +66,6 @@ const onLanguage = (changed: () => void) => {
   window.addEventListener('languagechange', changed);
   return () => window.removeEventListener('languagechange', changed);
 };
-
-/** The App as the card shows it: with the Test's own answer while the list's is older. A key saved later outdates both. */
-function withLiveTest(server: McpServer, live: { result: CardTestResult; testedAt: string } | undefined): McpServer {
-  if (!live) return server;
-  const at = Date.parse(live.testedAt);
-  // A save since the Test clears the list's result, so it is the reconnect's time that says the answer is old
-  if (Date.parse(server.lastTestedAt ?? '') >= at || Date.parse(server.reconnectedAt ?? '') > at) return server;
-  return { ...server, lastTestResult: live.result, lastTestedAt: live.testedAt };
-}
 
 export default function BotMcpServersPage({ params }: { params: Promise<{ id: string }> }) {
   const router = useRouter();
@@ -189,9 +180,9 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
   }, [formData.serverUrl, formData.authType]);
   const [testingId, setTestingId] = useState<string | null>(null);
   // The app whose Test could not be run at all (what a Test finds is kept by Orbit and read back with the app)
-  const [testBrokeId, setTestBrokeId] = useState<string | null>(null);
+  const [testBroke, setTestBroke] = useState<{ id: string; revision?: string } | null>(null);
   // What a Test just answered, shown until the list holds a result at least as new (Orbit may not have been able to keep it)
-  const [liveTests, setLiveTests] = useState<Record<string, { result: CardTestResult; testedAt: string }>>({});
+  const [liveTests, setLiveTests] = useState<Record<string, LiveTest>>({});
   // Only the newest read of the list is applied, so one still on its way never puts back what changed since
   const latestRead = useRef(0);
   const readsUnderWay = useRef(0);
@@ -232,8 +223,11 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
         }
         throw new Error('Failed to fetch apps');
       }
-      const data = await response.json();
-      if (read === latestRead.current) setServers(data);
+      const data: McpServer[] = await response.json();
+      if (read === latestRead.current) {
+        setServers(data);
+        return data;
+      }
     } catch (err) {
       if (read === latestRead.current) setError(err instanceof Error ? err.message : 'An error occurred');
     } finally {
@@ -339,21 +333,29 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
 
   async function handleTestConnection(server: McpServer) {
     setTestingId(server.id);
-    setTestBrokeId(null);
+    setTestBroke(null);
+    const revision = server.testRevision;
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${server.id}/test`, {
         method: 'POST',
+        headers: revision ? { 'X-Mcp-Test-Revision': revision } : {},
       });
+      if (response.status === 409) {
+        await fetchServers();
+        return;
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const answer = await response.json().catch(() => null);
-      if (answer?.testedAt) setLiveTests((prev) => ({ ...prev, [server.id]: { result: answer, testedAt: answer.testedAt } }));
-      await fetchServers();
+      const latest = (await fetchServers())?.find((item) => item.id === server.id);
+      if (revision && latest?.testRevision === revision && answer?.testRevision === revision && answer.testedAt) {
+        setLiveTests((prev) => ({ ...prev, [server.id]: { result: answer, testedAt: answer.testedAt } }));
+      }
     } catch (err) {
       console.error('Error testing app:', err);
-      setTestBrokeId(server.id);
+      setTestBroke({ id: server.id, revision });
     } finally {
-      setTestingId(null);
+      setTestingId((id) => id === server.id ? null : id);
     }
   }
 
@@ -787,7 +789,7 @@ export default function BotMcpServersPage({ params }: { params: Promise<{ id: st
                 words={words}
                 arabic={arabic}
                 testing={testingId === server.id}
-                testBroke={testBrokeId === server.id}
+                testBroke={testBroke?.id === server.id && testBroke.revision === server.testRevision}
                 signingIn={oauthConnectingId === server.id}
                 onTest={() => handleTestConnection(server)}
                 onToggle={() => handleToggle(server)}

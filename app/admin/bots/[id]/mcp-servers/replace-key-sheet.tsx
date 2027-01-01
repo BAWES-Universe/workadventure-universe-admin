@@ -8,20 +8,16 @@ import { Label } from '@/components/ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import { DEFAULT_KEY_HEADER, GOOGLE_KEY_HEADER, isGoogleApi } from '@/lib/mcp/key-header';
-import { KEY_SAVE_LIMIT_MS, MCP_REQUEST_MS } from '@/lib/mcp/test-result';
 import type { McpServer } from './app-card';
 import type { AppCardWords } from './app-card-words';
 
-/** `unchecked`: saved, with no result of a check to show. `unknown`: neither the save's answer nor the App could be read. */
+/** `unchecked`: saved, with no result of a check to show. `unknown`: the App cannot confirm this particular save. */
 type Outcome = 'refused' | 'accepted' | 'cant-tell' | 'silent' | 'unchecked' | 'unknown' | null;
 
 const same = (a: string, b: string) => a.trim().toLowerCase() === b.toLowerCase();
 
-/** This long after a save was sent Orbit writes nothing more for it: its own limit, and one request's time to send and write. */
-const SETTLED_MS = KEY_SAVE_LIMIT_MS + MCP_REQUEST_MS;
-
-/** A save whose answer was lost: when the key was last saved before it, when it was sent, and whether Orbit is done with it. */
-type Lost = { before: string | null; sentAt: number; ended: boolean };
+// A fresh, opaque id for each attempt. Older browsers can still save but cannot confirm a lost reply.
+type Lost = { keySaveId?: string };
 
 const FIELD = 'h-[52px] rounded-2xl px-4 text-base';
 
@@ -73,18 +69,11 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
     if (apiKey && header.trim()) setStart(header.trim());
   }
 
-  /** The save's answer never arrived, and it may have been written all the same, or be about to: the App says which. */
-  async function look({ before, sentAt, ended }: Lost) {
+  /** A newer timestamp could belong to another tab. Only this save's id identifies it, even after a long wait. */
+  async function look({ keySaveId }: Lost) {
     const now = await readApp();
-    if (!now) {
+    if (!keySaveId || now?.lastTestResult?.keySaveId !== keySaveId) {
       setOutcome('unknown');
-      return;
-    }
-    if ((now.reconnectedAt ?? null) === before) {
-      // Unchanged proves nothing while Orbit may still be checking the key
-      const settled = ended || Date.now() - sentAt >= SETTLED_MS;
-      setOutcome(settled ? null : 'unknown');
-      if (settled) setError(words.saveFailed);
       return;
     }
     keptSaved();
@@ -104,21 +93,16 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
     setBusy(true);
     setOutcome(null);
     setError(null);
-    const known = await readApp();
-    const before = (known ? known.reconnectedAt : server.reconnectedAt) ?? null;
-    const sentAt = Date.now();
-    // Orbit's own error answers the request: nothing more is written after it
-    let ended = false;
+    const keySaveId = globalThis.crypto?.randomUUID?.();
     try {
       const { authenticatedFetch } = await import('@/lib/client-auth');
       const response = await authenticatedFetch(`/api/bots/${botId}/mcp-servers/${server.id}/key`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...(key.trim() ? { key: key.trim() } : {}), ...(apiKey ? { header: header.trim() } : {}) }),
+        body: JSON.stringify({ keySaveId, ...(key.trim() ? { key: key.trim() } : {}), ...(apiKey ? { header: header.trim() } : {}) }),
       });
       const data = await response.json().catch(() => null);
       // A server error can come after the key was written, so like an answer that can't be read it says nothing
-      ended = response.status === 500 && typeof data?.error === 'string';
       if (!data || response.status >= 500 || (response.ok && typeof data.saved !== 'boolean')) throw new Error('unreadable');
       if (!response.ok) {
         setError(data.code === 'needs-https' ? words.needsHttps : (data.error ?? words.saveFailed));
@@ -136,8 +120,8 @@ export function ReplaceKeySheet({ botId, server, words, arabic, onClose }: { bot
       } else if (data.check === 'accepted') setOutcome('accepted');
       else setOutcome(data.success ? 'cant-tell' : 'silent');
     } catch {
-      setLost({ before, sentAt, ended });
-      await look({ before, sentAt, ended });
+      setLost({ keySaveId });
+      await look({ keySaveId });
     } finally {
       setBusy(false);
     }

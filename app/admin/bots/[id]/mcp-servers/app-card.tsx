@@ -42,6 +42,7 @@ export interface McpServer {
   connectionId?: string | null;
   /** Lent by someone else: the person looking cannot sign it in again or change it */
   borrowed?: boolean;
+  testRevision?: string;
   lastTestedAt?: string | null;
   lastTestResult?: CardTestResult | null;
   /** What the bot server saw when it really used the server (game #1819) */

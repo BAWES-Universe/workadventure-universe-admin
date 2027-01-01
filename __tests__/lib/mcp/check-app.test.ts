@@ -178,6 +178,17 @@ describe('checkMcpApp', () => {
     expect(calls(sent)).toEqual([]);
   });
 
+  it.each(['bearer', 'oauth'])('removes only an Authorization override for an anonymous %s comparison', async (authType) => {
+    const sent = app({ tools: [] });
+    const authConfig = authType === 'oauth' ? 'enc:{"accessToken":"token"}' : 'enc:token';
+    await checkMcpApp({ ...STITCH, authType, authConfig, keyHeader: 'X-Tenant', headers: { aUtHoRiZaTiOn: 'override', 'X-Tenant': 'space' } });
+    const requests = sent.filter(({ method }) => method === 'initialize');
+    expect(requests).toHaveLength(2);
+    expect(requests[0].headers).toHaveProperty('aUtHoRiZaTiOn', 'override');
+    expect(requests[1].headers).toHaveProperty('X-Tenant', 'space');
+    expect(Object.keys(requests[1].headers).map((key) => key.toLowerCase())).not.toContain('authorization');
+  });
+
   it('leaves a header the person set for the key in place of the saved one', async () => {
     const sent = app();
     await checkMcpApp({ ...STITCH, authConfig: 'enc:old', headers: { 'x-goog-api-key': 'good-key' } });

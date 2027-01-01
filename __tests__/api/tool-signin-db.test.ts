@@ -14,6 +14,7 @@ jest.mock('@/lib/bot-permissions', () => ({
 process.env.ENCRYPTION_KEY = 'ab'.repeat(32);
 
 import { prisma } from '@/lib/db';
+import { credentialMatch } from '@/lib/mcp/credential-stamp';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { markToolReconnected, noteToolWorked, reportConnectionSignIn, reportToolSignIn, syncToolSignInNotices, TOOL_SIGNIN_KIND } from '@/lib/tool-signin';
 
@@ -66,6 +67,56 @@ run('a tool sign-in card that is a duplicate, in a real database', () => {
     const row = await prisma.botMcpServer.create({ data: { botId: owner.brickId, name, serverUrl: `https://${name}.example.test/mcp`, authType: 'api-key', ...data } });
     return { botId: owner.brickId, id: row.id, read: () => prisma.botMcpServer.findUniqueOrThrow({ where: { id: row.id } }) };
   };
+
+  it('ignores success, refusal and silence when the key changes after the report was checked', async () => {
+    const app = await keyApp('stale', { authConfig: 'first' });
+    const match = credentialMatch(await app.read());
+    await prisma.botMcpServer.update({ where: { id: app.id }, data: { authConfig: 'second' } });
+    await reportToolSignIn(app.botId, app.id, { state: 'expired', onCall: true, match });
+    await reportToolSignIn(app.botId, app.id, { state: 'no-answer', match });
+    await reportToolSignIn(app.botId, app.id, { state: 'ok', match });
+    await noteToolWorked(app.botId, app.id, undefined, undefined, true, match);
+    expect(await app.read()).toMatchObject({ signInLostAt: null, noAnswerAt: null, lastWorkedAt: null, listOpenedAt: null, reconnectedAt: null });
+
+    await prisma.botMcpServer.update({ where: { id: app.id }, data: { signInLostAt: at(1) } });
+    await noteToolWorked(app.botId, app.id, undefined, undefined, true, match);
+    expect((await app.read()).signInLostAt).toEqual(at(1));
+    await noteToolWorked(app.botId, app.id, undefined, undefined, true, credentialMatch(await app.read()));
+    expect((await app.read()).signInLostAt).toBeNull();
+  });
+
+  it('checks the current connection headers on a grant even for reports without a clock', async () => {
+    const owner = await person('grant');
+    const connection = await prisma.appConnection.create({
+      data: { ownerId: owner.id, name: 'Test', serverUrl: 'https://grant.example.test/mcp', authType: 'api-key', authConfig: 'v1', headers: { 'X-Team': 'abc' } },
+    });
+    const row = await prisma.botMcpServer.create({
+      data: { botId: owner.brickId, connectionId: connection.id, name: 'Test', serverUrl: '', authType: 'none' },
+      include: { connection: true },
+    });
+    const read = () => prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } });
+    const match = credentialMatch(row);
+    const current = await prisma.appConnection.update({ where: { id: connection.id }, data: { headers: { 'X-Team': 'changed' } } });
+    await reportToolSignIn(row.botId, row.id, { state: 'expired', onCall: true, match });
+    await reportToolSignIn(row.botId, row.id, { state: 'no-answer', match });
+    await reportToolSignIn(row.botId, row.id, { state: 'ok', match });
+    await noteToolWorked(row.botId, row.id, undefined, undefined, true, match);
+    expect(await read()).toMatchObject({ signInLostAt: null, noAnswerAt: null, lastWorkedAt: null, listOpenedAt: null, reconnectedAt: null });
+
+    await reportToolSignIn(row.botId, row.id, { state: 'expired', onCall: true, match: credentialMatch({ ...row, connection: current }) });
+    expect((await read()).signInLostAt).not.toBeNull();
+    await noteToolWorked(row.botId, row.id, undefined, undefined, true, match);
+    expect((await read()).signInLostAt).not.toBeNull();
+  });
+
+  it('lets a successful ready-made connection clear a refused sign-in with authType none', async () => {
+    const owner = await person('ready');
+    const connection = await prisma.appConnection.create({
+      data: { ownerId: owner.id, name: 'Ready', serverUrl: 'https://ready.example.test/mcp', source: 'ready_made', authType: 'none', signInLostAt: at(1), signInLostStatus: 401, signInLostOnCall: true },
+    });
+    expect(await reportConnectionSignIn(connection.id, { state: 'ok' }, at(3))).toEqual({ changed: true });
+    expect(await prisma.appConnection.findUniqueOrThrow({ where: { id: connection.id } })).toMatchObject({ signInLostAt: null, signInLostStatus: null });
+  });
 
   it('holds a refused key after a late use and a list until an accepted Test', async () => {
     const app = await keyApp('listed', { signInLostAt: at(1), signInLostOnCall: true });

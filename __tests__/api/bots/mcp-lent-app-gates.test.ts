@@ -17,7 +17,8 @@ import * as authSession from '@/lib/auth-session';
 
 jest.mock('@/lib/db', () => ({
   prisma: {
-    botMcpServer: { findUnique: jest.fn(), update: jest.fn() },
+    botMcpServer: { findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn(async () => ({ count: 1 })) },
+    appConnection: { updateMany: jest.fn() },
     user: { findUnique: jest.fn() },
     bot: { findUnique: jest.fn() },
   },
@@ -83,6 +84,18 @@ describe('testing a connection', () => {
     expect(ensureFreshOAuthConfig).not.toHaveBeenCalled();
     expect(testMcpConnection).not.toHaveBeenCalled();
     expect(prisma.botMcpServer.update).not.toHaveBeenCalled();
+  });
+
+  it('drops a grant result when the app has been reconnected under a new generation', async () => {
+    getSessionUser.mockResolvedValue({ id: 'lender' });
+    manages.mockResolvedValue(true);
+    findUnique.mockResolvedValueOnce(grant).mockResolvedValueOnce({ ...grant, connection: { ...lenderConnection, signInGeneration: 2 } });
+    (ensureFreshOAuthConfig as jest.Mock).mockResolvedValue({ status: 'fresh', authConfig: lenderConnection.authConfig });
+    (testMcpConnection as jest.Mock).mockResolvedValue({ success: false, status: 401, toolCount: 0, toolNames: [] });
+    const response = await postTest();
+    expect((await response.json()).testedAt).toBeUndefined();
+    expect(prisma.botMcpServer.updateMany).not.toHaveBeenCalled();
+    expect(prisma.appConnection.updateMany).not.toHaveBeenCalled();
   });
 
   it('lets the person who manages the app test it', async () => {

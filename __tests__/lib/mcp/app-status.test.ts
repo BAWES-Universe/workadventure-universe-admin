@@ -1,5 +1,5 @@
 /** The one thing a custom App's card says, and the header a key goes under. */
-import { appStatus, tokenRanOutAt, type AppFacts } from '@/lib/mcp/app-status';
+import { appStatus, tokenRanOutAt, withLiveTest, type AppFacts } from '@/lib/mcp/app-status';
 import { keyHeaderFor, keyHeaderProblem } from '@/lib/mcp/key-header';
 import { readsAsRefusal } from '@/lib/mcp/refusal';
 
@@ -27,6 +27,15 @@ describe('appStatus', () => {
 
   it('forgets a Test from before the key was made again', () => {
     expect(appStatus({ ...key, lastTestedAt: T1, reconnectedAt: T2, lastTestResult: { success: false, toolCount: 0, toolNames: [], status: 401 } }).kind).toBe('unchecked');
+  });
+
+  it('drops a live refusal once the sign-in changes, even without a later reconnect timestamp', () => {
+    const app = { enabled: true, authType: 'oauth', oauthConnected: true, testRevision: 'first' };
+    const live = { result: { success: false, toolCount: 0, toolNames: [], status: 401, testRevision: 'first' }, testedAt: T2 };
+    expect(appStatus(withLiveTest(app, live)).kind).toBe('signin-expired');
+    expect(appStatus(withLiveTest({ ...app, testRevision: 'second' }, live)).kind).toBe('signed-in');
+    expect(appStatus(withLiveTest({ ...app, reconnectedAt: T2, testRevision: 'second' }, live)).kind).toBe('signed-in');
+    expect(appStatus(withLiveTest({ ...app, lastTestedAt: T2, lastTestResult: listed }, live)).kind).toBe('signed-in');
   });
 
   it('says sign-in only for an app that signs in', () => {

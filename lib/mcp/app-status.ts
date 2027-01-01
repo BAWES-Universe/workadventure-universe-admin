@@ -32,6 +32,7 @@ export interface AppStatus {
 
 export type CardTestResult = McpTestResult & {
   check?: AppCheck;
+  testRevision?: string;
   /** For a "busy" or server error: whether the whole answer only said so. Not kept on older results. */
   downOnly?: boolean;
 };
@@ -49,11 +50,22 @@ export interface AppFacts {
   noAnswerAt?: string | null;
   lastWorkedAt?: string | null;
   reconnectedAt?: string | null;
+  testRevision?: string;
   lastTestedAt?: string | null;
   lastTestResult?: CardTestResult | null;
 }
 
 const time = (iso: string | null | undefined): number => (iso ? Date.parse(iso) || 0 : 0);
+
+export type LiveTest = { result: CardTestResult; testedAt: string };
+
+/** Keep a Test that could not be stored only for the revision shown when it was started. */
+export function withLiveTest<T extends AppFacts>(server: T, live?: LiveTest): T {
+  if (!live || !server.testRevision || live.result.testRevision !== server.testRevision) return server;
+  const at = time(live.testedAt);
+  if (time(server.lastTestedAt) >= at || time(server.reconnectedAt) > at) return server;
+  return { ...server, lastTestResult: live.result, lastTestedAt: live.testedAt };
+}
 
 /**
  * When the sign-in token of a signed-in app ran out, if nothing has used or checked it since. It is renewed on the next use, so
@@ -91,7 +103,7 @@ export function appStatus(app: AppFacts): AppStatus {
   }
   if (app.lastWorkedAt) return { kind: 'working', at: app.lastWorkedAt };
   if (test?.success) {
-    if (test.check === 'accepted' || test.check === 'not-needed' || sendsNothing) return { kind: 'working', at: app.lastTestedAt ?? null };
+    if (test.check === 'accepted' || sendsNothing) return { kind: 'working', at: app.lastTestedAt ?? null };
     if (signsIn) return { kind: 'signed-in', at: null };
     return { kind: 'unchecked', at: null, tested: test.check === 'unchecked' };
   }

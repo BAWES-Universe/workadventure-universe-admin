@@ -65,7 +65,9 @@ export async function checkMcpApp(server: Server): Promise<CheckedResult> {
     serverUrl: server.serverUrl,
     authType: 'none',
     authConfig: null,
-    headers: keyed ? withoutHeader(server.headers, keyHeaderFor(server.serverUrl, server.keyHeader)) : null,
+    headers: keyed
+      ? withoutHeader(server.headers, server.authType === 'api-key' ? keyHeaderFor(server.serverUrl, server.keyHeader) : 'Authorization')
+      : null,
   };
   const anyone = await testMcpConnection(anonymous);
   // Turned away without the key. That alone is as far as an app with nothing safe to call can be checked

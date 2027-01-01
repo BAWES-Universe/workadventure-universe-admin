@@ -1,5 +1,5 @@
 import { headerStandsIn, keyHeaderFor } from '@/lib/mcp/key-header';
-import { credentialStamp } from '@/lib/mcp/credential-stamp';
+import { credentialStamp, testRevision } from '@/lib/mcp/credential-stamp';
 import { AppsFull, claimAppSlot } from '@/lib/bot-limits';
 import { botUniverseId } from '@/lib/app-uses';
 import { NextRequest, NextResponse } from 'next/server';
@@ -115,6 +115,10 @@ export async function GET(
       servers.map(async (s) => {
         // Lent by someone else: the page then says who can put it right. Not for the bot server, which is nobody
         const borrowed = !isAdminToken && !!s.connection && !(await managesConnection(userId!, s.connection));
+        // A grant can outlive its connection's credentials. Do not send the previous sign-in's diagnostics.
+        const revision = testRevision(s);
+        const tested = (s.lastTestResult as { testRevision?: string } | null)?.testRevision;
+        const staleTest = tested !== undefined && tested !== revision;
         let oauthConnected = false;
         let oauthReconnectReason: string | null = null;
         // The access token's expiry, exposed to the UI so a stored green result can
@@ -200,8 +204,9 @@ export async function GET(
             hasHeaders: Object.keys((s.headers as Record<string, string> | null) ?? {}).length > 0,
             // One of them goes in the saved key's place: a refusal is the header's, and the key was never tried
             ...(headerStandsIn(s) ? { headerStandsIn: true } : {}),
-            lastTestedAt: s.lastTestedAt,
-            lastTestResult: s.lastTestResult,
+            ...(!isAdminToken && !borrowed ? { testRevision: revision } : {}),
+            lastTestedAt: staleTest ? null : s.lastTestedAt,
+            lastTestResult: staleTest ? null : s.lastTestResult,
             // What the bot server saw when it really used the server, not only the last Test (game #1819)
             signInLostAt: s.signInLostAt,
             signInLostStatus: s.signInLostStatus,

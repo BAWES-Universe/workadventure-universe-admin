@@ -1992,6 +1992,24 @@ run('payments for pages, in a real database', () => {
       };
       const POSTS = (sent: Sent[]) => sent.filter((target) => target.method === 'POST');
 
+      it('keeps the original creating order available while its App waits for a new key', async () => {
+        const { artifactId } = await pending();
+        const code = word();
+        const intentId = wish();
+        const lost = await lostOrder(artifactId, code, intentId);
+        const where = { id: lost.id };
+        const sent = gateway();
+        await prisma.appConnection.update({ where: { id: lost.connectionId! }, data: { signInLostAt: new Date() } });
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'unavailable', unsure: true });
+        expect(sent).toHaveLength(0);
+        expect(await prisma.appPageOrder.findUniqueOrThrow({ where })).toMatchObject({ status: 'creating', closedAt: null });
+        await replaceRefusedKey(lost.connectionId!);
+        expect(await begin(artifactId, intentId, code)).toMatchObject({ status: 'ok', orderId: lost.id });
+        expect(POSTS(sent)).toHaveLength(1);
+        expect(await prisma.appPageOrder.findUniqueOrThrow({ where })).toMatchObject({ status: 'pending' });
+        expect(await orders(artifactId)).toHaveLength(1);
+      });
+
       it('writes the state an order really left, read under the lock: a payment that arrives after a close is late', async () => {
         const { artifactId } = await pending();
         gateway({ record: (order) => paidRecord(order) });

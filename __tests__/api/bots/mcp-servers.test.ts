@@ -42,7 +42,7 @@ jest.mock('@/lib/db', () => {
   };
   return {
     prisma: {
-      $transaction: jest.fn(async (cb: Function) => cb({
+      $transaction: jest.fn(async (cb: (tx: unknown) => Promise<unknown>) => cb({
         botMcpServer: mockBotMcpServer,
         bot: mockBot,
         user: mockUser,
@@ -167,6 +167,29 @@ describe('/api/bots/[id]/mcp-servers', () => {
       expect(data[0].serverUrl).toBe('https://example.com/mcp');
       // authConfig should NOT be in response
       expect(data[0].authConfig).toBeUndefined();
+    });
+
+    it('keeps a successful Test through renewal and reconnectedAt changes, then drops it on a new sign-in', async () => {
+      const url = `http://localhost:3333/api/bots/${MOCK_BOT_ID}/mcp-servers`;
+      const server = { id: MOCK_SERVER_ID, botId: MOCK_BOT_ID, serverUrl: 'https://example.com/mcp', authType: 'oauth', enabled: true };
+      async function read(signedInAt: number, token: string, previous?: string) {
+        (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValue([{
+          ...server, authConfig: 'encrypted:' + JSON.stringify({ accessToken: token, signedInAt }),
+          reconnectedAt: previous ? new Date(2000) : null, lastTestedAt: new Date(2000),
+          lastTestResult: { testRevision: previous, success: true, check: 'accepted' },
+        }]);
+        const response = await GET(new NextRequest(url), { params: Promise.resolve({ id: MOCK_BOT_ID }) });
+        return (await response.json())[0];
+      }
+      const first = await read(1000, 'old');
+      expect(first.testRevision).toEqual(expect.any(String));
+      const renewed = await read(1000, 'renewed', first.testRevision);
+      expect(renewed.testRevision).toBe(first.testRevision);
+      expect(renewed.lastTestResult.check).toBe('accepted');
+      const replaced = await read(1001, 'other', first.testRevision);
+      expect(replaced.testRevision).not.toBe(first.testRevision);
+      expect(replaced.lastTestResult).toBeNull();
+      expect(replaced.lastTestedAt).toBeNull();
     });
 
     it('returns what the bot server saw when it really used each server, with no Test needed (game #1819)', async () => {

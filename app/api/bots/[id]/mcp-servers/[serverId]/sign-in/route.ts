@@ -4,7 +4,7 @@ import * as Sentry from '@sentry/nextjs';
 import { corsHeaders } from '@/lib/cors';
 import { prisma } from '@/lib/db';
 import { effectiveServer, WITH_CONNECTION } from '@/lib/app-connections';
-import { credentialStamp } from '@/lib/mcp/credential-stamp';
+import { credentialMatch, credentialStamp, type CredentialMatch } from '@/lib/mcp/credential-stamp';
 import { noteToolWorked, reportToolSignIn } from '@/lib/tool-signin';
 
 export const runtime = 'nodejs';
@@ -54,10 +54,12 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (!parsed.success) return json(request, { error: 'Invalid request data', details: parsed.error.issues }, 400);
 
     // A call made with a key or sign-in that has been replaced since says nothing about the one saved now
+    let match: CredentialMatch | undefined;
     if (parsed.data.credential) {
       const row = await prisma.botMcpServer.findFirst({ where: { id: serverId, botId: id }, include: WITH_CONNECTION });
-      const current = row ? credentialStamp(effectiveServer(row)) : null;
-      if (current && current !== parsed.data.credential) return json(request, { changed: false });
+      if (!row) return json(request, { error: 'App not found' }, 404);
+      if (credentialStamp(effectiveServer(row)) !== parsed.data.credential) return json(request, { changed: false });
+      match = credentialMatch(row);
     }
 
     const { ageMs } = parsed.data;
@@ -68,8 +70,8 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const keyAt = ageMs !== undefined && at ? new Date(at.getTime() - TRAVEL_MS) : undefined;
     const outcome =
       parsed.data.state === 'ok' && parsed.data.used
-        ? await noteToolWorked(id, serverId, at, keyAt)
-        : await reportToolSignIn(id, serverId, { state: parsed.data.state, at, ...(keyAt ? { keyAt } : {}), status: parsed.data.status ?? null, onCall: parsed.data.onCall });
+        ? await noteToolWorked(id, serverId, at, keyAt, false, match)
+        : await reportToolSignIn(id, serverId, { state: parsed.data.state, at, ...(keyAt ? { keyAt } : {}), status: parsed.data.status ?? null, onCall: parsed.data.onCall, ...(match ? { match } : {}) });
     if (!outcome) return json(request, { error: 'App not found' }, 404);
     return json(request, outcome);
   } catch (error) {

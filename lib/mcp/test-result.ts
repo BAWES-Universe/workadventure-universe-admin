@@ -42,6 +42,8 @@ export function resultFromTestAnswer(data: Record<string, unknown>): McpTestResu
 
 /** Shape stored in `BotMcpServer.lastTestResult`. */
 export interface McpTestResult {
+  /** Identifies the key replacement saved with this result. A later manual Test replaces both. */
+  keySaveId?: string;
   success: boolean;
   toolCount: number;
   toolNames: string[];
@@ -78,9 +80,8 @@ export const MAX_TOOL_PAGES = 20;
 export const MCP_REQUEST_MS = 10_000;
 
 /**
- * A new key is written only when its check ended within this long of the request, so a page that lost the answer knows that after
- * it nothing more is written. A check opens the App up to four times; this allows each open its three answers (the open, the list,
- * a call) at the very end of their time.
+ * A replacement must start its write within this long of the request. An in-flight write can still commit later.
+ * A check opens the App up to four times. Each open allows three answers (the open, the list, a call).
  */
 export const KEY_SAVE_LIMIT_MS = 4 * 3 * MCP_REQUEST_MS;
 

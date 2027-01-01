@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import * as Sentry from '@sentry/nextjs';
-import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { canManageBotMcpServers } from '@/lib/bot-permissions';
@@ -9,6 +8,7 @@ import { corsHeaders } from '@/lib/cors';
 import { decryptApiKey, encryptApiKey } from '@/lib/encryption';
 import { unsendableCharacter, unsendableMessage } from '@/lib/mcp/header-text';
 import { keyHeaderFor, keyHeaderProblem, suggestedKeyHeader, withoutHeader } from '@/lib/mcp/key-header';
+import { credentialMatch, testRevision } from '@/lib/mcp/credential-stamp';
 import { KEY_SAVE_LIMIT_MS } from '@/lib/mcp/test-result';
 import { checkMcpApp, didNotAnswer } from '@/lib/mcp/check-app';
 import { recordCheck, storedResult } from '@/lib/mcp/record-check';
@@ -23,6 +23,7 @@ export async function OPTIONS(request: NextRequest) {
 const json = (request: NextRequest, body: unknown, status = 200) => NextResponse.json(body, { status, headers: corsHeaders(request) });
 
 const bodySchema = z.object({
+  keySaveId: z.string().uuid().optional(),
   // Empty keeps the saved key: only the header name is changed
   key: z.string().trim().max(10_000).optional(),
   header: z.string().trim().max(200).optional(),
@@ -30,7 +31,7 @@ const bodySchema = z.object({
 
 /**
  * POST /api/bots/:id/mcp-servers/:serverId/key
- * Replace the key (or token) of a Brick's own app, checked before it is saved. Body: { key?: string, header?: string }.
+ * Replace the key (or token) of a Brick's own app, checked before it is saved. Body: { key?: string, header?: string, keySaveId?: string }.
  * A key the app refuses, or answers with an error, is not saved, so the one in use stays. One that cannot be checked (the app lists
  * its tools to anyone, or does not answer) is saved and said to be unchecked.
  * Answers { saved, check?, success, toolCount, error?, status?, errorBody? }; 409 for an app lent to the Brick (it is changed on its
@@ -116,28 +117,36 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // Only an app that did not answer at all has a new key saved unchecked.
     if (changed && (result.check === 'refused' || (!result.success && !didNotAnswer(result)))) return json(request, { saved: false, ...answer });
 
-    // A check that ran this long writes nothing: the page that asked may already have been told it was not saved
-    if (changed && Date.now() - received >= KEY_SAVE_LIMIT_MS) return json(request, { ...answer, saved: false, success: false });
+    // Persist the check and the receipt with the key, so a failed or superseded save cannot leave its receipt on another key.
+    const { keySaveId } = parsed.data;
+    const replacement = { ...row, authConfig, keyHeader, headers: removed ? headers ?? {} : row.headers };
+    const lastTestResult = { ...storedResult(result), testRevision: testRevision(replacement), ...(changed && keySaveId ? { keySaveId } : {}) };
+    const where = credentialMatch(row).server;
+    const match = credentialMatch(replacement);
 
-    // Written with the key itself: from here on, what was seen of the one before it is old news, even if the rest below is cut off
-    const savedAt = new Date();
+    // The limit only gates the start. Once the write is in flight, wait for its result even if it crosses the limit.
+    const savedAt = new Date(Date.now());
+    if (changed && savedAt.getTime() - received >= KEY_SAVE_LIMIT_MS) return json(request, { ...answer, saved: false, success: false });
     const written = await prisma.botMcpServer.updateMany({
-      // Extra headers saved while the key was being checked were not part of the check
-      where: { id: serverId, botId, serverUrl: row.serverUrl, authType: row.authType, authConfig: row.authConfig, keyHeader: row.keyHeader, headers: { equals: saved ?? Prisma.AnyNull } },
-      data: { authConfig, keyHeader, ...(removed ? { headers: headers ?? {} } : {}), ...(changed ? { reconnectedAt: savedAt, lastWorkedAt: null } : {}) },
+      where,
+      data: {
+        authConfig,
+        keyHeader,
+        ...(removed ? { headers: headers ?? {} } : {}),
+        ...(changed ? { reconnectedAt: savedAt, lastWorkedAt: null } : {}),
+        lastTestedAt: savedAt,
+        lastTestResult,
+      },
     });
     if (written.count !== 1) return json(request, { error: 'This App was changed while it was being saved. Reload it and try again.' }, 409);
-    if (changed) await markToolReconnected(serverId, userId, savedAt);
-    // Dated just after this key was saved, so a key saved after it is newer than all of this
-    await recordCheck(botId, serverId, result, new Date(savedAt.getTime() + 1));
-    // Kept only while this key is still the one saved
-    // The key is saved by now: a failure to keep what the check found is not a failure to save it
-    await prisma.botMcpServer
-      .updateMany({ where: { id: serverId, botId, serverUrl: row.serverUrl, authConfig, keyHeader }, data: { lastTestedAt: new Date(), lastTestResult: storedResult(result) } })
-      .catch((error) => {
-        Sentry.captureException(error, { tags: { area: 'tool-signin' } });
-        console.error('[ToolSignIn] Could not keep what the check of a new key found:', error instanceof Error ? error.message : 'unknown');
-      });
+    try {
+      if (changed) await markToolReconnected(serverId, userId, savedAt);
+      // Dated just after this key was saved, and conditional on the saved credentials still being current.
+      await recordCheck(botId, serverId, result, new Date(savedAt.getTime() + 1), match);
+    } catch (error) {
+      // The key was committed even if recording the change in sign-in state failed.
+      Sentry.captureException(error, { tags: { area: 'tool-signin' } });
+    }
 
     return json(request, { saved: true, ...answer });
   } catch (error) {

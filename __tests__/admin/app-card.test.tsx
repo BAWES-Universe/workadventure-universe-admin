@@ -2,11 +2,16 @@
 /** A custom App's card says one thing, and its key is replaced without removing the App. */
 import '@testing-library/jest-dom';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import BotMcpServersPage from '@/app/admin/bots/[id]/mcp-servers/page';
 import { AppCard, type McpServer } from '@/app/admin/bots/[id]/mcp-servers/app-card';
 import { ar, en } from '@/app/admin/bots/[id]/mcp-servers/app-card-words';
 import { ReplaceKeySheet } from '@/app/admin/bots/[id]/mcp-servers/replace-key-sheet';
 import { authenticatedFetch } from '@/lib/client-auth';
 
+jest.mock('next/navigation', () => {
+  const router = { push: jest.fn() };
+  return { useRouter: () => router };
+});
 jest.mock('@/lib/client-auth', () => ({ authenticatedFetch: jest.fn() }));
 const fetcher = authenticatedFetch as jest.Mock;
 
@@ -35,6 +40,21 @@ const card = (server: McpServer, arabic = false, onReplaceKey = noop) =>
   render(<AppCard server={server} words={arabic ? ar : en} arabic={arabic} testing={false} testBroke={false} signingIn={false} onTest={noop} onToggle={noop} onDelete={noop} onReplaceKey={onReplaceKey} onSignIn={noop} />);
 
 beforeEach(() => jest.clearAllMocks());
+
+it('discards a late refusal when the refreshed list has a different sign-in', async () => {
+  const first = { ...STITCH, authType: 'oauth', oauthConnected: true, testRevision: 'first', lastTestedAt: null, lastTestResult: null };
+  let reads = 0;
+  fetcher.mockImplementation(async (url: string) => {
+    if (url === '/api/auth/me') return said({});
+    if (url.endsWith('/test')) return said({ success: false, status: 401, testRevision: 'first', testedAt: '2026-12-26T00:00:00Z' });
+    return said([++reads === 1 ? first : { ...first, name: 'Signed in again', testRevision: 'second' }]);
+  });
+  render(<BotMcpServersPage params={Promise.resolve({ id: 'b1' })} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Test' }));
+  await screen.findByText('Signed in again');
+  expect(fetcher).toHaveBeenCalledWith('/api/bots/b1/mcp-servers/s1/test', expect.objectContaining({ headers: { 'X-Mcp-Test-Revision': 'first' } }));
+  expect(screen.getByTestId('app-status')).toHaveTextContent(en.status['signed-in']);
+});
 
 it('says refused and nothing that contradicts it, with what to check', () => {
   const replace = jest.fn();
@@ -100,12 +120,13 @@ it('checks a new key before saving, says refused, then accepted after the header
   fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'secret' } });
   fireEvent.click(save);
   expect(await screen.findByRole('alert')).toHaveTextContent('Stitch didn’t accept it. Change the header name above, then check again. The key you had is still saved.');
-  expect(JSON.parse(sent()[0][1].body)).toEqual({ key: 'secret', header: 'X-API-Key' });
+  expect(JSON.parse(sent()[0][1].body)).toEqual({ key: 'secret', header: 'X-API-Key', keySaveId: expect.any(String) });
 
   fireEvent.click(screen.getByRole('button', { name: 'Use it' }));
   expect(screen.getByLabelText('Header name')).toHaveValue('X-Goog-Api-Key');
   fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
   expect(await screen.findByRole('status')).toHaveTextContent('Your Brick can use Stitch now.');
+  expect(JSON.parse(sent()[1][1].body).keySaveId).not.toEqual(JSON.parse(sent()[0][1].body).keySaveId);
   fireEvent.click(screen.getByRole('button', { name: 'Done' }));
   await waitFor(() => expect(closed).toHaveBeenCalledWith(true));
 });
@@ -186,6 +207,8 @@ it('says a typed key was rejected and the old one is kept', async () => {
 });
 
 describe('when the answer to a save never arrives', () => {
+  const keySaveId = '5fe22991-af68-4372-a798-010e8e22e3b7';
+  beforeEach(() => { jest.spyOn(crypto, 'randomUUID').mockReturnValue(keySaveId); });
   const BEFORE = '2026-12-20T10:00:00.000Z';
   const SAVED = '2026-12-29T10:00:00.000Z';
   const open = (closed = jest.fn()) => {
@@ -194,14 +217,14 @@ describe('when the answer to a save never arrives', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save and check' }));
     return closed;
   };
-  const checked = (check: 'accepted' | 'unchecked') => ({ reconnectedAt: SAVED, lastTestedAt: SAVED, lastTestResult: { success: true, toolCount: 2, toolNames: [], check } });
+  const checked = (check: 'accepted' | 'unchecked') => ({ reconnectedAt: SAVED, lastTestedAt: SAVED, lastTestResult: { success: true, toolCount: 2, toolNames: [], check, keySaveId } });
 
   it.each([
     ['the connection dropped', new Error('network')],
     ['the server failed after writing', said({ error: 'Internal server error' }, 500)],
     ['a gateway answered instead', { ok: false, status: 504, json: async () => Promise.reject(new Error('not JSON')) }],
   ])('reads the App and shows it saved, with one save and no second check (%s)', async (_, answer) => {
-    answers([answer], [{ reconnectedAt: BEFORE }, checked('accepted')]);
+    answers([answer], [checked('accepted')]);
     const closed = open();
     expect(await screen.findByRole('status')).toHaveTextContent('Your Brick can use Stitch now.');
     expect(sent()).toHaveLength(1);
@@ -213,7 +236,7 @@ describe('when the answer to a save never arrives', () => {
     ['nothing was checked since', { reconnectedAt: SAVED, lastTestedAt: BEFORE, lastTestResult: checked('accepted').lastTestResult }, en.savedNotChecked],
     ['the check could not tell', checked('unchecked'), en.cantTell('Stitch')],
   ])('never says it works when it was not checked (%s)', async (_, now, line) => {
-    answers([new Error('network')], [{ reconnectedAt: BEFORE }, now]);
+    answers([new Error('network')], [now]);
     open();
     expect(await screen.findByRole('status')).toHaveTextContent(line);
     expect(screen.getByRole('status')).not.toHaveTextContent(/accepted|can use/);
@@ -229,7 +252,7 @@ describe('when the answer to a save never arrives', () => {
     ['the connection dropped', new Error('network')],
     ['a gateway answered', said({ error: 'Bad gateway' }, 502)],
   ])('does not say it was not saved while Orbit may still be checking, and finds it saved on a second look (%s)', async (_, answer) => {
-    answers([answer], [{ reconnectedAt: BEFORE }, { reconnectedAt: BEFORE }, checked('accepted')]);
+    answers([answer], [{ reconnectedAt: BEFORE }, checked('accepted')]);
     open();
     expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
     expect(screen.getByRole('alert')).not.toHaveTextContent(en.saveFailed);
@@ -238,27 +261,42 @@ describe('when the answer to a save never arrives', () => {
     expect(sent()).toHaveLength(1);
   });
 
-  it('says it could not save once the check must have ended, and can be tried again', async () => {
+  it.each([
+    ['another tab saved a different key', '7844f17a-666f-4631-82e1-a4d14c96da5d'],
+    ['a later manual Test replaced the saved result', undefined],
+  ])('keeps a lost reply unknown even with a newer accepted check when %s', async (_, otherId) => {
+    const newer = checked('accepted');
+    answers([new Error('network')], [{ ...newer, lastTestResult: { ...newer.lastTestResult, keySaveId: otherId } }]);
+    open();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.getByRole('button', { name: en.lookAgain })).toBeEnabled();
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('keeps an uncertain save unknown beyond the check limit', async () => {
     answers([new Error('network')], [{ reconnectedAt: BEFORE }]);
     const closed = open();
     expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
     later(130_000);
     fireEvent.click(screen.getByRole('button', { name: en.lookAgain }));
-    expect(await screen.findByText(en.saveFailed)).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Save and check' })).toBeEnabled();
+    await waitFor(() => expect(screen.getByRole('button', { name: en.lookAgain })).toBeEnabled());
+    expect(screen.getByRole('alert')).toHaveTextContent(en.cantTellSaved);
+    expect(screen.queryByText(en.saveFailed)).toBeNull();
+    expect(sent()).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: en.close }));
     expect(closed).toHaveBeenCalledWith(true);
   });
 
-  it('says at once it could not save when Orbit itself answered with an error and nothing changed', async () => {
+  it('stays uncertain when Orbit answered with an error and nothing changed', async () => {
     answers([said({ error: 'Internal server error' }, 500)], [{ reconnectedAt: BEFORE }]);
     open();
-    expect(await screen.findByRole('alert')).toHaveTextContent(en.saveFailed);
-    expect(screen.queryByRole('button', { name: en.lookAgain })).toBeNull();
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
+    expect(screen.getByRole('button', { name: en.lookAgain })).toBeEnabled();
   });
 
   it('says it cannot tell when the App cannot be read either, and looks again without saving again', async () => {
-    answers([new Error('network')], [null, null, checked('accepted')]);
+    answers([new Error('network')], [null, checked('accepted')]);
     open();
     expect(await screen.findByRole('alert')).toHaveTextContent(en.cantTellSaved);
     expect(screen.queryByRole('button', { name: 'Save and check' })).toBeNull();

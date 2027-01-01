@@ -355,7 +355,9 @@ type CheckoutJob = Prisma.AppPageJobGetPayload<{ include: typeof CHECKOUT_JOB }>
 function checkoutTerms(job: CheckoutJob | null, seesLatest: boolean, displayed: number | null | 'order_made') {
   const connection = job?.connection;
   if (!job || job.status !== 'active' || !connection || connection.kind !== 'direct') return null;
-  if (connection.signInLostAt) return null;
+  // A new checkout cannot start. For an existing order keep checking its original terms:
+  // runStart defers a refused key without contacting the service or closing the order.
+  if (connection.signInLostAt && displayed !== 'order_made') return null;
   if (job.artifact.expiresAt && job.artifact.expiresAt.getTime() <= Date.now()) return null;
   const definition = definitionOf(connection);
   // An app with test and live keys needs to know which one this key is: a payment is never taken with a key of a kind it could not tell

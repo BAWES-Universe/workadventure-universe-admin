@@ -2,6 +2,10 @@
  * POST /api/bots/:id/mcp-servers/:serverId/key: replacing a Brick's own key. Checked first; a refused key leaves the saved one.
  */
 import { NextRequest } from 'next/server';
+import { GET } from '@/app/api/bots/[id]/mcp-servers/route';
+import { getSessionUser } from '@/lib/auth-session';
+import { canManageBotMcpServers } from '@/lib/bot-permissions';
+import { KEY_SAVE_LIMIT_MS } from '@/lib/mcp/test-result';
 import { POST } from '@/app/api/bots/[id]/mcp-servers/[serverId]/key/route';
 import { prisma } from '@/lib/db';
 import { checkMcpApp } from '@/lib/mcp/check-app';
@@ -13,12 +17,19 @@ jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => nul
 jest.mock('@/lib/bot-permissions', () => ({ canManageBotMcpServers: jest.fn() }));
 jest.mock('@/lib/encryption', () => ({ encryptApiKey: (value: string) => `enc:${value}`, decryptApiKey: (value: string) => value.replace(/^enc:/, '') }));
 jest.mock('@/lib/mcp/check-app', () => ({ ...jest.requireActual('@/lib/mcp/check-app'), checkMcpApp: jest.fn() }));
-jest.mock('@/lib/mcp/record-check', () => ({ recordCheck: jest.fn(), storedResult: jest.fn(() => ({ kept: true })) }));
+jest.mock('@/lib/mcp/record-check', () => ({ ...jest.requireActual('@/lib/mcp/record-check'), recordCheck: jest.fn() }));
 jest.mock('@/lib/tool-signin', () => ({ markToolReconnected: jest.fn() }));
-jest.mock('@/lib/db', () => ({ prisma: { botMcpServer: { findUnique: jest.fn(), updateMany: jest.fn(), update: jest.fn() } } }));
+jest.mock('@/lib/db', () => ({
+  prisma: {
+    botMcpServer: { findUnique: jest.fn(), findMany: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
+    bot: { findUnique: jest.fn(async () => ({ id: 'b1' })) },
+    user: { findUnique: jest.fn(async () => ({ email: 'owner@example.test' })) },
+  },
+}));
 
 const db = prisma.botMcpServer as unknown as Record<'findUnique' | 'updateMany' | 'update', jest.Mock>;
 const check = checkMcpApp as jest.Mock;
+const keySaveId = '5fe22991-af68-4372-a798-010e8e22e3b7';
 const ROW = { id: 's1', botId: 'b1', connectionId: null, serverUrl: 'https://stitch.googleapis.com/mcp', authType: 'api-key', authConfig: 'enc:old', headers: null as Record<string, string> | null, keyHeader: 'X-API-Key' as string | null };
 const call = async (body: unknown, token = 'token') => {
   const response = await POST(
@@ -41,13 +52,17 @@ it('saves a key the app accepts, under the header chosen, and records it', async
   expect(body).toMatchObject({ saved: true, check: 'accepted' });
   expect(check).toHaveBeenCalledWith(expect.objectContaining({ authConfig: 'enc:new', keyHeader: null }));
   // Google's own name is not stored: it keeps following the address
-  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:new', keyHeader: null, reconnectedAt: expect.any(Date), lastWorkedAt: null });
+  expect(db.updateMany.mock.calls[0][0].data).toEqual({
+    authConfig: 'enc:new', keyHeader: null, reconnectedAt: expect.any(Date), lastWorkedAt: null,
+    lastTestedAt: expect.any(Date), lastTestResult: expect.objectContaining({ check: 'accepted' }),
+  });
+  expect(db.updateMany.mock.calls[0][0].data.lastTestResult).not.toHaveProperty('keySaveId');
   expect(db.updateMany.mock.calls[0][0].where).toMatchObject({ authConfig: 'enc:old', keyHeader: 'X-API-Key' });
   const savedAt = db.updateMany.mock.calls[0][0].data.reconnectedAt as Date;
   expect(markToolReconnected).toHaveBeenCalledWith('s1', null, savedAt);
   expect((recordCheck as jest.Mock).mock.calls[0][3].getTime()).toBe(savedAt.getTime() + 1);
-  // The Test is kept only while this key is still the one saved
-  expect(db.updateMany.mock.calls[1][0].where).toMatchObject({ authConfig: 'enc:new', keyHeader: null });
+  expect(db.updateMany).toHaveBeenCalledTimes(1);
+  expect((recordCheck as jest.Mock).mock.calls[0][4].server).toMatchObject({ authConfig: 'enc:new', keyHeader: null, connectionId: null });
 });
 
 it('sends no key to an address without https', async () => {
@@ -67,11 +82,11 @@ it('does not save a key the app refuses: the one in use stays', async () => {
   expect(recordCheck).not.toHaveBeenCalled();
 });
 
-it('writes nothing when the check outran its limit, so a page that lost the answer is not proved wrong later', async () => {
+it('starts no write when the check outran its limit', async () => {
   let now = 1_000_000;
   const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
   check.mockImplementation(async () => {
-    now += 120_000;
+    now += KEY_SAVE_LIMIT_MS;
     return { success: true, check: 'accepted', toolCount: 1, toolNames: [] };
   });
   const { body } = await call({ key: 'new' });
@@ -80,9 +95,66 @@ it('writes nothing when the check outran its limit, so a page that lost the answ
   expect(db.updateMany).not.toHaveBeenCalled();
 });
 
+it('waits for a pending write across the time limit and reads this save back through the App list', async () => {
+  let now = 1_000_000;
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  let commit!: () => void;
+  let started!: () => void;
+  const writing = new Promise<void>((resolve) => { started = resolve; });
+  db.updateMany.mockImplementationOnce(() => new Promise((resolve) => {
+    commit = () => resolve({ count: 1 });
+    started();
+  }));
+  try {
+    const done = jest.fn();
+    const saving = call({ key: 'new', keySaveId }).then(done);
+    await writing;
+    now += KEY_SAVE_LIMIT_MS * 2;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(done).not.toHaveBeenCalled();
+    commit();
+    await saving;
+    expect(done).toHaveBeenCalledWith({ status: 200, body: expect.objectContaining({ saved: true }) });
+  } finally {
+    clock.mockRestore();
+  }
+
+  expect(db.updateMany).toHaveBeenCalledTimes(1);
+  const { data } = db.updateMany.mock.calls[0][0];
+  expect(data).toMatchObject({ authConfig: 'enc:new', lastTestedAt: data.reconnectedAt, lastTestResult: { keySaveId, check: 'accepted' } });
+  const readApp = async (authConfig: string) => {
+    (getSessionUser as jest.Mock).mockResolvedValueOnce({ id: 'owner' });
+    (canManageBotMcpServers as jest.Mock).mockResolvedValueOnce(true);
+    (prisma.botMcpServer.findMany as jest.Mock).mockResolvedValueOnce([{ ...ROW, ...data, authConfig }]);
+    const list = await GET(new NextRequest('http://localhost/api/bots/b1/mcp-servers'), { params: Promise.resolve({ id: 'b1' }) });
+    const [app] = await list.json();
+    return app;
+  };
+  const app = await readApp('enc:new');
+  expect(app.lastTestResult).toMatchObject({ keySaveId, check: 'accepted', success: true, testRevision: app.testRevision });
+  expect(app).not.toHaveProperty('authConfig');
+  expect((await readApp('enc:newer')).lastTestResult).toBeNull();
+});
+
+it('leaves an uncertain write outcome indeterminate', async () => {
+  db.updateMany.mockRejectedValueOnce(new Error('lost database connection'));
+  const { body, status } = await call({ key: 'new', keySaveId });
+  expect(status).toBe(500);
+  expect(body).not.toHaveProperty('saved');
+  expect(recordCheck).not.toHaveBeenCalled();
+});
+
+it('only accepts an opaque UUID as a save id', async () => {
+  expect((await call({ key: 'new', keySaveId: 'bad id' })).status).toBe(400);
+  expect(db.updateMany).not.toHaveBeenCalled();
+});
+
 it('keeps the saved key when only the header name changes', async () => {
-  await call({ header: 'X-Goog-Api-Key' });
-  expect(db.updateMany.mock.calls[0][0].data).toEqual({ authConfig: 'enc:old', keyHeader: null, reconnectedAt: expect.any(Date), lastWorkedAt: null });
+  await call({ header: 'X-Goog-Api-Key', keySaveId });
+  expect(db.updateMany.mock.calls[0][0].data).toEqual({
+    authConfig: 'enc:old', keyHeader: null, reconnectedAt: expect.any(Date), lastWorkedAt: null,
+    lastTestedAt: expect.any(Date), lastTestResult: expect.objectContaining({ keySaveId, check: 'accepted' }),
+  });
 });
 
 it('saves a key that cannot be checked and says so', async () => {
@@ -206,8 +278,8 @@ it.each(['APIKeyInvalid', 'Your permissions are missing', 'No valid tokens', 'Un
 );
 
 
-it('says the key was saved when only keeping what the check found fails', async () => {
-  db.updateMany.mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(new Error('db down'));
+it('says the key was saved when only recording the check in the sign-in state fails', async () => {
+  (recordCheck as jest.Mock).mockRejectedValueOnce(new Error('db down'));
   const { status, body } = await call({ key: 'new' });
   expect(status).toBe(200);
   expect(body).toMatchObject({ saved: true });
