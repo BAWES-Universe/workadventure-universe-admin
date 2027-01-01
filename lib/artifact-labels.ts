@@ -28,10 +28,15 @@ export function artifactKindName(kind: ArtifactKind): string {
   }
 }
 
+// "Brick" as a word of its own, or starting one inside "BigBossBrick". Not the end of "Kubrick". No lookbehind:
+// older Safari cannot read it.
+const SAYS_BRICK = /(?:^|[^\p{L}])(?:bricks?|(?:ال)?بريك)(?!\p{L})/iu;
+const JOINED_BRICK = /\p{Ll}Bricks?(?!\p{L})/u;
+
 /** A Brick's name as a credit says it: "Midas Brick", so people know Midas is a Brick. A name that already says so is left as it is. */
 export function brickCalled(name: string): string {
   const said = name.trim();
-  return !said || /(bricks?|بريك)(?!\p{L})/iu.test(said) ? said : `${said} Brick`;
+  return !said || SAYS_BRICK.test(said) || JOINED_BRICK.test(said) ? said : `${said} Brick`;
 }
 
 /** Who a page is by, as its link shows it: the person with their Brick, or the Brick alone when there is no name to show. */

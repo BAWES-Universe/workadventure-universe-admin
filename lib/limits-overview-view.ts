@@ -14,6 +14,8 @@ export interface SharedLimit {
   /** As saved: millionths of a dollar, or seconds for voice. Null when nobody has set one. */
   limit: number | null;
   used: number;
+  /** No room for one more use, though the sum may say a little is left. */
+  full?: boolean;
   /** Only the funding account can edit this budget. */
   accountBudget?: boolean;
 }
@@ -41,6 +43,7 @@ export interface RanOut {
 }
 
 export interface LimitsOverview {
+  universeAi?: UniverseAiMonth | null;
   each: {
     aiReplies: { signedIn: number; guest: number; windowHours: number };
     computers: MoneyDefaultView;
@@ -59,7 +62,7 @@ export const SHARED_NAME: Record<SharedKey, string> = { apps: 'Apps', computers:
 export function sharedState(row: SharedLimit, ar = false): { words: string; share: number | null } {
   if (row.limit === null) return { words: ar ? 'غير محدد' : 'Not set', share: null };
   if (row.limit === 0) return { words: ar ? 'محدد بصفر' : 'Set to 0', share: null };
-  const share = Math.min(1, Math.max(0, row.used / row.limit));
+  const share = row.full ? 1 : Math.min(1, Math.max(0, row.used / row.limit));
   // Rounded down, so it never reads 100% while something is left, and agrees with the warnings
   const percent = Math.floor(share * 100);
   return { words: ar ? `استُخدم ${percent}٪` : `${percent}% used`, share };
@@ -89,4 +92,22 @@ export function ranOutWords(stat: RanOut, ar = false): string {
   const who = (count: number) => (stat.of === null ? `${count.toLocaleString('en')} ${count === 1 ? 'person' : 'people'}` : `${count.toLocaleString('en')} of ${stat.of.toLocaleString('en')} people`);
   const first = stat.count === null ? null : `${who(stat.count)} ran out ${stat.period}.`;
   return [first, stat.most === null ? null : MOST_WORDS[stat.most]].filter(Boolean).join(' ');
+}
+
+/** Monthly figures are read-only and independent of the shared limits. */
+export interface UniverseAiMonth {
+  spentMicros: number | null;
+  priced: number;
+  unpriced: number;
+}
+
+export function universeAiMonthWords(month: UniverseAiMonth, ar: boolean): string {
+  const { spentMicros, unpriced } = month;
+  const amount = spentMicros === null
+    ? (ar ? 'السعر غير معروف' : 'No known price')
+    : new Intl.NumberFormat(ar ? 'ar-SA' : 'en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6 }).format(spentMicros / 1_000_000);
+  if (!unpriced) return amount;
+  const count = unpriced.toLocaleString(ar ? 'ar-SA' : 'en-US');
+  const missing = ar ? `عمليات بلا سعر معروف (${count})` : `${count} unpriced ${unpriced === 1 ? 'event' : 'events'}`;
+  return `${amount} · ${missing}`;
 }

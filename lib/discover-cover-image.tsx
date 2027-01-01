@@ -37,11 +37,11 @@ function drawn(service: string, html: string, size: 'card' | 'link'): Promise<Ui
 }
 
 /** What lib/fonts has letters for. Anything else, an emoji too, would be written as an empty box. */
-const UNWRITTEN = /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{M}\p{P}\p{Sc}\p{Zs}0-9٠-٩+=<>|~]|[\uFE00-\uFE0F\u20E3]/gu;
+export const UNWRITTEN = /[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{M}\p{P}\p{Sc}\p{Zs}0-9٠-٩+=<>|~°×÷±©®™\u0640\u200C]|[\uFE00-\uFE0F\u20E3]/gu;
 async function written(text: string, font: string, most: number) {
   const words = text.replace(UNWRITTEN, ' ').replace(/\s+/g, ' ').trim();
   if (!words) return null;
-  const pango = { text: `<span foreground="#17141f">${escapeHtml(words)}</span>`, font, width: 980, rgba: true };
+  const pango = { text: `<span foreground="#17141f">${escapeHtml(words)}</span>`, font, width: 980, rgba: true, wrap: 'word-char' as const };
   // At its own size, or as large as fits when that is too tall: a height alone would blow a short title up to fill it
   let drawn = await sharp({ text: { ...pango, dpi: 72 } }).png().toBuffer({ resolveWithObject: true });
   if (drawn.info.height > most) drawn = await sharp({ text: { ...pango, height: most } }).png().toBuffer({ resolveWithObject: true });

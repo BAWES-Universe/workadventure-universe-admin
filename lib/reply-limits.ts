@@ -50,7 +50,7 @@ export type Asker = 'guest' | 'member' | 'maker';
 
 export type ReplyAllowance =
   | { allowed: true }
-  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean; ownKey?: boolean };
+  | { allowed: false; limit: LimitKind; resetsAt: string; who: Asker; team?: boolean; ownKey?: boolean; noTime?: true };
 
 /** Where the reply would run, as the bot's AI credentials said: anything but the maker's own key is Universe AI. */
 export type ReplySource = 'universe-ai' | 'provider' | 'own-key';
@@ -81,6 +81,8 @@ type Check = {
   key: string;
   hours: number;
   limit: number;
+  /** No replies in the whole window, before any are kept back for text. Display only. */
+  noTime?: boolean;
   where: (since: Date) => Prisma.BotsAiUsageWhereInput;
   /** Which voice notes still on their way to a reply count against this limit too (see `ReplySlot`). */
   pending: PendingNotes;
@@ -183,12 +185,14 @@ export async function checkReplyAllowance(
     } else {
       // Extra replies given for the People page's "Give extra": more in each window while it runs
       const more = guest || !person.personId ? 0 : await extraFor(person.personId, 'replies', now);
+      const windowReplies = (guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1) + more;
       checks.push({
         kind: guest ? 'guest' : 'universe-ai',
         key: `ua:${personKey}`,
         hours: limits.windowHours,
         // The replies kept for text grow with the window: they are taken off the window the person really has, after its multiple
-        limit: room((guest ? limits.guest : signedIn) * (extra?.multiplier ?? 1) + more),
+        limit: room(windowReplies),
+        noTime: !guest && windowReplies <= 0,
         // Every Universe AI reply this person got, from any bot: a reply no personal key paid for
         where: (since) => ({ ...personRows, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: since } }),
         pending: { personKey, notOwnKey: true },
@@ -233,7 +237,7 @@ export async function checkReplyAllowance(
     }
     // The People page lists who ran out of their Universe AI replies
     if (!greeting && check.kind === 'universe-ai' && person.personId) await recordLimitStop({ product: 'replies', personId: person.personId, botId: bot.id, reason: 'person' }, now);
-    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}) };
+    return { allowed: false, limit: check.kind, resetsAt: resetsAt.toISOString(), who, ...(check.noTime ? { noTime: true as const } : {}), ...(team ? { team: true, ...(ownKey ? { ownKey } : {}) } : {}) };
   }
   // A caller that counts again under its own lock (`collect`) closes the ask itself, once the reply is really theirs
   if (!collect && source !== 'own-key' && person.personId) await closeRepliesAsk(person.personId, now);
