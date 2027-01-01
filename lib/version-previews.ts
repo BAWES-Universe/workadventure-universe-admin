@@ -14,13 +14,14 @@ import {
   previewKey,
   selected,
   serviceAddress,
+  serviceUp,
   soon,
   takePicture,
   typeset,
   type Keys,
 } from './artifact-picture';
 import { takeClip } from './artifact-clip';
-import { scheduleClips, backfillPreviews, claimPreview, enqueuePreview, finishPreview, type PreviewJob } from './preview-queue';
+import { scheduleClips, backfillPreviews, claimPreview, enqueuePreview, finishPreview, postponePreview, type PreviewJob } from './preview-queue';
 
 type Version = { id: string; fileKey: string; pictures: unknown; choice?: string; blank?: boolean; line?: string | null };
 export type Renditions = Record<string, Uint8Array>;
@@ -227,6 +228,11 @@ async function drain(kind: 'still' | 'clip') {
   for (let i = 0; i < 10; i++) {
     const job = await claimPreview(kind);
     if (!job) break;
+    const service = kind === 'still' && serviceAddress();
+    if (service && !(await serviceUp(service))) {
+      await postponePreview(job);
+      break;
+    }
     let success = false;
     try {
       success = await work(job, artifactFiles);

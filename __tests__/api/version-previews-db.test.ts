@@ -5,6 +5,8 @@
  *   ROLES_DB_TEST=yes DATABASE_URL=postgres://... npx jest --runInBand __tests__/api/version-previews-db.test.ts
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { previewKey } from '@/lib/artifact-picture';
 import { changeArtifact, editVersionPicture, publishArtifact, restoreVersion, setArtifactDiscover, setSharing, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
@@ -209,9 +211,19 @@ run('pictures and origins, in a real database', () => {
     const target = item.versions[0].id;
     await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
     expect(await still(target)).toMatchObject({ state: 'waiting' });
-    process.env.ARTIFACT_PICTURES_URL = 'http://pictures.test';
+    // While the service does not answer, the job waits for later with no try spent
+    let up = false;
+    const service = createServer((_, answer) => answer.writeHead(up ? 200 : 503).end());
+    await new Promise<void>((done) => service.listen(0, '127.0.0.1', done));
+    process.env.ARTIFACT_PICTURES_URL = `http://127.0.0.1:${(service.address() as AddressInfo).port}`;
     startPreviews();
     const until = Date.now() + 8000;
+    const postponed = async () => (await still(target))!.notBefore.getTime() > Date.now() + 5000;
+    while (!(await postponed()) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
+    expect(await still(target)).toMatchObject({ state: 'waiting', tries: 0, lease: null });
+    expect(await postponed()).toBe(true);
+    up = true;
+    await prisma.previewJob.updateMany({ where: { target }, data: { notBefore: new Date() } });
     while ((await still(target)) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
     const timers = globalThis as { universePreviews?: ReturnType<typeof setInterval>; previewWorkers?: number };
     clearInterval(timers.universePreviews);
@@ -220,6 +232,7 @@ run('pictures and origins, in a real database', () => {
     await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
     while (timers.previewWorkers && Date.now() < until + 8000) await new Promise((done) => setTimeout(done, 100));
     expect(timers.previewWorkers).toBe(0);
+    await new Promise((done) => service.close(done));
     expect(await still(target)).toBeNull();
     await backfillPreviews();
     expect(await still(target)).toBeNull();

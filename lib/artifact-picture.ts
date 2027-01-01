@@ -134,6 +134,15 @@ export function pictureDocument(content: string, kind: ArtifactKind): string {
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">${style}${content}`;
 }
 
+/** Does it answer at all? Asked before a page's try is spent, so a service that restarts costs no page its picture. */
+export async function serviceUp(service: string): Promise<boolean> {
+  const { address, headers } = reach(service);
+  return fetch(`${address}/health`, { headers, signal: AbortSignal.timeout(3000) }).then(
+    (response) => response.ok,
+    () => false,
+  );
+}
+
 export async function takePicture(
   service: string,
   document: string,
