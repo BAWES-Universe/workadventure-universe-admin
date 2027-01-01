@@ -73,11 +73,11 @@ export interface InstantPause {
   failures?: InstantFailures;
 }
 
-export interface InstantFailures {
+export type InstantFailures = {
   count: number;
   total: number;
   toolkit: string;
-}
+};
 
 const kept = (value: { failures?: unknown }): Pick<InstantPause, 'failures'> => {
   const one = value.failures as Partial<InstantFailures> | undefined;

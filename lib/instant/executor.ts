@@ -1057,9 +1057,12 @@ export async function evaluatePause(now: Date = new Date()): Promise<boolean> {
       // The App with most of them, for the Status card: the same runs as the two counts
       const byApp = new Map<string, number>();
       const theirs: Prisma.InstantRunWhereInput = { OR: [{ state: 'failed', finishedAt: { gte: since } }, { id: { in: refunded.map((one) => one.runId) }, state: 'succeeded', finishedAt: { gte: since } }] };
-      for (const [where, sign] of [[{ AND: [theirs, notInvalid] }, 1], [{ AND: [theirs, old, notInvalid] }, -1]] as const) {
-        for (const row of await tx.instantRun.groupBy({ by: ['toolkit'], where, _count: { _all: true } })) byApp.set(row.toolkit, (byApp.get(row.toolkit) ?? 0) + sign * row._count._all);
-      }
+      const tally = async (where: Prisma.InstantRunWhereInput, sign: 1 | -1): Promise<void> => {
+        const rows = await tx.instantRun.groupBy({ by: ['toolkit'], where, orderBy: { toolkit: 'asc' }, _count: { id: true } });
+        for (const row of rows) byApp.set(row.toolkit, (byApp.get(row.toolkit) ?? 0) + sign * row._count.id);
+      };
+      await tally({ AND: [theirs, notInvalid] }, 1);
+      await tally({ AND: [theirs, old, notInvalid] }, -1);
       return { done, failed, givenBack, toolkit: Array.from(byApp).sort((a, b) => b[1] - a[1])[0]?.[0] };
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
