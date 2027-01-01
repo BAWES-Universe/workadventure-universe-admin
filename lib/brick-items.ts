@@ -415,8 +415,13 @@ function maySayWait(cadence: Cadence | null, timeZone: string, noUsage: boolean,
 const NOT_HELD = { heldSince: null, heldToldAt: null, heldNoticeAt: null, heldNoUsage: false } as const;
 
 /**
- * A wait that ends because the check goes on: nothing is held or owed, and that they were told of it is kept, dated from now. It is the
- * same news until a run of the check says something to them (`finishRun`), so a run that only waits again adds no message.
+ * A goal that runs whenever usage is back and then has to wait again is the same news: its person was told, and is not told again until
+ * it has gone this long without waiting (a technical limit on repeated messages).
+ */
+const QUIET_AFTER_WAIT_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A wait that ends because the check goes on: nothing is held or owed, and when they were told of it is kept, counted from now.
  * Having no usage at all is other news than a share that is used up, so that one is not kept.
  */
 const waitOver = (item: { heldSince: Date | null; heldToldAt: Date | null; heldNoUsage: boolean }, now: Date) => ({
@@ -1483,12 +1488,15 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             const noUsage = !!room.noUsage;
             // A wait that turned from "used up" (which named a time) to "none", or back, is a new one: what was said no longer holds
             const turned = (item.heldSince !== null || item.heldToldAt !== null) && item.heldNoUsage !== noUsage;
+            // Told of an earlier wait, and a long enough while without one since: this one is news again
+            const newsAgain = item.heldSince === null && item.heldToldAt !== null && now.getTime() - item.heldToldAt.getTime() >= QUIET_AFTER_WAIT_MS;
+            const fresh = turned || newsAgain;
             const since = turned ? now : (item.heldSince ?? now);
-            const toldAt = turned ? null : item.heldToldAt;
-            const noticeAt = turned ? null : item.heldNoticeAt;
+            const toldAt = fresh ? null : item.heldToldAt;
+            const noticeAt = fresh ? null : item.heldNoticeAt;
             // Words for "none" need a bot server that has them: until one asks, the notice stays owed
             const owed = (!noUsage || accepts.noUsageNotice) && toldAt === null && (noticeAt === null || noticeAt.getTime() <= now.getTime() - noticeRetry);
-            await tx.brickItem.update({ where: { id }, data: { nextDueAt: resumesAt, heldSince: since, heldNoUsage: noUsage, ...(turned ? { heldToldAt: null, heldNoticeAt: null } : {}), ...(owed ? { heldNoticeAt: now } : {}) } });
+            await tx.brickItem.update({ where: { id }, data: { nextDueAt: resumesAt, heldSince: since, heldNoUsage: noUsage, ...(fresh ? { heldToldAt: null, heldNoticeAt: null } : {}), ...(owed ? { heldNoticeAt: now } : {}) } });
             if (owed) {
               const owner = await tx.user.findUniqueOrThrow({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
               notice = { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: resumesAt.toISOString(), waitId: since.toISOString(), ...(room.noUsage ? { noUsage: true as const } : {}) };
@@ -1896,10 +1904,6 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       }
       lookedAgain = over ? (readDeliveredReport(said!.deliveredReport)?.result ?? null) : null;
     }
-    // This run said something to them since they were told of a wait: the next wait is news again. Not while a newer wait is under way,
-    // and not from a run taken before they were told
-    const saidSomething = report.state === 'done' && (report.outcome === 'spoke' || askPerson !== null || run.deliveredEventId !== null);
-    if (saidSomething && item.heldSince === null && item.heldToldAt && run.claimedAt >= item.heldToldAt) data.heldToldAt = null;
     if (oneOffSent || watchSpoke || lookedAgain !== null) {
       // A look that found nothing says nothing of its own: what the watch last said stays
       Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: lookedAgain ?? report.result ?? item.result, ...NOT_HELD, revision: { increment: 1 } });
