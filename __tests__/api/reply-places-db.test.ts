@@ -21,7 +21,7 @@ import { POST as placesRoute } from '@/app/api/bots/reply-places/route';
 import { ensureDefaultBrick } from '@/lib/brick-default';
 import { NORMAL_LOOK, checkRun, claimWork, createItem, finishRun } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
-import { checkReplyAllowance } from '@/lib/reply-limits';
+import { checkReplyAllowance, replyRoomNow } from '@/lib/reply-limits';
 import { givePlacesBack, renewPlaces } from '@/lib/reply-places';
 import { countedSince } from '@/lib/usage-window';
 
@@ -101,6 +101,16 @@ run('a reply holds its place while it is being made', () => {
     expect(after).toMatchObject({ allowed: false, limit: 'universe-ai' });
     expect(after).not.toHaveProperty('waiting');
     expect(await ranOut()).toBe(1);
+  });
+
+  it('counts a reply by when it was asked for when working out whether there is room now', async () => {
+    const who = await person('rproom');
+    const limits = { signedIn: 1, windowHours: 5 };
+    // Finished inside this window, asked for before it began
+    await prisma.botsAiUsage.create({ data: { botId: who.brickId, providerId: 'universe-ai', talkedPersonId: who.id, channel: 'dm', timestamp: at(MIN), countedAt: at(-MIN) } });
+    expect(await replyRoomNow(prisma, who.id, limits, at(2 * MIN))).toBe(true);
+    await used(who, 1);
+    expect(await replyRoomNow(prisma, who.id, limits, at(2 * MIN))).toBe(false);
   });
 
   it('gives the last place of what a Brick’s guests share to one of them', async () => {

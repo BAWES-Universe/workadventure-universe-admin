@@ -135,7 +135,7 @@ export async function replyRoomNow(db: Prisma.TransactionClient, personId: strin
   const total = (await repliesPerWindowFor(personId, limits.signedIn, now, db)) * (extra?.multiplier ?? 1) + (await readExtraFor(personId, 'replies', now, db));
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${personId}` }, select: { startedAt: true } });
   if (!window || window.startedAt.getTime() + limits.windowHours * HOUR <= now.getTime()) return total > 0;
-  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, timestamp: { gte: window.startedAt } } });
+  const used = await db.botsAiUsage.count({ where: { talkedPersonId: personId, keyOwnerId: null, error: false, greeting: false, imageRead: false, ...countedSince(window.startedAt) } });
   return used < total;
 }
 
