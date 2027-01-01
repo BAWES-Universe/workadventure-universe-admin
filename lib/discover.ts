@@ -1237,6 +1237,10 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
       data: { state, reasonCode: outcome.reason, checkQueuedAt: null, askedGen: null, listedAt: null, ...(outcome.kind === 'needs_changes' ? { heldReason: outcome.reason } : {}) },
     });
     await logListing(tx, item, listing, listing.state, state, outcome.reason, null);
+    // The maker's Brick says so once (lib/discover-notices): for a page, and only for a "no" a person can act on
+    if (ref.kind === 'artifact' && isRefused({ state, reasonCode: outcome.reason, heldReason: outcome.kind === 'needs_changes' ? outcome.reason : null })) {
+      await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'notice', data: { version: listing.versionNumber, reason: outcome.reason } } });
+    }
     return { accepted: true as const, state };
   };
   const answer = async (tx: Db): Promise<Accepted> => {
