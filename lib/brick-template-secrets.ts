@@ -94,8 +94,12 @@ function readOn(text: string, at: number, target: number, open: Lexical): { at: 
   return { at, open };
 }
 
-/** What a long program is in at `to`, read on from `from`: for a caller that looks through it a piece at a time. */
-export const lexicalAt = (text: string, from: number, to: number, open: Lexical): Lexical => readOn(text, from, to, open).open;
+/**
+ * What a long program is in at `to`, read on from `from`: for a caller that looks through it a piece at a time. `at` is where the
+ * reading got to, one past `to` when a mark of two letters stood across it: the next piece starts there, or it reads the second
+ * letter again as a mark of its own.
+ */
+export const lexicalAt = (text: string, from: number, to: number, open: Lexical): { at: number; open: Lexical } => readOn(text, from, to, open);
 
 /**
  * The same question over the whole text, however far back the comment or string opened: one pass, read forward only, so the

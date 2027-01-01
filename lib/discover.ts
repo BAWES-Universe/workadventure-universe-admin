@@ -1146,7 +1146,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         assertShelfFits(asked, ref.kind);
         if (asked.retiredAt) autoShelf = null;
       }
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
+      // A later answer that keeps it listed (another shelf, say) keeps the time it went on Discover
+      const listedAt = listing.state === 'on_discover' ? listing.listedAt ?? now : now;
+      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt } });
       if (outcome.shelfId !== undefined) {
         const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);

@@ -149,8 +149,8 @@ function holdsSecret(source: string, { code = false } = {}): boolean {
     const next = end - SCAN_OVERLAP;
     const space = Math.max(text.lastIndexOf(' ', next), text.lastIndexOf('\n', next));
     const start = space > next - SCAN_OVERLAP ? space + 1 : next;
-    if (code) open = lexicalAt(text, from, start, open);
-    from = start;
+    if (code) ({ at: from, open } = lexicalAt(text, from, start, open));
+    else from = start;
   }
 }
 // With `runs`, what stands in a <script> is read for keys as a program: there a name like "token" set to something worked out is no key
