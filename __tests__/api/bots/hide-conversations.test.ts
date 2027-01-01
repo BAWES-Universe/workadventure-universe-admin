@@ -43,7 +43,9 @@ jest.mock('@/lib/db', () => ({
     botFileCounter: { upsert: jest.fn() },
     botsMetric: { deleteMany: jest.fn() },
     botsTestResult: { deleteMany: jest.fn() },
+    driveTrash: { findMany: jest.fn() },
     brickPurge: { count: jest.fn() },
+    brickCorrection: { deleteMany: jest.fn() },
   },
 }));
 
@@ -91,6 +93,7 @@ beforeEach(() => {
   );
   // No Brick in these tests was purged
   db.brickPurge.count.mockResolvedValue(0);
+  db.driveTrash.findMany.mockResolvedValue([]);
   db.botsConversation.findMany.mockResolvedValue([TRANSCRIPT]);
   db.botsConversation.count.mockResolvedValue(1);
   db.botsConversation.findFirst.mockResolvedValue({ endedAt: new Date(5) });
@@ -193,7 +196,7 @@ describe('on: nobody reads text, super admins included', () => {
     expect(response.status).toBe(200);
     expect(body).toMatchObject({ private: true, conversations: [], count: 0, replies: 12 });
     // As the Usage tab it points to: no failed replies and no looks at images
-    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { botId: 'bot-1', error: false, imageRead: false } });
+    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { botId: 'bot-1', error: false, imageRead: false, providerId: { not: null } } });
     expect(JSON.stringify(body)).not.toContain('secret plan');
     expect(db.botsConversation.findMany).not.toHaveBeenCalled();
     expect(await (await call(getConversationStats)).json()).toEqual({ botId: 'bot-1', private: true });
@@ -360,7 +363,7 @@ describe('the setting', () => {
     db.botsMemory.findMany.mockResolvedValue([{ id: 5, userName: 'Bob', isGuest: false, updatedAt: new Date(4000), user: null }]);
     const body = await (await call(getPrivacy)).json();
     expect(body).toMatchObject({ hidden: true, people: 3, lastUpdated: 9000, replies: 12, remembered: [{ id: 5, name: 'Bob', isGuest: false, updatedAt: 4000 }] });
-    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { botId: 'bot-1', error: false, imageRead: false } });
+    expect(db.botsAiUsage.count).toHaveBeenCalledWith({ where: { botId: 'bot-1', error: false, imageRead: false, providerId: { not: null } } });
     expect(JSON.stringify(body)).not.toContain('uuid-bob');
   });
 

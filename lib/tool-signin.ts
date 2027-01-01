@@ -32,6 +32,8 @@ export interface ToolSignInReport {
   onCall?: boolean;
   /** For "ok": the key or sign-in was used and accepted. Without it, only a list was read, which leaves a pasted key's `onCall` mark. */
   proven?: boolean;
+  /** Only the local Test path sets this. A routine list or late call cannot reopen a refused key. */
+  acceptedTest?: boolean;
 }
 
 function clampAt(at: Date | undefined, now = new Date()): Date {
@@ -241,7 +243,7 @@ export async function reportToolSignIn(botId: string, serverId: string, report: 
   // about a key that a real call was turned away with
   const ofThisKey = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] }] };
   const lost = await prisma.botMcpServer.updateMany({
-    where: { id: serverId, botId, signInLostAt: { lte: at }, ...ofThisKey, ...(report.proven ? {} : { NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } }) },
+    where: { id: serverId, botId, signInLostAt: { lte: at }, ...ofThisKey, ...(report.acceptedTest ? (report.proven ? {} : { NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } }) : { authType: 'oauth' }) },
     data: { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: new Date() },
   });
   const unanswered = lost.count === 1 ? { count: 0 } : await prisma.botMcpServer.updateMany({ where: { id: serverId, botId, noAnswerAt: { lte: at }, ...ofThisKey }, data: { noAnswerAt: null } });
@@ -307,16 +309,7 @@ export async function dropOrphanedToolSignInNotices(userId: string): Promise<voi
   }
 }
 
-/**
- * A good answer from a key: clears a "stopped working" mark, but only when the key is still the one that was used (a late answer from a
- * key that has been replaced says nothing about the new one) and only when the connection is marked right now (not as it was when the
- * call began, since another call may have reported a refusal in between).
- *
- * Every good answer is written down, as the moment the key was seen working, so a refusal seen before it that reports after it is old news
- * however close the two were (a write only once in a while would leave the moment of an earlier answer, and a refusal between the two would
- * count as the newest word). It is written first, then anything marked lost that is not newer than it is cleared in what is saved now: a
- * refusal that was saved between the read above and these writes is cleared, and one that comes after is refused by its own check.
- */
+/** Record a completed use against its version. Only a replacement or an accepted Test can clear a refused key. */
 export async function reportKeyWorked(connectionId: string, keyVersion: number, now: Date = new Date()): Promise<void> {
   const row = await prisma.appConnection.findUnique({ where: { id: connectionId }, select: { keyVersion: true, signInLostAt: true, noticesPendingAt: true } });
   if (!row || row.keyVersion !== keyVersion) return;
@@ -327,7 +320,7 @@ export async function reportKeyWorked(connectionId: string, keyVersion: number, 
   await prisma.appConnection.updateMany({ where: { id: connectionId, keyVersion, OR: [{ lastWorkedAt: null }, { lastWorkedAt: { lt: now } }] }, data: { lastWorkedAt: now } });
   const [lost] = await Promise.all([
     prisma.appConnection.updateMany({
-      where: { id: connectionId, keyVersion, signInLostAt: { lte: now } },
+      where: { id: connectionId, keyVersion, authType: 'oauth', signInLostAt: { lte: now } },
       data: { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: new Date() },
     }),
     prisma.appConnection.updateMany({ where: { id: connectionId, keyVersion, signInLostAt: null, noAnswerAt: { lte: now } }, data: { noAnswerAt: null } }),
@@ -362,7 +355,7 @@ export async function reportKeyNoAnswer(connectionId: string, at: Date): Promise
  * and a refusal seen before it is old news. A lost sign-in or a "didn't answer" seen before it is cleared; an app that was never
  * down is not marked as connected again. Null when the bot has no such server.
  */
-export async function noteToolWorked(botId: string, serverId: string, at?: Date, keyAt?: Date): Promise<{ changed: boolean } | null> {
+export async function noteToolWorked(botId: string, serverId: string, at?: Date, keyAt?: Date, acceptedTest = false): Promise<{ changed: boolean } | null> {
   const read = () =>
     prisma.botMcpServer.findFirst({
       where: { id: serverId, botId },
@@ -385,7 +378,7 @@ export async function noteToolWorked(botId: string, serverId: string, at?: Date,
     else await finishServerNotices(serverId);
     return { changed: false };
   }
-  return reportToolSignIn(botId, serverId, { state: 'ok', at: when, ...(keyAt ? { keyAt } : {}), proven: true });
+  return reportToolSignIn(botId, serverId, { state: 'ok', at: when, ...(keyAt ? { keyAt } : {}), proven: true, ...(acceptedTest ? { acceptedTest: true } : {}) });
 }
 
 /** The same report, for the connection a grant belongs to: its fields move, and the cards of every Brick that uses it follow. */
@@ -431,7 +424,7 @@ async function applyConnectionReport(connectionId: string, report: ToolSignInRep
   if (!proven) await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, OR: [{ listOpenedAt: null }, { listOpenedAt: { lt: keyAt } }] }, data: { listOpenedAt: keyAt } });
   const ofThisKey = { AND: [{ OR: [{ reconnectedAt: null }, { reconnectedAt: { lte: keyAt } }] }] };
   const lost = await prisma.appConnection.updateMany({
-    where: { id: connectionId, ...ofKey, signInLostAt: { lte: at }, ...ofThisKey, ...(proven ? {} : { NOT: { signInLostOnCall: true, authType: { not: 'oauth' }, source: { not: 'ready_made' } } }) },
+    where: { id: connectionId, ...ofKey, signInLostAt: { lte: at }, ...ofThisKey, ...(report.acceptedTest ? (proven ? {} : { NOT: { signInLostOnCall: true, authType: { not: 'oauth' }, source: { not: 'ready_made' } } }) : { authType: 'oauth' }) },
     data: { signInLostAt: null, signInLostStatus: null, noAnswerAt: null, noticesPendingAt: new Date() },
   });
   const unanswered = lost.count === 1 ? { count: 0 } : await prisma.appConnection.updateMany({ where: { id: connectionId, ...ofKey, noAnswerAt: { lte: at }, ...ofThisKey }, data: { noAnswerAt: null } });

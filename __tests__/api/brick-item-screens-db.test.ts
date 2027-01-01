@@ -99,6 +99,33 @@ run('goals and tasks screens, in a real database', () => {
     expect((await listAll(req('/api/bricks/items'))).status).toBe(401);
   });
 
+  it('slows a current repeating check once without moving its wait or its delivery', async () => {
+    const personA = await person('watch-owner');
+    const personB = await person('watch-other');
+    const item = await set(personA, { kind: 'watch', words: 'Watch', condition: 'Changed', cadence: { type: 'every', minutes: 60 } });
+    const heldSince = new Date(Date.now() - HOUR);
+    const marks = { heldSince, heldGoOnRef: 'first', heldDelivery: 'same', nextDueAt: new Date(Date.now() + HOUR) };
+    await prisma.brickItem.update({ where: { id: item.id }, data: marks });
+    const body = { action: 'slowHeld', waitId: heldSince.toISOString(), minutes: 720 };
+    const press = (extra = {}) => tap(req('/api/bricks/items', { method: 'PATCH', body: { ...body, ...extra } }), itemParams(personA.brickId, item.id));
+    signedInAs(personB.id);
+    expect((await press()).status).toBe(404);
+    signedInAs(personA.id);
+    expect((await press({ waitId: NOW.toISOString() })).status).toBe(409);
+    expect((await press({ minutes: 30 })).status).toBe(400);
+    expect((await press({ change: { words: 'other' } })).status).toBe(400);
+    const results = await Promise.all([press(), press()]);
+    expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+    expect((await press({ minutes: 480 })).status).toBe(409);
+    expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({
+      ...marks, cadence: { type: 'every', minutes: 720 },
+    });
+    await prisma.brickItem.update({ where: { id: item.id }, data: { heldNoUsage: true } });
+    expect((await press({ minutes: 1440 })).status).toBe(409);
+    await prisma.brickItem.update({ where: { id: item.id }, data: { heldNoUsage: false, heldSince: null } });
+    expect((await press({ minutes: 1440 })).status).toBe(409);
+  });
+
   it('leaves out the goals and tasks of a Brick that waits deleted, and gives them back, still paused, with Undo', async () => {
     const omar = await person('omar');
     const second = await makeBrick(omar.id, { name: 'Studio Brick' });

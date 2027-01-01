@@ -86,6 +86,7 @@ describe('our count and theirs', () => {
 describe('what was asked for', () => {
   it('names only what the answer says, and never takes an unnamed ask to be computer time', () => {
     expect(askedForLine('computer')).toBe('Computer time is used up for this month');
+    expect(askedForLine('tasks', 'Pip')).toBe('Universe AI replies for goals and tasks are used up for now · Asked by Pip');
     expect(askedForLine('apps', 'Pip')).toBe('Instant Apps credit is used up · Asked by Pip');
     expect(askedForLine(undefined, 'Pip')).toBe('Asked by Pip');
     expect(askedForLine(undefined)).toBe('');

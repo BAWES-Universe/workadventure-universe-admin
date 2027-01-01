@@ -585,8 +585,14 @@ run('using a key app, in a real database', () => {
     expect(notices[0].badge).toBe('Key stopped working');
     expect(notices[0].body).toContain('Replace key');
     expect(`${notices[0].title} ${notices[0].body}`).not.toMatch(/API|(bot|Brick)['’]s|MCP/);
-    // A call that works again clears it
-    mockSend.current = () => ({ status: 200 });
+    // A blocked key never makes a new call on its own.
+    const sent = jest.fn(() => ({ status: 200 }));
+    mockSend.current = sent;
+    expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(502);
+    expect(sent).not.toHaveBeenCalled();
+    expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).not.toBeNull();
+    const accepted = await openKeyForm({ ownerId: sara, connectionId: id });
+    await submitKey({ requestId: accepted.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` });
     expect((await call(saraBrick, app.serverId, app.definitionHash)).status).toBe(200);
     expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
     // Or a new key does, whatever else happened
@@ -685,7 +691,7 @@ run('using a key app, in a real database', () => {
       expect((await keyAppsOf(saraBrick))[0].working).toBe(true);
     });
 
-    it('clears a refusal another call reported while this one was out, and never one for a key that was replaced', async () => {
+    it('retains a refusal another call reported while this one was out', async () => {
       const id = await connectGateway();
       const [app] = await keyAppsOf(saraBrick);
       // Two calls at once: one refused, one accepted (the accepted one began when nothing was marked)
@@ -698,7 +704,7 @@ run('using a key app, in a real database', () => {
       };
       const [first, second] = await Promise.all([call(saraBrick, app.serverId, app.definitionHash), call(saraBrick, app.serverId, app.definitionHash)]);
       expect([first.status, second.status].sort()).toEqual([200, 502]);
-      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
+      expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).not.toBeNull();
     });
 
     it('keeps working with no allowance after the app is disconnected and connected again', async () => {

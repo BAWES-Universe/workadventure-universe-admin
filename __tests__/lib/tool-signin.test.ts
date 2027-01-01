@@ -314,18 +314,18 @@ describe('the bot server’s report', () => {
     const [, list, lost, unanswered] = db.botMcpServer.updateMany.mock.calls.map(([call]) => call);
     expect(list.data).toEqual({ listOpenedAt: T1 });
     // A list alone never clears a key turned away on a real call
-    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1), NOT: { signInLostOnCall: true, authType: { not: 'oauth' } } });
+    expect(lost.where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1), authType: 'oauth' });
     expect(unanswered.where).toEqual({ id: 's1', botId: 'bot-1', noAnswerAt: { lte: T1 }, ...ofThisKey(T1) });
     expect(unanswered.data).toEqual({ noAnswerAt: null });
     expect(addNotice).not.toHaveBeenCalled();
     expect(dismissed()).toEqual([]);
   });
 
-  it('"ok" from a call that worked clears a refusal met on a call too', async () => {
+  it('"ok" from a call that worked cannot clear a refused key outside Test', async () => {
     db.botMcpServer.findFirst.mockResolvedValue({ id: 's1' });
     db.botMcpServer.updateMany.mockResolvedValue({ count: 0 });
     await reportToolSignIn('bot-1', 's1', { state: 'ok', at: T1, proven: true });
-    expect(db.botMcpServer.updateMany.mock.calls[1][0].where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1) });
+    expect(db.botMcpServer.updateMany.mock.calls[1][0].where).toEqual({ id: 's1', botId: 'bot-1', signInLostAt: { lte: T1 }, ...ofThisKey(T1), authType: 'oauth' });
   });
 
   it('"ok" also clears a "didn’t answer" from before it, and tells nobody', async () => {

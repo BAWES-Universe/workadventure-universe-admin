@@ -41,7 +41,7 @@ it('says refused and nothing that contradicts it, with what to check', () => {
   card({ ...STITCH, signInLostAt: new Date().toISOString() }, false, replace);
   expect(screen.getByTestId('app-status')).toHaveTextContent('Key refused');
   expect(screen.getByTestId('app-card')).not.toHaveTextContent(/Connected|Sign-in|Working/);
-  expect(screen.getByTestId('app-what-to-check')).toHaveTextContent('Google apps look for X-Goog-Api-Key. This one is set to X-API-Key.');
+  expect(screen.getByTestId('app-what-to-check')).toHaveTextContent('This App looks for X-Goog-Api-Key. This one is set to X-API-Key.');
   fireEvent.click(screen.getByRole('button', { name: 'Replace key' }));
   expect(replace).toHaveBeenCalledTimes(1);
 });

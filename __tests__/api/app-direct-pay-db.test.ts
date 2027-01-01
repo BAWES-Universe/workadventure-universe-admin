@@ -81,6 +81,10 @@ const request = (path: string, init: { method?: string; body?: unknown; token?: 
 const params = <T extends Record<string, string>>(value: T) => ({ params: Promise.resolve(value) });
 const okCheck = { resolve: async () => [{ address: '93.184.216.34', family: 4 }], send: async () => ({ status: 404, redirected: false, body: '{}', truncated: false, contentType: null }) };
 
+async function replaceRefusedKey(id: string) {
+  const form = await openKeyForm({ ownerId: sara, connectionId: id });
+  await submitKey({ requestId: form.id, ownerId: sara, key: `sk_test_${randomUUID().replace(/-/g, '')}` }, okCheck);
+}
 async function connectGateway(ownerId = sara): Promise<{ id: string; serverId: string }> {
   const form = await openKeyForm({ ownerId, service: 'examplepay' });
   const { id } = await submitKey({ requestId: form.id, ownerId, key: KEY }, okCheck);
@@ -321,8 +325,10 @@ run('payments for pages, in a real database', () => {
       expect((await start(artifactId)).status).toBe(409);
       expect(await prisma.appPageOrder.findFirst({ where: { ownerId: sara } })).toMatchObject({ status: 'not_paid' });
       expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).not.toBeNull();
-      // A mark never blocks the next visitor: the service is asked again, and a good answer clears the mark
       const sent = gateway();
+      expect((await start(artifactId, '203.0.113.8')).status).toBe(409);
+      expect(sent).toHaveLength(0);
+      await replaceRefusedKey(id);
       expect((await start(artifactId, '203.0.113.8')).status).toBe(200);
       expect(sent.length).toBeGreaterThan(0);
       expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
@@ -378,7 +384,10 @@ run('payments for pages, in a real database', () => {
       gateway();
       const { orderId } = await checkout(artifactId);
       await prisma.appConnection.update({ where: { id }, data: { signInLostAt: new Date() } });
-      gateway({ record: (order) => paidRecord(order) });
+      const held = gateway({ record: (order) => paidRecord(order) });
+      expect((await settle(orderId))?.status).not.toBe('paid');
+      expect(held).toHaveLength(0);
+      await replaceRefusedKey(id);
       expect((await settle(orderId))?.status).toBe('paid');
       expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
     });
@@ -430,8 +439,10 @@ run('payments for pages, in a real database', () => {
       await prisma.appConnection.update({ where: { id }, data: { lastWorkedAt: new Date(Date.now() - 2 * 60_000) } });
       await settle(orderId);
       expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).not.toBeNull();
-      // Another page still gets its checkout, which clears the mark
-      gateway();
+      const sent = gateway();
+      expect((await start(second, '203.0.113.9')).status).toBe(409);
+      expect(sent).toHaveLength(0);
+      await replaceRefusedKey(id);
       expect((await start(second, '203.0.113.9')).status).toBe(200);
       expect((await prisma.appConnection.findUniqueOrThrow({ where: { id } })).signInLostAt).toBeNull();
     });
@@ -2140,7 +2151,7 @@ run('payments for pages, in a real database', () => {
       });
 
       it('an order in the long wait whose look was taken but could not be READ (an error, a timeout, a refusal, a page that is not a record, no state, a key that cannot be read) is tried again soon, never a week later; a look that was read keeps the age-based interval', async () => {
-        const { artifactId } = await pending();
+        const { artifactId, connectionId } = await pending();
         const longWait = (ref: string) => lostOrder(artifactId, word(), wish(), { status: 'not_paid', providerRef: ref, reconciled: false, createdAt: new Date(Date.now() - 40 * 24 * 3_600_000), closedAt: new Date(Date.now() - 39 * 24 * 3_600_000), nextLookAt: null });
         const nextIn = async (id: string) => (await prisma.appPageOrder.findUniqueOrThrow({ where: { id } })).nextLookAt!.getTime() - Date.now();
         const unreadable: Array<[string, (target: Sent) => Answered | Promise<Answered>]> = [
@@ -2160,6 +2171,20 @@ run('payments for pages, in a real database', () => {
           // Weekly is what its age would give: not read, so it is tried again within the quarter hour
           const left = await nextIn(order.id);
           expect({ name, soon: left > 0 && left <= 15 * 60_000 + 5_000 }).toEqual({ name, soon: true });
+          if (name === 'a 401') {
+            const refused = await longWait('chg_UR09');
+            const blockedLookup = jest.fn(answer);
+            mockSend.current = blockedLookup;
+            const lookups = await prisma.appKeyCall.count({ where: { ownerId: 'page-payments' } });
+            await verifyOrder(refused.id, undefined, undefined, { background: true });
+            expect(blockedLookup).not.toHaveBeenCalled();
+            expect(await prisma.appKeyCall.count({ where: { ownerId: 'page-payments' } })).toBe(lookups);
+            const wait = await nextIn(refused.id);
+            expect(wait).toBeGreaterThan(0);
+            expect(wait).toBeLessThanOrEqual(15 * 60_000 + 5_000);
+            mockSend.current = null;
+            await replaceRefusedKey(connectionId);
+          }
         }
         // A look that WAS read (still open at the service) keeps the interval its age gives
         const read = await longWait('chg_UR10');

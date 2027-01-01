@@ -4,7 +4,10 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { brickJson, brickOwner } from '@/lib/brick-api';
+import { changeSettings, instructionsChange, instructionsTooLong, readSettings, standingOf } from '@/lib/brick-members';
+import { bodyOf, peopleRoute } from '@/lib/brick-people-api';
 import { listBricks } from '@/lib/brick-default';
+import { brickLookSchema, brickNameSchema, coversEdit, expectedBrickSchema, matchesBrick } from '@/lib/brick-self';
 import { deleteBrick } from '@/lib/brick-delete';
 import { ownsBrick } from '@/lib/brick';
 import { checkAiProviderRef, checkBotModel, keyVersionOf, type ProbedKey } from '@/lib/ai-provider-ref';
@@ -13,6 +16,7 @@ import { keepToolCallSetting } from '@/lib/bot-config-helpers';
 import { clearBrickRefusals, lockKeysOfRun } from '@/lib/ai-key-refusals';
 import { clearBotRunsOnNotices } from '@/lib/notices';
 import { corsHeaders } from '@/lib/cors';
+import { answerLengthSchema, answerPartsChanged, answerSettingOf, withAnswerStamps } from '@/lib/bot-answer-length';
 
 export const runtime = 'nodejs';
 
@@ -24,8 +28,8 @@ export async function OPTIONS(request: NextRequest) {
  * How a Brick moves and what it does when it sees someone (the Behavior row on its page): only these keys of a bot's
  * behavior config can be sent, and each is merged into what is saved, so the rest of the config (what Apps and the other
  * parts keep there) is never replaced by a save from this page. `vision` is where its images go (the Mind row);
- * `showToolCalls` is "Show app use" (the Apps screen): whether chat shows which app it used. `answerLength` is how long
- * it answers (the Personality row): `short`, or `full` for as long as the question needs.
+ * `showToolCalls` is "Show app use" (the Apps screen): whether chat shows which app it used. `answerLength` is how much
+ * it says (the Personality row, lib/bot-answer-length.ts); the subjects asked for in chat (`answerTopics`) stay as saved.
  */
 const brickBehaviorConfigSchema = z
   .object({
@@ -40,7 +44,7 @@ const brickBehaviorConfigSchema = z
     pauseAtWaypoints: z.number().min(0).max(86_400),
     vision: z.unknown(),
     showToolCalls: z.boolean(),
-    answerLength: z.enum(['short', 'full']),
+    answerLength: answerLengthSchema,
   })
   .partial()
   .strict();
@@ -53,24 +57,47 @@ const brickBehaviorConfigSchema = z
  */
 const changeSchema = z
   .object({
-    name: z.string().trim().min(1, 'name cannot be empty').max(100, 'name must be at most 100 characters').optional(),
+    name: brickNameSchema.optional(),
     description: z.string().nullable().optional(),
     chatInstructions: z.string().nullable().optional(),
     enabled: z.boolean().optional(),
     /** Its look: a Brick look or a WOKA the game offers (the same check as when it is made). */
-    characterTextureId: z.string().trim().min(1).max(100, 'characterTextureId must be at most 100 characters').optional(),
+    characterTextureId: brickLookSchema.optional(),
     /** What it runs on: Universe AI or one of its owner's own keys, and the model on that key (null: the key's own). */
     aiProviderRef: z.string().max(100, 'aiProviderRef must be at most 100 characters').nullable().optional(),
     aiModel: z.string().trim().min(1, 'aiModel cannot be empty').max(255, 'aiModel must be at most 255 characters').nullable().optional(),
     behaviorType: z.enum(['idle', 'patrol', 'social']).optional(),
     behaviorConfig: brickBehaviorConfigSchema.optional(),
     companionTextureId: z.string().trim().min(1).max(100, 'companionTextureId must be at most 100 characters').nullable().optional(),
+    /**
+     * What the person was shown when they asked for this save (Undo on a "what changed" card): the save is made only while the
+     * Brick still is that, so it never puts old values over something changed since. Answers 409 when it is not.
+     */
+    expected: expectedBrickSchema.optional(),
   })
   .strict();
 
 /**
+ * GET /api/bricks/:id
+ * What a Brick is like, for someone who runs it: its name, line, what it is told to be like and its look. For anyone else
+ * the answer is the same as for a Brick that does not exist.
+ */
+export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  return peopleRoute(request, async (userId) => ({ brick: await readSettings(id, userId) }));
+}
+
+/** Someone who runs a Brick they do not hold changes what the team shares of it; anything else in the body is refused. */
+function changeShared(request: NextRequest, id: string) {
+  return peopleRoute(request, async (userId) => ({
+    brick: await changeSettings(id, userId, await bodyOf(request, changeSchema.pick({ name: true, description: true, chatInstructions: true, characterTextureId: true }).strict())),
+  }));
+}
+
+/**
  * PATCH /api/bricks/:id
- * A Brick's owner changes it. Only its owner: for anyone else, a super admin included, and for a bot that lives in a
+ * A Brick's owner changes it. Someone else who runs it (a shared Brick) can change its name, line, instructions and look,
+ * and gets those back (`changeShared`). For anyone else, a super admin included, and for a bot that lives in a
  * room, the answer is the same as for a Brick that does not exist. So is it for a Brick that waits deleted (game #1996):
  * nothing about it changes, its switch least of all, until Undo. Answers with the Brick's card as the Bricks page
  * shows it.
@@ -82,12 +109,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (owner.response) return owner.response;
 
     const brick = await prisma.bot.findUnique({ where: { id }, select: { id: true, roomId: true, ownerId: true, deletedAt: true, createdById: true, aiProviderRef: true, aiModel: true, behaviorConfig: true } });
+    if (brick && !ownsBrick(brick, owner.userId) && (await standingOf(id, owner.userId)) === 'runs') return changeShared(request, id);
     if (!brick || !ownsBrick(brick, owner.userId)) return brickJson(request, { error: 'Brick not found' }, 404);
 
     const parsed = changeSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) return brickJson(request, { error: 'Invalid input data', details: parsed.error.issues }, 400);
     const change = parsed.data;
-
+    if (change.expected && !coversEdit(change.expected, change)) return brickJson(request, { error: 'Invalid input data' }, 400);
 
     // What it runs on is the owner's own key or Universe AI, judged by the rules a room bot's are, with its owner in place of a
     // room: no lend, all of the key's models (lib/ai-key-pay.ts)
@@ -113,8 +141,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       // the same order, so a save here and an edit of its key at the same moment never wait on each other. Only a save that can move it needs them
       // A key a model was checked on is taken with them (before the Brick's row, in the same order): a save that moves the Brick onto it compares that key's row at commit, so an edit of that key waits here
       if (movesIt) await (probed ? lockKeysOfRun(id, tx, lockRef, owner.userId, probed.keyId) : lockKeysOfRun(id, tx, lockRef, owner.userId));
-      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
+      const held = await tx.$queryRaw<{ behavior_config: unknown; ai_provider_ref: string | null; ai_model: string | null; name: string; character_texture_id: string | null; chat_instructions: string | null }[]>(Prisma.sql`SELECT "behavior_config", "ai_provider_ref", "ai_model", "name", "character_texture_id", "chat_instructions" FROM "bots" WHERE "id" = ${id} AND "owner_id" = ${owner.userId} AND "deleted_at" IS NULL AND "room_id" IS NULL FOR UPDATE`);
       if (held.length === 0) return null;
+      if (change.expected && !matchesBrick(change.expected, held[0])) return { staleEdit: true as const };
+      if (instructionsTooLong(change.chatInstructions, held[0].chat_instructions)) return { tooLong: true as const };
       // A model picked on its own was checked against the key it was on when it was read: when another save moved it since, that model may not be on the key it is on now
       if (change.aiModel !== undefined && change.aiProviderRef === undefined && held[0].ai_provider_ref !== brick.aiProviderRef) return { conflict: true as const };
       // The model was approved by a live check of the key as it was read. The key is read again here, at the commit: when its address, its key or its kind
@@ -129,6 +159,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       const current = held[0].behavior_config;
       const storedConfig = current && typeof current === 'object' && !Array.isArray(current) ? (current as Record<string, unknown>) : {};
       let behaviorConfig = change.behaviorConfig ? keepToolCallSetting(storedConfig, { ...storedConfig, ...change.behaviorConfig }) : undefined;
+      // How much it says, picked here, is no card's change: an older card's Undo is told it was changed since
+      if (behaviorConfig && change.behaviorConfig?.answerLength) behaviorConfig = withAnswerStamps(behaviorConfig, answerPartsChanged(answerSettingOf(storedConfig), answerSettingOf(behaviorConfig)));
       // Where it runs now, as held (the Brick's row is held, so no other save changes it meanwhile): everything below that depends on the key it was on
       // is decided from this, not from what was read before the hold
       const heldRef = held[0].ai_provider_ref;
@@ -149,6 +181,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           ...(change.name !== undefined ? { name: change.name } : {}),
           ...(change.description !== undefined ? { description: change.description?.trim() || null } : {}),
           ...(change.chatInstructions !== undefined ? { chatInstructions: change.chatInstructions?.trim() || null } : {}),
+          ...instructionsChange(change.chatInstructions, held[0].chat_instructions, owner.userId),
           ...(change.enabled !== undefined ? { enabled: change.enabled } : {}),
           ...(change.characterTextureId !== undefined ? { characterTextureId: change.characterTextureId } : {}),
           ...(change.aiProviderRef !== undefined ? { aiProviderRef: change.aiProviderRef } : {}),
@@ -174,7 +207,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const changedWords = 'This Brick changed while it was saved. Open it again.';
     if (saved && ('conflict' in saved || 'keyChanged' in saved)) return brickJson(request, { error: changedWords }, 409);
     if (saved && 'again' in saved) saved = await attempt(saved.again ?? null);
-    if (saved && 'keyChanged' in saved) return brickJson(request, { error: changedWords }, 409);
+    if (saved && 'tooLong' in saved) return brickJson(request, { error: 'Instructions can be at most 4,000 characters' }, 400);
+    if (saved && ('keyChanged' in saved || 'staleEdit' in saved)) return brickJson(request, { error: changedWords }, 409);
     if (saved && ('again' in saved || 'conflict' in saved)) throw new Error('The Brick moved again while it was being saved');
     if (!saved) return brickJson(request, { error: 'Brick not found' }, 404);
     // What it runs on changed: the notices that said where it was are out of date

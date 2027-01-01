@@ -89,10 +89,10 @@ export async function DELETE(request: NextRequest) {
           // so two clean-ups take turns.
           for (const botId of group) await lockForgetNumbers(tx, botId);
           if (!cutoff) await tx.$executeRaw`LOCK TABLE "bots_memory" IN EXCLUSIVE MODE`;
-          const gone = await tx.$queryRaw<{ bot_id: string; user_uuid: string }[]>(
+          const gone = await tx.$queryRaw<{ bot_id: string; user_uuid: string; user_id: string | null }[]>(
             cutoff
-              ? Prisma.sql`DELETE FROM "bots_memory" WHERE ${old} AND "bot_id" = ANY(${group}) RETURNING "bot_id", "user_uuid"`
-              : Prisma.sql`DELETE FROM "bots_memory" WHERE "bot_id" = ANY(${group}) RETURNING "bot_id", "user_uuid"`,
+              ? Prisma.sql`DELETE FROM "bots_memory" WHERE ${old} AND "bot_id" = ANY(${group}) RETURNING "bot_id", "user_uuid", "user_id"`
+              : Prisma.sql`DELETE FROM "bots_memory" WHERE "bot_id" = ANY(${group}) RETURNING "bot_id", "user_uuid", "user_id"`,
           );
           const botIds = [...new Set(gone.map((row) => row.bot_id))];
           // A row left over from a deleted bot needs no Forget: nothing holds it
@@ -102,6 +102,16 @@ export async function DELETE(request: NextRequest) {
             : // None for a row set aside: no bot server holds it (#1212)
               gone.filter((row) => standing.has(row.bot_id) && !isSetAsideId(row.user_uuid)).map((row) => ({ botId: row.bot_id, userUuid: row.user_uuid }));
           if (forgets.length > 0) await tx.botMemoryForget.createMany({ data: forgets });
+          // Saved corrections are memory too (universe-ux #135): all of the
+          // group's with "Delete all", otherwise those of each person whose row went
+          if (!cutoff) {
+            await tx.brickCorrection.deleteMany({ where: { botId: { in: group } } });
+          } else {
+            for (const botId of botIds) {
+              const people = gone.filter((row) => row.bot_id === botId).flatMap((row) => (row.user_id ? [row.user_uuid, row.user_id] : [row.user_uuid]));
+              await tx.brickCorrection.deleteMany({ where: { botId, owner: { OR: [{ uuid: { in: people } }, { id: { in: people } }, { email: { in: people } }] } } });
+            }
+          }
           return { deletedCount: gone.length, botsAffected: botIds.length };
         },
         { timeout: 60_000 },
@@ -134,8 +144,8 @@ export async function DELETE(request: NextRequest) {
       },
       { headers: corsHeaders(request) }
     );
-  } catch (error: any) {
-    if (error.message === 'Unauthorized: Admin authentication required') {
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'message' in error && error.message === 'Unauthorized: Admin authentication required') {
       return NextResponse.json(
         { error: 'Unauthorized' },
         { status: 401, headers: corsHeaders(request) }

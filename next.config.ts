@@ -6,6 +6,7 @@ const playOrigin = getPlayOrigin();
 const frameAncestors = `frame-ancestors 'self' ${playOrigin};`;
 
 const nextConfig: NextConfig = {
+  outputFileTracingIncludes: { "/*": ["./node_modules/@fontsource/inter/files/inter-latin-*-normal.woff2", "./node_modules/@fontsource/noto-sans-arabic/files/noto-sans-arabic-arabic-*-normal.woff2"] },
   // Old addresses, answered before anything renders. The pages at these addresses redirect while rendering, which
   // trips React's development timings ("cannot have a negative time stamp"); these run first.
   async redirects() {

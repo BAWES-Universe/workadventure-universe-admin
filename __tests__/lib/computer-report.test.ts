@@ -1,5 +1,5 @@
 /** The pure parts of what Brick tells about a computer job (the report back): what is made safe to say, which endings are told, which files count. */
-import { cleanEndNote, effectsOf, fileNameOf, filesMadeBy, kindOfEnding } from '@/lib/computer-report';
+import { cleanEndNote, effectsOf, fileNameOf, filesMadeBy, kindOfEnding, reportRenewal } from '@/lib/computer-report';
 import { silentEnding } from '@/lib/computer-values';
 
 describe('cleanEndNote', () => {
@@ -116,6 +116,31 @@ describe('where a send, upload, payment or submit went', () => {
     expect(effectsOf(effect('details', 'Your name and passport number\u001fevisa.example'))).toEqual([{ kind: 'details', state: 'done', where: 'evisa.example' }]);
     for (const where of ['A1234567', 'born 01/02/90', '٠١٢٣٤٥٦٧', `a long text ${'word '.repeat(30)}`, 'ref AB+12', 'HIV+positive', 'AB12']) {
       expect(effectsOf(effect('details', `Your passport number\u001f${where}`))).toEqual([{ kind: 'details', state: 'done', where: null }]);
+    }
+  });
+});
+
+describe('reportRenewal', () => {
+  const job = { personId: 'p', bot: { ownerId: 'p' }, originKind: 'dm', originRef: '!chat:test' };
+  const at = new Date('2028-02-29T23:50:00Z');
+  const renewsAt = '2028-03-01T00:00:00.000Z';
+
+  it('takes the UTC month from the event, including on a leap day and across years', () => {
+    expect(reportRenewal(job, at, new Date('2028-02-29T23:59:59Z'))).toEqual({ renewsAt });
+    const december = new Date('2028-12-31T23:30:00Z');
+    expect(reportRenewal(job, december, december)).toEqual({ renewsAt: '2029-01-01T00:00:00.000Z' });
+  });
+
+  it('leaves an old or undated report as it is', () => {
+    for (const event of [null, new Date(NaN), new Date('2028-01-29T15:00:00Z'), new Date('2028-03-02T00:00:00Z')]) {
+      expect(reportRenewal(job, event, at)).toEqual({});
+    }
+    expect(reportRenewal(job, at, new Date(renewsAt))).toEqual({});
+  });
+
+  it('uses only the original direct conversation of the owner', () => {
+    for (const other of [{ originRef: null }, { originKind: 'group' }, { personId: 'another' }]) {
+      expect(reportRenewal({ ...job, ...other }, at, at)).toEqual({});
     }
   });
 });

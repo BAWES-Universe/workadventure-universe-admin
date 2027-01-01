@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nextjs';
 import { prisma } from '@/lib/db';
+import { nextMonthStart } from '@/lib/meter-values';
 import { ORBIT_SOURCE, OWN_KEY_CALL_MARK, RELAY_UNREACHABLE, hasOwnKeyCall } from '@/lib/computer-faults';
 import { UNREACHABLE_WORDS, appLabel } from '@/lib/task-receipt-words';
 import { isSearchToolkit } from '@/lib/search-apps';
@@ -98,6 +99,8 @@ export interface Report {
   screenYours?: true;
   /** Only on `paused`, and only when it is so: the month or the limit was reached while the person held the screen, so it was taken back (Brick says the held-screen line, and asks before it carries on). */
   heldScreen?: true;
+  /** The current allowance period's end for the owner's original conversation. */
+  renewsAt?: string;
 }
 
 /**
@@ -507,6 +510,17 @@ async function lateReports(size: number, now: Date): Promise<Report[]> {
   return out;
 }
 
+// A delayed report still belongs to the month in which the job stopped.
+export function reportRenewal(
+  job: { personId: string; bot: { ownerId: string | null }; originKind: string | null; originRef: string | null },
+  ranOutAt: Date | null,
+  now: Date,
+): { renewsAt?: string } {
+  if (!ranOutAt || ranOutAt > now || !originOf(job) || !job.personId || job.bot?.ownerId !== job.personId) return {};
+  const at = nextMonthStart(ranOutAt);
+  return at > now ? { renewsAt: at.toISOString() } : {};
+}
+
 /** What Brick is to say about jobs the person's month or a limit paused, to a reader that understands those kinds. Isolated like the follow-up: a failure here never holds an ending or a wait. */
 async function tellingReportsSafely(size: number, now: Date, accepts: readonly string[]): Promise<Report[]> {
   const kinds = TELLING_KINDS.filter((kind) => accepts.includes(kind));
@@ -516,7 +530,7 @@ async function tellingReportsSafely(size: number, now: Date, accepts: readonly s
     if (tellings.length === 0) return [];
     const jobs = await prisma.computerJob.findMany({
       where: { id: { in: [...new Set(tellings.map((one) => one.jobId))] } },
-      select: { id: true, botId: true, personId: true, title: true, writes: true, secondsRun: true, secondsBilled: true, originKind: true, originRef: true },
+      select: { id: true, botId: true, personId: true, title: true, writes: true, secondsRun: true, secondsBilled: true, originKind: true, originRef: true, bot: { select: { ownerId: true } } },
     });
     const jobOf = new Map(jobs.map((job) => [job.id, job]));
     const people = await prisma.user.findMany({ where: { id: { in: [...new Set(jobs.map((job) => job.personId))] } }, select: { id: true, matrixChatId: true } });
@@ -545,6 +559,7 @@ async function tellingReportsSafely(size: number, now: Date, accepts: readonly s
         handed: [],
         givenBack: false,
         ...(one.kind === 'paused' && one.why ? { pausedWhy: one.why } : {}),
+        ...(one.kind === 'paused' && one.why === 'allowance' ? reportRenewal(job, one.createdAt, now) : {}),
         // The pause took the screen back from the person (section 7): the held-screen line is said in place of the usual pause line
         ...(one.kind === 'paused' && one.heldScreen ? { heldScreen: true } : {}),
       });
@@ -609,7 +624,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
     },
     orderBy: [{ endedAt: 'asc' }, { id: 'asc' }],
     take: size,
-    include: { effects: EFFECTS },
+    include: { effects: EFFECTS, bot: { select: { ownerId: true } } },
   });
   const waitingRead = await prisma.computerJob.findMany({
     // Told whoever holds the screen (8 Dec) to a reader that says it knows `screen_yours`: a person who took over before they heard of the wait is still told once, and so is one whose screen was already theirs
@@ -677,6 +692,7 @@ export async function reportsToTell(limit = 50, now: Date = new Date(), options:
       handed: kind === 'done' ? (cardsOf.get(job.id) ?? []).map((card) => ({ id: card.id, name: card.name, bytes: card.bytes, mime: card.mime })) : [],
       givenBack,
       ...(pendingRefund > 0 ? { refundPendingMicros: pendingRefund } : {}),
+      ...(kind === 'month' ? reportRenewal(job, job.endedAt, now) : {}),
     });
   }
   for (const job of waiting) {

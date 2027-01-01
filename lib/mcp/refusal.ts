@@ -55,4 +55,3 @@ export function saysOnlyDown(reason: string, body: string): boolean {
   if (aboutCaller(reason) || aboutCaller(body)) return false;
   return !body.trim() || OUTAGE.test(body.trim());
 }
-

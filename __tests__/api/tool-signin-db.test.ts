@@ -67,11 +67,13 @@ run('a tool sign-in card that is a duplicate, in a real database', () => {
     return { botId: owner.brickId, id: row.id, read: () => prisma.botMcpServer.findUniqueOrThrow({ where: { id: row.id } }) };
   };
 
-  it('lets a use clear a refused key after the app listed its tools, however late the use is reported', async () => {
+  it('holds a refused key after a late use and a list until an accepted Test', async () => {
     const app = await keyApp('listed', { signInLostAt: at(1), signInLostOnCall: true });
     await reportToolSignIn(app.botId, app.id, { state: 'ok', at: at(5) });
     expect((await app.read()).signInLostAt).toEqual(at(1));
     await noteToolWorked(app.botId, app.id, at(3));
+    expect(await app.read()).toMatchObject({ signInLostAt: at(1), lastWorkedAt: at(3) });
+    await noteToolWorked(app.botId, app.id, at(3), undefined, true);
     expect(await app.read()).toMatchObject({ signInLostAt: null, lastWorkedAt: at(3) });
   });
 
@@ -91,6 +93,8 @@ run('a tool sign-in card that is a duplicate, in a real database', () => {
   it('keeps a refusal met when the app was opened from coming back after its list opened, and lets one met on a call through', async () => {
     const app = await keyApp('reopened', { signInLostAt: at(1) });
     await reportToolSignIn(app.botId, app.id, { state: 'ok', at: at(5) });
+    expect(await app.read()).toMatchObject({ signInLostAt: at(1), listOpenedAt: at(5) });
+    await reportToolSignIn(app.botId, app.id, { state: 'ok', at: at(5), acceptedTest: true });
     expect(await app.read()).toMatchObject({ signInLostAt: null, reconnectedAt: null, listOpenedAt: at(5) });
     await reportToolSignIn(app.botId, app.id, { state: 'expired', at: at(2) });
     expect((await app.read()).signInLostAt).toBeNull();

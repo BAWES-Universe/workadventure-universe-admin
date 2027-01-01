@@ -15,14 +15,14 @@ beforeEach(() => jest.clearAllMocks());
 
 it('writes a call that worked as the key working', async () => {
   await recordCheck('b1', 's1', result('accepted', 'call'), at);
-  expect(noteToolWorked).toHaveBeenCalledWith('b1', 's1', at);
+  expect(noteToolWorked).toHaveBeenCalledWith('b1', 's1', at, undefined, true);
   expect(reportToolSignIn).not.toHaveBeenCalled();
 });
 
 it('writes a list that needed the key as no more than a list', async () => {
   await recordCheck('b1', 's1', result('accepted', 'list'), at);
   expect(noteToolWorked).not.toHaveBeenCalled();
-  expect(reportToolSignIn).toHaveBeenCalledWith('b1', 's1', { state: 'ok', at });
+  expect(reportToolSignIn).toHaveBeenCalledWith('b1', 's1', { state: 'ok', at, acceptedTest: true });
 });
 
 it('ends "didn’t answer" when the app answered with an error of its own, and not when it was only down', async () => {
