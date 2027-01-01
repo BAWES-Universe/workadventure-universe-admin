@@ -666,6 +666,8 @@ export async function updateTeamCopy(
   const { item, who, access } = await loadForMember(input.itemId, input.person, now);
   const bringBack = !!options.bringBack && takenOutByMaker(item);
   if (item.withdrawnAt && !bringBack) throw notFound();
+  // Added back by another request meanwhile: this one was a choice about a copy that was out, never an update of the one there now
+  if (options.bringBack && !bringBack) throw new ArtifactError('already_in_library', 409, 'This is already in the Library. Update the team copy instead.', { itemId: item.id });
   const shelfId = bringBack ? options.shelfId : null;
   // What an item being brought back becomes beside its version, and what it must still be for this write to land
   const returning = bringBack ? { withdrawnAt: null, withdrawnById: null, makerRemovedAt: null, followsSince: options.follow ? now : null } : {};

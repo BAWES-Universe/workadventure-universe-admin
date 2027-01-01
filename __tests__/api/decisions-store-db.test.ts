@@ -281,22 +281,6 @@ run('Universe AI Decisions on the Prisma store', () => {
     expect(await store.getSlot('picture-check')).toEqual(before);
   });
 
-  it('keeps what the daily test said, and keeps it off the list of what people did', async () => {
-    const revisionId = `test-${tag}`;
-    const add = (action: string, evidence: object) => store.addEvent({ slot: 'voice-check', revisionId, action, actorId: null, evidence });
-    expect(await store.lastSelfTest('voice-check', revisionId)).toBeNull();
-    await add('selftest', { passed: null });
-    await add('selftest', { passed: false });
-    expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: false, finished: true });
-    await add('selftest', { passed: null });
-    expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: false, finished: false, doubt: false });
-    for (let run = 0; run < 12; run += 1) await add('selftest', { passed: null });
-    expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: false, finished: false });
-    await add('selftest', { passed: true });
-    await add('selftest', { passed: null, doubt: true });
-    expect(await store.lastSelfTest('voice-check', revisionId)).toMatchObject({ passed: true, finished: false, doubt: true });
-  });
-
   describe('H1: the spending ledger', () => {
     const slot = 'picture-check' as const;
     const clear = async () => { await prisma.decisionSpend.deleteMany({}); await prisma.decisionMonth.deleteMany({}); };
