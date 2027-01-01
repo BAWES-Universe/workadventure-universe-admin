@@ -1390,7 +1390,35 @@ run('goals and tasks, in a real database', () => {
       const back = await claimWork(at(5 * HOUR + MIN));
       expect(mineIn(back, watch.id, briefing.id)).toHaveLength(2);
       expect(mineIn(back, watch.id)[0]).toMatchObject({ late: false, fresh: false });
-      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldToldAt: null, heldNoticeAt: null });
+      // Nothing is held or owed, and when they were told is kept, so the next wait is not said again
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldSince: null, heldToldAt: at(5 * HOUR + MIN), heldNoticeAt: null });
+    });
+
+    it('a goal that waits again and again is told once, and again only after a day without waiting', async () => {
+      const gsonce = await person('gsonce');
+      const goal = await set(gsonce, { kind: 'goal', words: 'Study the open work', outcome: 'Known', cadence: { type: 'every', minutes: 60 } });
+      const notices = (work: { held: { itemId: string; waitId: string }[] }) => work.held.filter((one) => one.itemId === goal.id);
+      // Each time: its share is used, it waits, the usage comes back and it runs
+      const waitThenRun = async (from: number) => {
+        await usage(gsonce, 9, 'task');
+        await prisma.replyWindow.update({ where: { key: `ua:person:${gsonce.id}` }, data: { startedAt: at(from) } });
+        await prisma.botsAiUsage.updateMany({ where: { talkedPersonId: gsonce.id }, data: { timestamp: at(from) } });
+        const waiting = await claimWork(at(from + 2 * MIN));
+        expect(mineIn(waiting, goal.id)).toEqual([]);
+        for (const note of notices(waiting)) expect(await markHeldTold(goal.id, note.waitId)).toEqual({ ok: true, told: true });
+        await prisma.botsAiUsage.deleteMany({ where: { talkedPersonId: gsonce.id } });
+        await prisma.brickItem.update({ where: { id: goal.id }, data: { nextDueAt: at(from + 3 * MIN) } });
+        const back = await claimWork(at(from + 4 * MIN));
+        const run = back.runs.find((one) => one.itemId === goal.id)!;
+        await prisma.brickItemRun.update({ where: { id: run.runId }, data: { state: 'done', finishedAt: at(from + 5 * MIN) } });
+        return notices(waiting).length;
+      };
+      expect(await waitThenRun(HOUR)).toBe(1);
+      expect(await waitThenRun(6 * HOUR)).toBe(0);
+      expect(await waitThenRun(12 * HOUR)).toBe(0);
+      // Still counted from the last wait, not from the first telling
+      expect(await waitThenRun(34 * HOUR)).toBe(0);
+      expect(await waitThenRun(60 * HOUR)).toBe(1);
     });
 
     it('makes a person’s waiting items due at once when they are given room, and looks again before running them', async () => {
@@ -1550,7 +1578,7 @@ run('goals and tasks, in a real database', () => {
       const ranId = mineIn(work, ...items.map((one) => one.id))[0].itemId;
       for (const was of before) {
         const now = await prisma.brickItem.findUniqueOrThrow({ where: { id: was.id } });
-        if (was.id === ranId) expect(now).toMatchObject({ heldSince: null, heldToldAt: null, heldNoticeAt: null });
+        if (was.id === ranId) expect(now).toMatchObject({ heldSince: null, heldToldAt: at(HOUR + 10 * MIN), heldNoticeAt: null });
         else expect(now).toMatchObject({ heldSince: was.heldSince, heldToldAt: was.heldToldAt, heldNoticeAt: was.heldNoticeAt });
       }
     });
