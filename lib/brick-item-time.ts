@@ -197,6 +197,10 @@ function nextInHours(cadence: Windowed, timeZone: string, after: number): number
  * is already past), `daily` the next such time, `every` one step on (or, when it keeps to hours, the next run in them),
  * `none` never.
  */
+/** `at` itself, or for a check that keeps to hours and finds `at` outside them, its first run in them after it. */
+export const intoHours = (cadence: Cadence | null, timeZone: string, at: Date): Date =>
+  cadence && hasHours(cadence) && !withinHours(cadence, timeZone, at) ? firstDue(cadence, timeZone, at) ?? at : at;
+
 export function firstDue(cadence: Cadence, timeZone: string, from: Date): Date | null {
   switch (cadence.type) {
     case 'once': {
