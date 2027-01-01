@@ -190,6 +190,7 @@ already ran part of the 0.5.0 work (development, staging): there they run agains
 | `20261216150000_computer_files_save_began_at` | Adds one nullable column `brick_computers.files_save_began_at` (no default, no rewrite, no row changes); a save written by an older Orbit leaves it empty (see the paragraph below the table) |
 | `20261226170000_universe_emojis` | Adds the table `universe_emojis` and its trigger, and **sets bit 19 (Add emojis) on every built-in Member and Admin role**. 5 s lock limit; on a timeout `prisma migrate resolve --rolled-back 20261226170000_universe_emojis` and deploy again (see the paragraph below the table about roles saved during a rollout) |
 | `20261227200000_brick_work_cards` | Adds the tables `brick_work_cards` (work cards for one Brick asking another Brick of the same owner) and `brick_work_card_leftovers` (a small queue) and one `AFTER DELETE` trigger on `bots`; no existing column or row changes and nothing is backfilled (see the paragraph below the table) |
+| `20261229170000_real_template_maps` | Adds one nullable column `room_template_maps.tagline`. In the room template list: new pictures, short lines and names for maps still as seeded, the real maps added, the placeholder entries they replace switched off (the four on the outside test map also get one name, line and picture), and the categories renamed and reordered where still as seeded. What an admin changed stays; no room row is touched |
 
 Three migrations build an index and say so in their own header: `20261119090001` and `20261119090002` use `CREATE INDEX CONCURRENTLY` (one statement each, so
 Prisma runs them outside a transaction and checkouts in flight are never blocked), and `20261119230000_ai_usage_report_key` builds a **non-concurrent** unique
@@ -705,15 +706,18 @@ the statements it sends keep working against the new columns, which are all null
 295. `20261229100100_brick_device_turns`
 296. `20261229100200_brick_device_pairing_speech`
 297. `20261229150000_artifact_name_on_link`
-298. `20261230120000_drive_trash_guard`
-299. `20261230130000_task_call_counted_once`
-300. `20261230190000_artifact_name_off_carried_over`
-301. `20261230210000_version_previews`
-302. `20261230211000_file_previews`
-303. `20261230212000_bot_files_owner_index`
-304. `20261230213000_file_origin_copies`
-305. `20261231100000_brick_device_longer_keys`
-306. `20261231101000_file_origin_deleted_files`
+298. `20261229170000_real_template_maps`
+299. `20261230120000_drive_trash_guard`
+300. `20261230130000_task_call_counted_once`
+301. `20261230160000_brick_report_close`
+302. `20261230190000_artifact_name_off_carried_over`
+303. `20261230210000_version_previews`
+304. `20261230211000_file_previews`
+305. `20261230212000_bot_files_owner_index`
+306. `20261230213000_file_origin_copies`
+307. `20261231060000_brick_report_undo_grouping`
+308. `20261231100000_brick_device_longer_keys`
+309. `20261231101000_file_origin_deleted_files`
 <!-- migrations:end -->
 
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
