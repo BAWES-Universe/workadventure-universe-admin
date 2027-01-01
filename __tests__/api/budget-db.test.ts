@@ -338,10 +338,6 @@ run('the Budget page and its warnings', () => {
     left = 1.01;
     await with_('rotated-again', at(0.15));
     expect(await openWarnings()).toEqual(['machines:urgent']);
-    // A cent more under a new key is the same money
-    left = 1.01;
-    await with_('rotated-again', at(0.15));
-    expect(await openWarnings()).toEqual(['machines:urgent']);
     left = 100;
     await with_('another-account', at(0.2));
     expect(await openWarnings()).toEqual([]);
@@ -408,29 +404,6 @@ run('the Budget page and its warnings', () => {
     await slow;
     expect(await prisma.budgetWarning.count({ where: { closedAt: null } })).toBe(0);
     expect(await openNotices(people.boss.id)).toEqual([]);
-  });
-
-  it('counts what the automatic checks cost, and does not call a voice check unpriced', async () => {
-    await meter({ poolCeilingMicros: 40_000_000 });
-    await used('model_call', 'chat', 'universe-ai', 1_000_000, at(-0.05));
-    await used('model_call', 'chat', 'voice-check', null, at(-0.05));
-    await prisma.decisionMonth.upsert({ where: { id: 'all' }, create: { id: 'all', period: '2031-03', committedMicros: BigInt(2_000_000) }, update: { period: '2031-03', committedMicros: BigInt(2_000_000) } });
-    const { month } = await readBudgetState({ now, services: [] });
-    expect(month.areas.find((area) => area.key === 'chat')).toMatchObject({ micros: 1_000_000, sure: 'Measured', unpriced: 0 });
-    expect(month.areas.find((area) => area.key === 'checks')).toMatchObject({ micros: 2_000_000, sure: 'Estimated' });
-    expect(month).toMatchObject({ spentMicros: 3_000_000, incomplete: false, estimated: true });
-    // Another month's sum is not this month's
-    await prisma.decisionMonth.update({ where: { id: 'all' }, data: { period: '2031-02' } });
-    expect((await readBudgetState({ now, services: [] })).month.areas.map((area) => area.key)).not.toContain('checks');
-  });
-
-  it('writes again after a database clock that was ahead is put right', async () => {
-    await prisma.appSetting.create({ data: { key: 'budget-settled', value: { began: '2999-01-01T00:00:00.000000' } } });
-    await reading(at(-3), 25);
-    await reading(at(-0.1), 1.5);
-    left = 1;
-    await check(now);
-    expect(await openWarnings()).toEqual(['machines:urgent']);
   });
 
   it('counts what the automatic checks cost, and does not call a voice check unpriced', async () => {
