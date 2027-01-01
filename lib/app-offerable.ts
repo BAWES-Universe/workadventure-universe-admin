@@ -5,7 +5,8 @@ import { getAdapter } from '@/lib/app-adapter';
 import { readyMadeToOffer } from '@/lib/provider-apps/offers';
 import { getGitHubApp } from '@/lib/github/app';
 import { GITHUB_BLURB, GITHUB_CATALOG_KEY, GITHUB_ROW_KEY } from '@/lib/github/connection';
-import { ownCopyWorks, sameApp } from '@/lib/app-same';
+import { brickOwnRowsOf, ownCopyWorks, sameApp } from '@/lib/app-same';
+import { topicKey } from '@/lib/brick-offers';
 
 /** One app on the list as the bot server needs it to tell a Brick what it may offer its owner. Never the link or the sign-in. */
 export interface OfferableApp {
@@ -43,6 +44,35 @@ const nameKey = (name: string) => name.trim().toLowerCase();
 export async function offerableForBrick(viaBrickId: string, userId: string, query?: string): Promise<OfferableApp[] | null> {
   const ownerId = await ownerAskingThrough(viaBrickId, userId);
   if (!ownerId) return null;
+  return offersOfOwner(viaBrickId, ownerId, query);
+}
+
+/** The first chat uses the same list as offer_app. Its owner comes only from the signed-in account, never a query parameter. */
+export async function firstChatApps(viaBrickId: string, ownerId: string) {
+  const brick = await prisma.bot.findFirst({
+    where: { id: viaBrickId, ownerId, roomId: null, enabled: true, deletedAt: null },
+    select: { id: true },
+  });
+  if (!brick) return null;
+  const [all, previous] = await Promise.all([
+    offersOfOwner(viaBrickId, ownerId),
+    prisma.brickOffer.findMany({ where: { userId: ownerId }, select: { topic: true } }),
+  ]);
+  // A previous suggestion (including “Not now”) is never made again without an explicit request.
+  const seen = new Set(previous.map((row) => row.topic));
+  const apps = all.filter((app) => !app.usable && !seen.has(topicKey(`app ${app.key}`) ?? ''));
+  if (apps.length) return { apps, hasApps: true };
+  // An empty offer list can also mean the person has already connected their Apps.
+  const grants = await prisma.botMcpServer.findMany({
+    where: { botId: viaBrickId, enabled: true, connection: { ownerId }, signInLostAt: null, noAnswerAt: null },
+    select: { connection: true },
+  });
+  const hasApps = grants.some(({ connection }) => connection && connectedState(connection).connected) ||
+    (await brickOwnRowsOf(viaBrickId)).length > 0;
+  return { apps, hasApps };
+}
+
+async function offersOfOwner(viaBrickId: string, ownerId: string, query?: string): Promise<OfferableApp[]> {
   const adapterOn = getAdapter() !== null;
   const [entries, githubApp, mine] = await Promise.all([
     prisma.appCatalogEntry.findMany({ where: { enabled: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),

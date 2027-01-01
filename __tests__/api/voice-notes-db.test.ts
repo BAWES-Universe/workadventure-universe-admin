@@ -65,11 +65,11 @@ jest.mock('@/lib/voice-note-hearing', () => {
       if (run) await run();
       return actual.universeAiHearing(adapters);
     },
-    botHearing: async (id: string, adapters: Set<string>) => {
+    botHearing: async (id: string, adapters: Set<string>, options?: { noStandIn?: boolean }) => {
       if (hearingDown.delete(id)) throw new Error('database away');
       if (atEveryHearing) await atEveryHearing();
       const key = ownerKeyBots.get(id);
-      if (!key) return actual.botHearing(id, adapters);
+      if (!key) return actual.botHearing(id, adapters, options);
       const row = await jest.requireActual('@/lib/db').prisma.voiceProvider.findUniqueOrThrow({ where: { id: key } });
       return { v: 1, route: 'owner-key', reason: null, payer: 'owner', provider: { id: row.id, adapter: row.adapter, name: row.name, endpoint: null, region: null, apiKeyEncrypted: 'x' }, model: 'stt', language: null };
     },
@@ -189,6 +189,42 @@ run('voice notes for every bot, in a real database', () => {
   });
 
   describe('reserving', () => {
+    it('keeps a device turn’s words only until it is answered, a chat note’s beside its answer', async () => {
+      const answeredWords = async (changes: Record<string, unknown>) => {
+        const clientTurnId = (changes.clientTurnId as string | undefined) ?? turnId();
+        const ask = { clientTurnId, contentHash: randomUUID(), ...changes };
+        const user = `kept-${randomUUID()}`;
+        const turn = turnOf(await reserve(user, ask));
+        const hearing = await leaseVoiceNoteStage(turn.id, { stage: 'hearing', adapters: ADAPTERS });
+        if (!hearing.granted) throw new Error('not heard');
+        await recordVoiceNote(turn.id, { event: 'heard', generation: hearing.generation, transcript: 'what was said' });
+        const answering = await leaseVoiceNoteStage(turn.id, { stage: 'answer', adapters: ADAPTERS });
+        if (!answering.granted) throw new Error('not answered');
+        expect(answering.transcript).toBe('what was said');
+        await recordVoiceNote(turn.id, { event: 'answered', generation: answering.generation, answer: 'the answer' });
+        const again = await reserve(user, ask);
+        return again.ok && 'answer' in again ? again.answer : null;
+      };
+      expect(await answeredWords({})).toEqual({ transcript: 'what was said', answer: 'the answer' });
+      expect(await answeredWords({ deviceId: 'device-1', clientTurnId: `dev:device-1:seat:${randomUUID()}` })).toEqual({ transcript: '', answer: 'the answer' });
+    });
+
+    it('a device turn is not handed to Universe AI when the owner’s choice changes before it is heard', async () => {
+      const spoken = await newBot('Device listener');
+      const user = `strict-${randomUUID()}`;
+      const device = turnOf(await reserveFor(spoken, user, { deviceId: 'device-2', clientTurnId: `dev:device-2:seat:${randomUUID()}` }));
+      const note = turnOf(await reserveFor(spoken, user));
+      expect([device.payer, note.payer]).toEqual(['universe-ai', 'universe-ai']);
+      // Now the Brick names a listening key that is gone
+      const profile = { recognition: { providerId: `gone-${tag}`, model: 'stt-rt-v3' }, speech: { providerId: `gone-${tag}`, model: 'v4', voiceId: 'nora' }, expression: 'natural', language: { mode: 'follow' } };
+      await prisma.botVoiceRevision.create({ data: { botId: spoken, number: 1, profile } });
+      await prisma.bot.update({ where: { id: spoken }, data: { voiceRevision: 1 } });
+
+      expect(await leaseVoiceNoteStage(device.id, { stage: 'hearing', adapters: ADAPTERS })).toEqual({ granted: false, reason: 'no-hearing' });
+      // A chat note is still heard by Universe AI in its place, as before
+      expect(await leaseVoiceNoteStage(note.id, { stage: 'hearing', adapters: ADAPTERS })).toMatchObject({ granted: true });
+    });
+
     it('counts a person\'s Universe AI note minutes and the bot\'s day, and says when it carries on', async () => {
       const sara = `sara-${randomUUID()}`;
       for (let n = 0; n < 3; n += 1) expect(await reserve(sara)).toMatchObject({ ok: true, replay: false, turn: { state: 'reserved', payer: 'universe-ai', seconds: 60 } });
@@ -1050,6 +1086,21 @@ run('voice notes for every bot, in a real database', () => {
       await leaseVoiceNoteStage(timedOut.id, { stage: 'hearing', adapters: ADAPTERS });
       await recordVoiceNote(timedOut.id, { event: 'hearing-failed', generation: 1, charged: 'unknown' });
       expect(await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: timedOut.id } })).toMatchObject({ state: 'failed', released: false });
+    });
+
+    it('writes a charged hearing that gave no words into the books once, with the note\'s seconds, and nothing for one that only may have been charged', async () => {
+      const event = (id: string) => prisma.meterEvent.findUnique({ where: { eventId: `speech:note:${id}` } });
+      const charged = await fresh();
+      await leaseVoiceNoteStage(charged.id, { stage: 'hearing', adapters: ADAPTERS });
+      await recordVoiceNote(charged.id, { event: 'hearing-failed', generation: 1, charged: 'yes' });
+      expect(await event(charged.id)).toMatchObject({ kind: 'speech', quantity: BigInt(charged.seconds), payerKind: 'universe', costMicros: null, basis: 'unknown' });
+      // In the books, so no longer also held as waiting
+      expect(await prisma.voiceNoteTurn.findUniqueOrThrow({ where: { id: charged.id } })).toMatchObject({ state: 'failed', released: false, heardSeconds: charged.seconds });
+
+      const unsure = await fresh();
+      await leaseVoiceNoteStage(unsure.id, { stage: 'hearing', adapters: ADAPTERS });
+      await recordVoiceNote(unsure.id, { event: 'hearing-failed', generation: 1, charged: 'unknown' });
+      expect(await event(unsure.id)).toBeNull();
     });
 
     it('tries the answer again from the words heard, never hearing the note again, and keeps the hearing counted', async () => {

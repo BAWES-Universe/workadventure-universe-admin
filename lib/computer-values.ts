@@ -15,6 +15,17 @@ export type MachineState = (typeof MACHINE_STATES)[number];
 export const JOB_STATUSES = ['queued', 'running', 'waiting', 'done', 'stopped', 'failed'] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
+// Read the link, never a title match, and only return the previous attempt in this same scope.
+export const PREVIOUS_ATTEMPT = { select: { id: true, botId: true, personId: true } } as const;
+export function previousAttemptId(previous: { id: string; botId: string; personId: string } | null, botId: string, personId: string): string | null {
+  return previous?.botId === botId && previous.personId === personId ? previous.id : null;
+}
+
+// During fencing and hand-back the job can already say 'person' while the screen accepts no input.
+// Display only. Input authorization still checks the actual control generation.
+export const screenHeldByPerson = (job: { status: string; control: string }, state: string | undefined): boolean =>
+  job.status === 'waiting' && job.control === 'person' && state === 'human_ready';
+
 /** Why a job that is not running yet is queued. `allowance` is the one that leads to "Ask for more"; the others are "wait in line". */
 export const QUEUED_FOR = ['turn', 'allowance', 'busy', 'pool', 'paused'] as const;
 /** Why a job is paused: the owner's own Pause; the month's computer time ran out (`allowance`) or a spending limit the person set was reached (`rule`): those two carry on by itself when more arrives. */

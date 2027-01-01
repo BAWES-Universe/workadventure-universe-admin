@@ -4,7 +4,8 @@ import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { listAiKeys } from '@/lib/ai-keys';
 import { MAX_AI_KEYS } from '@/lib/ai-key-kinds';
-import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt, keyTarget, loadModels, modelCaps, probeChat, type ProbeFailure } from '@/lib/ai-key-models';
+import { KEY_CHARACTERS, KEY_LOOKS_WRONG, allowKeyAttempt, keyTarget, loadModels, modelCaps, probeChat, refusedTinyRequest, type ProbeFailure, NORMAL_REPLY_TOKENS } from '@/lib/ai-key-models';
+import { noteAnswered } from '@/lib/ai-key-answered';
 import { canCallTools, noToolsWords, toolModels } from '@/lib/ai-key-model-list';
 import { encryptApiKey } from '@/lib/encryption';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
@@ -93,7 +94,7 @@ export async function POST(request: NextRequest) {
     // Every bot reply offers tools, so a model the provider says calls none would never reply: it is never kept (#706)
     if (checked.ok && typedModel && !canCallTools(checked.facts[typedModel])) return respond(request, { error: noToolsWords(typedModel) }, 400);
     if (checked.ok && !typedModel && toolModels(checked.models, checked.facts).models.length === 0) {
-      return respond(request, { error: `None of ${info.label}’s models can use tools, which bots need.` }, 400);
+      return respond(request, { error: `None of ${info.label}’s models can use tools, which Bricks need.` }, 400);
     }
     const candidates = !checked.ok
       ? [typedModel]
@@ -121,7 +122,8 @@ export async function POST(request: NextRequest) {
       // The model becomes the model of every bot with none of its own, and bots always offer tools, so it is asked with a
       // tool, as a bot asks (#575); a typed model too, since a bot on it would offer them the same (#706)
       const target = { kind: info.kind, address: input.address, region, apiKey, model: candidate, ...(noList ? { noList } : {}) };
-      const chat = await probeChat({ ...target, withTool: true, ...(index > 0 ? { timeoutMs: left } : {}) });
+      // One clock for the model: its chat request and the Responses request that may follow it share the wait given to it, so the search budget holds for them together
+      const chat = await probeChat({ ...target, withTool: true, startedAt: Date.now(), ...(index > 0 ? { timeoutMs: left } : {}) });
       if (chat.ok) {
         model = candidate;
         break;
@@ -130,7 +132,7 @@ export async function POST(request: NextRequest) {
       // the key, so the search just ends there, keeping a model that only refused the tiny request and the reason given before
       if (index > 0 && chat.reason === 'unreachable' && Date.now() - started >= CHECK_BUDGET_MS) break;
       let failure = chat;
-      if (chat.reason === 'request') {
+      if (refusedTinyRequest(chat)) {
         // The refusal can be about the tool (Ollama says a model "does not support tools"): the same tiny request without it
         // tells the two apart, and only a model that refuses both ways is the one that wants a bigger cap
         const plainLeft = CHECK_BUDGET_MS - (Date.now() - started);
@@ -166,8 +168,15 @@ export async function POST(request: NextRequest) {
     }
     // A model that answered without the tool is a real reply: one that only refused the tiny request is then not kept
     if (!refusedForCredit && !sawBusy && !noTools) model ??= refusedRequest;
-    const toolWords = noTools && !refusedForCredit && !sawBusy ? `${info.label} answered, but ${noTools} can’t use tools, which bots need.` : null;
+    const toolWords = noTools && !refusedForCredit && !sawBusy ? `${info.label} answered, but ${noTools} can’t use tools, which Bricks need.` : null;
     if (!model) return respond(request, { error: toolWords ?? refused ?? 'That didn’t work. Try again.' }, 400);
+    // A model kept although it refused the tiny request is asked once more at a normal size. The key is saved either way, and
+    // it is marked tested only when a real reply came back.
+    let answered = true;
+    if (model === refusedRequest) {
+      const left = CHECK_BUDGET_MS - (Date.now() - started);
+      answered = left > 0 && (await probeChat({ kind: info.kind, address: input.address, region, apiKey, model, withTool: true, maxTokens: NORMAL_REPLY_TOKENS, startedAt: Date.now(), timeoutMs: left })).ok;
+    }
     // What the provider said about the check model, from the list it just gave (never from the request)
     const caps = checked.ok ? modelCaps(checked.facts, model) : {};
     const row = await prisma.botsAiProvider.create({
@@ -182,18 +191,20 @@ export async function POST(request: NextRequest) {
         apiKeyLast4: apiKey.length >= MIN_KEY_FOR_LAST4 ? apiKey.slice(-4) : null,
         model,
         temperature: 0.7,
-        maxTokens: 500,
+        maxTokens: NORMAL_REPLY_TOKENS,
         supportsStreaming: true,
         // The provider's word on images when it gave one; otherwise left to the bot server's own guess from the name
         supportsVision: caps.vision ?? null,
         // How many models it has is shown on the key card (#575); a provider with no list has only the typed one
-        settings: { kind: info.kind, ...(region ? { region } : {}), ...(Object.keys(caps).length > 0 ? { caps } : {}), ...(checked.ok ? { modelCount: checked.models.length } : {}) },
-        tested: true,
-        testedAt: new Date(),
+        settings: { kind: info.kind, ...(region ? { region } : {}), ...(Object.keys(caps).length > 0 ? { caps } : {}), ...(checked.ok ? { modelCount: checked.models.length, modelIds: [...checked.models].sort() } : {}) },
+        tested: answered,
+        testedAt: answered ? new Date() : null,
         ownerId: user.id,
       },
-      select: { providerId: true },
+      select: { providerId: true, endpoint: true, apiKeyEncrypted: true, settings: true },
     });
+    // The reply that let the key in is the first this model is known to have given
+    if (answered) await noteAnswered(row, model);
     return respond(request, { id: row.providerId }, 201);
   } catch (error) {
     if (error instanceof Error && error.message.includes('ENCRYPTION_KEY')) {
@@ -228,8 +239,10 @@ function checkCandidates(all: string[], facts: Record<string, { tools?: boolean 
  * this key's credit (a free one may still run), or answered with its own error says nothing about the next, and neither
  * does a 403 or a busy answer: OpenAI and Gemini give those per model (an organization not verified for it, no quota on it).
  */
-function tryNextModel(chat: { reason: ProbeFailure; status?: number }): boolean {
+function tryNextModel(chat: { reason: ProbeFailure; status?: number; viaResponses?: boolean }): boolean {
   if (chat.reason === 'gone' || chat.reason === 'other' || chat.reason === 'credit' || chat.reason === 'busy') return true;
+  // The Responses route failing with no answer at all is that model's route, not the provider's (the chat route had answered); a plain chat transport failure still stops the search
+  if (chat.viaResponses && chat.reason === 'unreachable') return true;
   if (chat.reason === 'rejected') return chat.status === 403;
   return chat.reason === 'unreachable' && chat.status !== undefined;
 }

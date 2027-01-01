@@ -2,8 +2,10 @@
  * Brick reports (mock "Brick reports inbox"): the cleaning every note goes through, how alike two titles read, and the priority with its
  * reasons. No database needed.
  */
+import { reportHeadline, reportSentence } from '@/lib/report-words';
 import { OPERATION_PATTERN, REPORT_AREAS, REPORT_FAILURES, TEXT_MAX, TITLE_MAX, cleanReportText, priorityOf, reportTitle } from '@/lib/brick-reports';
 import { AREA_WORDS } from '@/app/admin/brick-reports/brick-reports-words';
+import { versionAtLeast } from '@/lib/report-codes';
 
 describe('cleaning a note', () => {
   it.each([
@@ -13,8 +15,18 @@ describe('cleaning a note', () => {
     ['a bare web address', 'Checked bawes.net/about and shop.example.io', 'Checked and'],
     ['a web address in another script', 'Checked пример.com and example.рф and мой-сайт.рф/путь today', 'Checked and and today'],
     ['a web address in Chinese', 'Open 例子.中国 now', 'Open now'],
+    ['an email written with marks', 'Could not mail sam@example.\u092d\u093e\u0930\u0924 today', 'Could not mail today'],
+    ['an email whose name carries marks', 'Could not mail \u0938\u0941\u0928\u093f\u0932@\u0926\u0941\u0928\u093f\u092f\u093e.example today', 'Could not mail today'],
+    ['a web address written with marks', 'Opened \u0926\u0941\u0928\u093f\u092f\u093e.\u092d\u093e\u0930\u0924 today', 'Opened today'],
+    ['an @name written with marks', 'Asked @\u0938\u0941\u0928\u093f\u0932 today', 'Asked today'],
+    ['a web address whose ending carries many marks', `Opened example.com${'\u093e'.repeat(30)} today`, 'Opened today'],
+    ['two email addresses run together', 'Mail sara@example.com_omar@example.org now', 'Mail now'],
+    ['a web address with a line beside it', 'Opened _example.com_ and example.org- today', 'Opened _ _ and - today'],
+    ['an @name right after a marked word', '\u0938\u0947@sara \u0928\u0947 \u0915\u0939\u093e', '\u0938\u0947 \u0928\u0947 \u0915\u0939\u093e'],
     ['a date with slashes', 'Born 25/12/1990, then 1990/12/25 and 3/4/90; step 2 of 3', 'Born, then and; step 2 of 3'],
     ['an @name', 'Asked @khalid_b about it, and @sara.', 'Asked about it, and.'],
+    ['@names written one against the other', 'Asked @sara@anna@omar today', 'Asked today'],
+    ['the same after a marked letter', 'Asked @\u0938\u0941@sara@anna today', 'Asked today'],
     ['a phone number', 'Called +965 5555-1234 twice', 'Called twice'],
     ['a phone number in brackets', 'Ring (02) 9876 5432 please', 'Ring please'],
     ['a long number', 'Booking 99881234 failed', 'Booking failed'],
@@ -137,5 +149,33 @@ describe('priority', () => {
       { label: '4 Bricks', points: 9 },
       { label: '4 people', points: 7 },
     ]);
+  });
+});
+
+describe('a fix is live once the running release is its release or a later one', () => {
+  it('compares major, minor and patch as numbers, with or without the v', () => {
+    expect(versionAtLeast('v1.44.4', 'v1.44.4')).toBe(true);
+    expect(versionAtLeast('v1.44.5', 'v1.44.4')).toBe(true);
+    expect(versionAtLeast('v1.45.0', 'v1.44.9')).toBe(true);
+    expect(versionAtLeast('v2.0.0', 'v1.99.99')).toBe(true);
+    expect(versionAtLeast('1.44.10', 'v1.44.9')).toBe(true);
+    expect(versionAtLeast('v1.44.3', 'v1.44.4')).toBe(false);
+    expect(versionAtLeast('v1.43.99', 'v1.44.0')).toBe(false);
+    expect(versionAtLeast('v1.9.0', 'v1.10.0')).toBe(false);
+  });
+});
+
+describe('report sentences', () => {
+  it('say who did what, for any way a step can fail', () => {
+    const words = { code: 'unknown', area: 'apps', appName: 'Gmail' };
+    expect(reportSentence({ ...words, tool: 'app', failure: 'idea' })).toBe('While using Gmail, the Brick had an idea.');
+    // An App's name is put in as it is written, whatever signs it holds
+    expect(reportSentence({ ...words, code: 'app_http_400', tool: 'app', failure: 'failed', appName: 'Price $$ $&' })).toContain('Price $$ $&');
+    expect(reportSentence({ ...words, tool: 'app', failure: 'corrected' })).toBe('While using Gmail, the person corrected the Brick.');
+    expect(reportSentence({ ...words, tool: 'read_page', failure: 'timed_out' })).toBe('Reading a web page took too long.');
+    expect(reportSentence({ ...words, tool: 'read_page', failure: 'timed_out' }, true)).toBe('استغرقت خطوة قراءة صفحة ويب وقتًا أطول من اللازم.');
+    // An App with no public name has its capital only at the start of a line
+    expect(reportHeadline({ ...words, code: 'app_failed', tool: 'app', failure: 'failed', appName: null })).toBe('A step using an App failed');
+    expect(reportHeadline({ ...words, code: 'app_http_400', tool: 'app', failure: 'failed', appName: null })).toBe('An App rejected the request');
   });
 });

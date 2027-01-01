@@ -7,13 +7,17 @@ import { PUT } from '@/app/api/bots/[id]/route';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 
-jest.mock('@/lib/db', () => ({
-  prisma: {
+jest.mock('@/lib/db', () => {
+  const prisma = {
     bot: { findUnique: jest.fn(), update: jest.fn() },
     room: { findUnique: jest.fn() },
     user: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn() },
-  },
-}));
+    // The save holds the bot's row while it writes it
+    $queryRaw: jest.fn(async () => []),
+    $transaction: jest.fn(async (run: (tx: unknown) => unknown): Promise<unknown> => run(prisma)),
+  };
+  return { prisma };
+});
 jest.mock('@/lib/auth-session', () => ({ getSessionUser: jest.fn(async () => null) }));
 jest.mock('@/lib/auth', () => ({ requireAuth: jest.fn() }));
 jest.mock('@/lib/bot-permissions', () => {

@@ -10,8 +10,8 @@ import { announceAttentionChanged } from '../components/shell/attention-badge';
  * own roles and capabilities (custom roles, issue #530) instead of this fixed list.
  */
 export const BUILT_IN_ROLES: { tag: string; label: string; can: string }[] = [
-  { tag: 'admin', label: 'an admin', can: 'enter the world’s members-only rooms, edit its maps, rooms and bots, and invite and manage members' },
-  { tag: 'editor', label: 'an editor', can: 'enter the world’s members-only rooms and edit its maps, rooms and bots' },
+  { tag: 'admin', label: 'an admin', can: 'enter the world’s members-only rooms, edit its maps, rooms and Bricks, and invite and manage members' },
+  { tag: 'editor', label: 'an editor', can: 'enter the world’s members-only rooms and edit its maps, rooms and Bricks' },
   { tag: 'member', label: 'a member', can: 'enter the world’s members-only rooms' },
 ];
 

@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { getSessionUser } from '@/lib/auth-session';
 import { isSuperAdmin } from '@/lib/super-admin';
 import { hiddenBotIds } from '@/lib/bot-privacy';
+import { storedPlayerId } from '@/lib/player-id';
 
 /**
  * GET /api/admin/bots/conversations
@@ -32,14 +34,16 @@ export async function GET(request: NextRequest) {
     const endDate = searchParams.get('endDate');
 
     // Build where clause
-    const where: any = {};
+    const where: Prisma.BotsConversationWhereInput = {};
 
     if (botId) {
       where.botId = botId;
     }
 
     if (userUuid) {
-      where.userUuid = userUuid;
+      // Asked for by email, they are found under the saved id too
+      const stored = storedPlayerId(userUuid);
+      where.userUuid = stored === userUuid ? userUuid : { in: [userUuid, stored] };
     }
     if (userId) {
       where.userId = userId;
@@ -96,10 +100,10 @@ export async function GET(request: NextRequest) {
         totalPages,
       },
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error listing conversations:', error);
     return NextResponse.json(
-      { error: error?.message || 'Internal server error', details: error?.stack },
+      { error: (error as Error)?.message || 'Internal server error', details: (error as Error)?.stack },
       { status: 500 }
     );
   }

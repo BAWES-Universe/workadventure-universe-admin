@@ -111,6 +111,34 @@ run('finding 1 (GPT round 6): one request, one job, through every retry, in a re
     expect(await jobsOf(sara)).toHaveLength(1);
   });
 
+  it('#1114 REPRO: an unacknowledged terminal job currently takes the answer to a fresh request', async () => {
+    const sara = await owner('lost-ack');
+    const keyA = key();
+    const a = await post(sara, keyA, 'Prepare the preview');
+    expect(a).toMatchObject({ ok: true, job: { status: 'running' } });
+    // The start reply was lost. No acknowledgement, even though the job ran to completion.
+    await finishJob(a.job.id, 'done', new Date());
+    expect(await jobsOf(sara)).toEqual([{ id: a.job.id, startKey: keyA, startAckedAt: null, status: 'done' }]);
+    expect((await look(sara, keyA)).started).toMatchObject({ id: a.job.id, status: 'done' });
+    const keyB = key();
+    const b = await post(sara, keyB, 'Check the schedule');
+    // Characterization only. The desired fresh-start assertion (b.ok === true, b.job.id !== a.job.id)
+    // fails here. Changing which keys may start work requires a separate #1114 decision.
+    expect(b).toMatchObject({ ok: false, reason: 'earlier', job: { id: a.job.id, status: 'done', state: 'done', attempt: keyA } });
+    expect(await attemptOf(sara, keyB)).toMatchObject({ state: 'answered', jobId: a.job.id });
+    expect(await post(sara, keyB, 'Check the schedule')).toEqual(b);
+    expect(await jobsOf(sara)).toHaveLength(1);
+    expect(await roomsOf(sara)).toHaveLength(1);
+    // An ack for B cannot confirm A. Only a real ack for A unblocks a later, distinct request.
+    expect(await ackStart(sara.brickId, sara.id, keyB)).toBe(false);
+    expect(await ackStart(sara.brickId, sara.id, keyA)).toBe(true);
+    expect((await post(sara, keyB, 'Check the schedule')).job.id).toBe(a.job.id);
+    const c = await post(sara, key(), 'Check the schedule');
+    expect(c).toMatchObject({ ok: true, job: { status: 'running' } });
+    expect(c.job.id).not.toBe(a.job.id);
+    expect(await roomsOf(sara)).toHaveLength(2);
+  });
+
   it('1a REPRO through the route pre-check: B gets `earlier A`; A is acknowledged and finished; B is resent with the SAME key: no second job, one reservation, B answers A’s job', async () => {
     const sara = await owner('r1a');
     const KEY_A = key();

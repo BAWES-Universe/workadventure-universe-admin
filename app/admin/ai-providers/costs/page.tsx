@@ -7,7 +7,7 @@ import { useReplacePage } from '@/app/admin/orbit-frame-context';
 import { Context, EntityRow, Figure, Figures, LoadError, LoadingRows, PageHeader, SectionHeader, StatLine } from '../../components/ds';
 import { WokaAvatar } from '../../components/profile-card';
 import styles from '../../components/ds/ds.module.css';
-import { COSTS_MAX_DAYS, amountWords, computerTime, day, didLine, dollars, givenDates, givenPill, goesLines } from '@/lib/costs-words';
+import { COSTS_MAX_DAYS, amountWords, askedForLine, computerTime, day, didLine, dollars, givenDates, givenPill, goesLines } from '@/lib/costs-words';
 import type { CostsReport, Sure } from '@/lib/meter-costs';
 
 /** How sure a figure is: the same quiet pill as Public and Private. */
@@ -89,7 +89,7 @@ export default function CostsPage() {
         stats={
           datesReady && report && (
             <Figures>
-              <Figure value={dollars(report.totals.costMicros)} label="cost to us" />
+              <Figure value={dollars(report.totals.costMicros)} label={report.totals.partEstimated ? 'cost to us · part estimated' : 'cost to us'} />
               <Figure value={report.totals.people} label="people" />
               <Figure value={report.totals.guests} label="guests" />
               <Figure value={report.totals.bricks} label="Bricks" />
@@ -133,7 +133,7 @@ export default function CostsPage() {
               ))}
             </div>
             <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              Measured: we counted it and the provider gave its own figure. Estimated: we counted it with a price from a list. Paid by someone else: on a person’s own key. Unknown: nothing to price it with yet. “Settled” is what the provider has settled so far.
+              Measured: we counted it and the provider gave its own figure. Estimated: we counted it with a price from a list; for a stopped reply, we estimate how much it used too. Paid by someone else: on a person’s own key. Unknown: nothing to price it with yet. “Settled” is what the provider has settled so far.
             </p>
           </section>
 
@@ -166,13 +166,13 @@ export default function CostsPage() {
             <div className="grid min-w-0 gap-0.5">
               {asked.map((person) => (
                 <EntityRow
-                  key={person.personId}
+                  key={`${person.personId}:${person.category ?? 'unnamed'}`}
                   href={`/admin/users/${person.personId}`}
                   kind="people"
                   chevron
                   leading={<WokaAvatar layers={person.woka} name={person.name} size={40} />}
                   title={person.name}
-                  context={<StatLine items={[askedWhen(person.askedAt), 'Computer time is used up for this month']} />}
+                  context={<StatLine items={[askedWhen(person.askedAt), askedForLine(person.category, person.askedByBrick)]} />}
                 />
               ))}
             </div>

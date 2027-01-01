@@ -1,16 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma } from '@prisma/client';
+import { Prisma, type BotsAiProvider } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { endTaskCards } from '@/lib/bot-actions';
-import { UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { OWN_KEY_PREFIX, UNIVERSE_AI_REF } from '@/lib/universe-ai';
+import { repliesPerWindowFor } from '@/lib/credit-replies';
+import { checkAndRecord, recheckIfDue } from '@/lib/ai-key-health';
+import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
+import { noModelWorks } from '@/lib/ai-key-model-list';
+import { AI_KEY_KINDS } from '@/lib/ai-key-kinds';
+import { ACCEPTS_ALL, type BotServerAccepts } from '@/lib/brick-server-accepts';
 import { runningExtra } from '@/lib/meter-grants';
 import { windowStart } from '@/lib/reply-limits';
-import { checkpointsOf, raisedSchema, recordSeen, recordTold, type Checkpoint } from '@/lib/brick-check-records';
+import { clearCheckReferences } from '@/lib/brick-check-clear';
+import { checkpointsOf, historiesOf, hiddenCheckResult, grantedEntries, raisedSchema, recordSeen, recordTold, type CheckHistory, type Checkpoint } from '@/lib/brick-check-records';
 import { ownerAskingThrough } from '@/lib/brick-make';
 import { templateRoutineGate } from '@/lib/brick-template-use';
-import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, type Cadence } from '@/lib/brick-item-time';
+import { TIME_ZONE_KEY, WORKWEEK_KEY, firstDue, isTimeZone, ownZone, nextDue, readCadence, readWorkweek, repeatMinutes, snoozePlan, hasHours, withinHours, type Cadence } from '@/lib/brick-item-time';
 
 /**
  * Goals and tasks (game #2002, Brick 11): Universe's own scheduler.
@@ -40,15 +47,24 @@ export const ITEM_STATES = ['on', 'paused', 'done', 'deleted'] as const;
 export type ItemState = (typeof ITEM_STATES)[number];
 
 /** Times a run that was claimed but never reported is handed out again (with the same run id) before it counts as failed. */
-const MAX_TRIES = 3;
+export const MAX_TRIES = 3;
 const MINUTE = 60 * 1000;
 /** Inside the scheduler only, never a setting: a run this far behind its time is told as late. */
 const LATE_GRACE = 15 * MINUTE;
+/** How late a check that keeps to hours may be taken up and still count as on time: the time between two asks, no more. */
+const HOURS_SLACK = 2 * MINUTE;
 const DAY = 24 * 60 * MINUTE;
-/** How many due items one ask for work looks at. The next ask takes the rest. */
+/** How many of each (handed out again, asked for, due) one ask for work looks at, at most. The next ask takes the rest. */
 const CLAIM_BATCH = 50;
-/** How many waiting items are looked at again in one go (all of them are, a page at a time). */
-const WAITING_PAGE = 200;
+/**
+ * The lists of one ask share a batch, so a full one does not make the ask three times as heavy. Each keeps half a batch for itself, so
+ * one never starves another.
+ */
+const roomLeft = (limit: number, taken: number) => Math.max(limit - taken, Math.ceil(limit / 2));
+/** How many waiting items one ask looks at again. The next ask carries on after them, so every one is reached in turn. */
+const WAITING_PAGE = 50;
+/** Where each kind of bot server got to among the waiting items. Only an order of work: after a restart it starts from the first. */
+const waitingCursor = new Map<string, string>();
 
 export const stepsSchema = z.array(z.object({ text: z.string().trim().min(1).max(200), state: z.enum(['todo', 'doing', 'done']) }).strict()).max(30);
 const person = z.string().trim().min(1).max(320);
@@ -104,6 +120,8 @@ export const itemActionSchema = z
     change: itemChangeSchema.optional(),
     /** run (Run now): the owner's tap as its own idempotency key. Asking again with the same key finds the same run, whatever has happened since. */
     key: z.string().trim().min(1).max(64).optional(),
+    /** An answer to a goal's question: the run that asked it (the screen list's `askRun`). Refused once that question is no longer the open one. */
+    askRun: z.string().min(1).max(36).optional(),
   })
   .strict();
 
@@ -135,6 +153,8 @@ export interface ItemView {
   lastRunAt: string | null;
   /** Since when it waits because the person's usage for goals and tasks is used up; null when it is not waiting. */
   heldSince: string | null;
+  /** It waits and the person has no Universe AI usage at all, so nothing says when it carries on. */
+  noUsage?: true;
   /** The one question this goal has open for its person (close it, keep going, change it), or null. */
   asking: GoalAsk | null;
   createdAt: string;
@@ -145,6 +165,7 @@ type ItemRow = Prisma.BrickItemGetPayload<object>;
 /** An item as everything that reads one sees it. */
 export function viewOf(row: ItemRow): ItemView {
   const steps = stepsSchema.safeParse(row.steps);
+  const noUsage = row.heldSince !== null && row.heldNoUsage;
   return {
     id: row.id,
     brickId: row.botId,
@@ -154,8 +175,9 @@ export function viewOf(row: ItemRow): ItemView {
     outcome: row.outcome,
     cadence: readCadence(row.cadence) ?? { type: 'none' },
     timeZone: row.timeZone,
-    nextDueAt: row.nextDueAt?.toISOString() ?? null,
-    nextRegularAt: (row.regularDueAt ?? row.nextDueAt)?.toISOString() ?? null,
+    // With no usage at all, the time kept is only when it is looked at again, never one it carries on at
+    nextDueAt: noUsage ? null : (row.nextDueAt?.toISOString() ?? null),
+    nextRegularAt: noUsage ? null : ((row.regularDueAt ?? row.nextDueAt)?.toISOString() ?? null),
     // A snoozed occurrence that then waits for usage is put off by that wait: its next due time is when the usage is back, not the snooze
     snoozedUntil: row.snoozedUntil && row.nextDueAt && row.heldSince === null ? row.nextDueAt.toISOString() : null,
     waitingFor: row.waitingFor,
@@ -170,6 +192,7 @@ export function viewOf(row: ItemRow): ItemView {
     doneAt: row.doneAt?.toISOString() ?? null,
     lastRunAt: row.lastRunAt?.toISOString() ?? null,
     heldSince: row.heldSince?.toISOString() ?? null,
+    ...(noUsage ? { noUsage: true as const } : {}),
     asking: row.askKind === 'unsure' || row.askKind === 'date_passed' ? row.askKind : null,
     createdAt: row.createdAt.toISOString(),
   };
@@ -180,7 +203,7 @@ export type Refused = {
   status: 400 | 404 | 409 | 422;
   error: string;
   /** What the bot server can say to the person, as a code: needs_time_zone, too_often, too_many, past, off. */
-  code?: 'needs_time_zone' | 'too_often' | 'too_many' | 'past' | 'off' | 'needs_wait' | 'needs_goal' | 'wrong_state' | 'needs_setup' | 'busy' | 'no_room' | 'runs_a_day';
+  code?: 'needs_time_zone' | 'too_often' | 'too_many' | 'past' | 'off' | 'needs_wait' | 'needs_goal' | 'wrong_state' | 'needs_setup' | 'busy' | 'no_room' | 'no_usage' | 'runs_a_day';
   /** The setting that decided it, when there is one. */
   limit?: number;
   /** no_room: when the usage that held it back is there again. */
@@ -339,7 +362,7 @@ export async function createItem(viaBrickId: string, input: NewItemInput, now: D
 type Tx = Prisma.TransactionClient;
 
 /** Locks one item for the rest of the transaction and reads it. Everything that changes an item goes through this. */
-async function lockedItem(tx: Tx, where: { id: string; ownerId?: string; botId?: string }): Promise<ItemRow | null> {
+export async function lockedItem(tx: Tx, where: { id: string; ownerId?: string; botId?: string }): Promise<ItemRow | null> {
   const found = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
     SELECT "id" FROM "brick_items"
     WHERE "id" = ${where.id}
@@ -353,7 +376,7 @@ async function lockedItem(tx: Tx, where: { id: string; ownerId?: string; botId?:
  * Whether the Brick a notice is for is still the person's own and on, held (shared) to the end of the transaction so it cannot be switched off, deleted or
  * handed to another owner while the notice is being handed out. Taken BEFORE the item's own row, in the order a Brick's deletion takes them (the Brick, then its items).
  */
-async function holdOwnBrick(tx: Tx, botId: string, ownerId: string): Promise<boolean> {
+export async function holdOwnBrick(tx: Tx, botId: string, ownerId: string): Promise<boolean> {
   const found = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
     SELECT "id" FROM "bots" WHERE "id" = ${botId} AND "enabled" = true AND "deleted_at" IS NULL AND "room_id" IS NULL AND "owner_id" = ${ownerId} FOR SHARE`);
   return found.length === 1;
@@ -363,6 +386,7 @@ async function holdOwnBrick(tx: Tx, botId: string, ownerId: string): Promise<boo
 async function moveChecks(tx: Tx, goalId: string, from: ItemState[], data: Prisma.BrickItemUpdateManyMutationInput, now: Date, recompute: boolean, onlyPausedBy?: string[]) {
   const checks = await tx.brickItem.findMany({ where: { parentId: goalId, state: { in: from }, ...(onlyPausedBy ? { pausedBy: { in: onlyPausedBy } } : {}) } });
   for (const check of checks) {
+    if (data.state === 'deleted' && await lockedItem(tx, { id: check.id })) await clearCheckReferences(tx, check.id);
     const cadence = readCadence(check.cadence);
     // A one-off check whose moment passed while its goal was paused is due now, once, like a one-off that is resumed on its own
     const due = recompute && cadence ? (firstDue(cadence, check.timeZone, now) ?? (cadence.type === 'once' ? now : null)) : null;
@@ -373,12 +397,12 @@ async function moveChecks(tx: Tx, goalId: string, from: ItemState[], data: Prism
 }
 
 /** Whether the goal a check belongs to is on. */
-async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
+export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
   return (await tx.brickItem.findUnique({ where: { id: goalId }, select: { state: true } }))?.state === 'on';
 }
 
 /** Whatever changes an item's state or time ends a wait for usage: nothing is held or owed any more, and a new wait starts from nothing. */
-const NOT_HELD = { heldSince: null, heldToldAt: null, heldNoticeAt: null } as const;
+const NOT_HELD = { heldSince: null, heldToldAt: null, heldNoticeAt: null, heldNoUsage: false } as const;
 
 /** Whatever takes an item out of "on", or sets its time afresh, ends a snoozed occurrence: nothing is snoozed and the recurrence stands alone. */
 const NOT_SNOOZED = { regularDueAt: null, snoozedUntil: null } as const;
@@ -388,6 +412,14 @@ const NOT_ASKING = { askKind: null, askRunId: null, askToldAt: null } as const;
 
 /** The kinds of question a person already answered "keep going" to for this goal. */
 const keptKinds = (row: { askKept: string | null }): string[] => (row.askKept ?? '').split(',').filter(Boolean);
+/** Kept beside the answered kinds while the open question is one about a found outcome (`askAgain`), so it is put once. */
+const FOUND = 'found';
+/** How many quiet looks in a row end a watch with more to say, when none of them could read everything. */
+const QUIET_LOOKS = 3;
+/** How long a found outcome's unsaid question is kept from a plain one. */
+const FOUND_HOLDS = 24 * 60 * 60_000;
+/** "Once a day", with room for a check that runs at the same time each day and a question confirmed a little after its report. */
+const ASK_AGAIN_MS = 23 * 60 * MINUTE;
 
 const wrongState = (state: string): Refused => ({ ok: false, status: 409, code: 'wrong_state', error: `That is not possible while it is ${state}` });
 
@@ -457,7 +489,7 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   // A check runs only while its goal is on, even a check the owner paused itself (pausing a goal moves only the checks that are on)
   if (row.parentId && !(await goalIsOn(tx, row.parentId))) return { ok: false, status: 409, code: 'needs_goal', error: 'A check runs only while its goal is on' };
   // Only a Brick that is on and still its owner's runs anything
-  const bot = await tx.bot.findUnique({ where: { id: row.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true } });
+  const bot = await tx.bot.findUnique({ where: { id: row.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true, aiModel: true } });
   if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== row.ownerId) return { ok: false, status: 409, code: 'off', error: 'This Brick is switched off' };
   // One run of an item at a time: while one is running it is busy, and while one that was asked for still waits, that is the answer
   let open = await tx.brickItemRun.findFirst({ where: { itemId: row.id, OR: [{ state: 'queued' }, { state: 'claimed', leaseUntil: { gt: now } }] }, orderBy: { claimedAt: 'desc' }, select: { id: true, state: true, claimedAt: true } });
@@ -471,13 +503,16 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
   if (open) return { ok: false, status: 409, code: 'busy', error: 'It is running right now' };
 
   // The usage and the runs a day a watch, briefing or goal takes, checked as a scheduled run is (a reminder is fixed text and takes none)
+  let onUniverse = false;
   if (row.kind !== 'reminder') {
     // `limits` was read before the transaction opened: reading it here would take a second connection while this one is held
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${row.ownerId}`}))`;
-    const room = bot.aiProviderRef === UNIVERSE_AI_REF ? await goalsRoom(row.ownerId, now, tx, roomSettings) : ({ ok: true } as const);
+    onUniverse = await paidByUniverse(tx, bot);
+    const room = onUniverse ? await goalsRoom(row.ownerId, now, tx, roomSettings) : ({ ok: true } as const);
+    if (!room.ok && room.noUsage) return { ok: false, status: 409, code: 'no_usage', error: NO_USAGE };
     if (!room.ok) return { ok: false, status: 409, code: 'no_room', until: room.resumesAt.toISOString(), error: 'Your usage for goals and tasks is used up for now' };
     // The runs a day are for Universe AI's usage. A Brick on the owner's own key is never limited by them, and what it runs is not counted.
-    if (bot.aiProviderRef === UNIVERSE_AI_REF) {
+    if (onUniverse) {
       const since = new Date(now.getTime() - DAY);
       const ofOwner = { ...UNIVERSE_AI_RUN, item: { ownerId: row.ownerId, kind: { not: 'reminder' } } };
       const [today, waiting] = await Promise.all([
@@ -496,7 +531,7 @@ async function requestRun(tx: Tx, row: ItemRow, ownerId: string, key: string | n
     const dueAt = new Date(now.getTime() + step);
     const made = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
       INSERT INTO "brick_item_runs" ("id", "item_id", "due_at", "revision", "claimed_at", "lease_until", "attempts", "state", "manual", "request_key", "universe_ai")
-      VALUES (${randomUUID()}, ${row.id}, ${dueAt}, ${row.revision}, ${now}, ${now}, 0, 'queued', true, ${key}, ${bot.aiProviderRef === UNIVERSE_AI_REF})
+      VALUES (${randomUUID()}, ${row.id}, ${dueAt}, ${row.revision}, ${now}, ${now}, 0, 'queued', true, ${key}, ${onUniverse})
       ON CONFLICT ("item_id", "due_at") DO NOTHING
       RETURNING "id"`);
     if (made.length) return { ok: true, item: view, run: { runId: made[0].id, state: 'queued', replay: false } };
@@ -518,12 +553,14 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
   // Read before the transaction opens, so the usage check inside it never takes another connection from the pool
   const universe = input.action === 'run' ? await getUniverseAiReplyLimits() : null;
   const roomSettings: RoomSettings | undefined = universe ? { signedIn: universe.signedIn, windowHours: universe.windowHours, goalsShare: limits.goalsShare } : undefined;
-  return prisma.$transaction(async (tx) => {
+  const answer = await prisma.$transaction(async (tx): Promise<{ ok: true; item: ItemView; run?: RunNowInfo } | Refused> => {
     // The person's lock comes first, before any row, the same order as setting one (createItem): so a change, a reopen and a new check
     // under the same goal can never wait on each other in a circle
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-items:${ownerId}`}))`;
     const row = await lockedItem(tx, { id: itemId, ownerId, botId: viaBrickId });
     if (!row || row.state === 'deleted') return { ok: false as const, status: 404 as const, error: 'Not found' };
+    // An answer given from an older message must not land on a question asked since, or on a goal that stopped asking
+    if (input.askRun !== undefined && !(row.askKind && row.askRunId === input.askRun)) return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: 'That question is not the one open now' };
     const cadence = readCadence(row.cadence) ?? ({ type: 'none' } as Cadence);
     const bump = { ...NOT_HELD, revision: { increment: 1 } };
     const finish = async (data: Prisma.BrickItemUpdateInput) => ({ ok: true as const, item: viewOf(await tx.brickItem.update({ where: { id: row.id }, data })) });
@@ -564,7 +601,9 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         await endTaskCards(tx, row.botId, row.id, now);
         // A routine that came with a template and was never turned on stays marked so while done: coming back (Reopen, Snooze) goes through
         // the same gate as Resume, so Done is not a way around it
-        return finish({ state: 'done', pausedBy: row.pausedBy === 'template' ? 'template' : null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: input.result ?? row.result, ...NOT_ASKING, ...bump });
+        // Closed over a question that said the outcome was found: that is the line that shows what closed it
+        const found = input.result === undefined && row.askRunId && row.askKind && keptKinds(row).includes(FOUND) ? (await tx.brickItemRun.findUnique({ where: { id: row.askRunId }, select: { result: true } }))?.result : null;
+        return finish({ state: 'done', pausedBy: row.pausedBy === 'template' ? 'template' : null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: input.result ?? found ?? row.result, ...NOT_ASKING, ...bump });
       }
       case 'reopen': {
         if (row.state === 'on') return { ok: true as const, item: viewOf(row) };
@@ -584,6 +623,7 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         return finish({ state: 'on', pausedBy: null, timeZone: zone, doneAt: null, result: null, nextDueAt: due, ...NOT_SNOOZED, failuresInRow: 0, failureTold: false, tellRunId: null, ...NOT_ASKING, askKept: null, ...bump });
       }
       case 'delete': {
+        await clearCheckReferences(tx, row.id);
         await moveChecks(tx, row.id, ['on', 'paused', 'done'], { state: 'deleted', pausedBy: null }, now, false);
         await endTaskCards(tx, row.botId, row.id, now);
         return finish({ state: 'deleted', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, ...NOT_ASKING, ...bump });
@@ -683,11 +723,23 @@ export async function changeItem(viaBrickId: string, itemId: string, input: z.in
         if (row.kind !== 'goal') return { ok: false as const, status: 409 as const, code: 'wrong_state' as const, error: 'Only a goal asks a question' };
         if (row.state !== 'on' && row.state !== 'paused') return wrongState(row.state);
         if (!row.askKind) return { ok: true as const, item: viewOf(row) };
-        const kept = [...new Set([...keptKinds(row), row.askKind])].join(',');
-        return finish({ ...NOT_ASKING, askKept: kept });
+        const kept = [...new Set([...keptKinds(row).filter((one) => one !== FOUND), row.askKind])].join(',');
+        // When it was asked stays (or now, when the answer came before the question was confirmed): "once a day" is counted from it
+        return finish({ ...NOT_ASKING, askToldAt: row.askToldAt ?? now, askKept: kept });
       }
     }
   });
+  // Refused for usage or the runs a day while the Brick's own key is Down (a run on a Down key counts as Universe AI): the key is looked at
+  // again, after the transaction since that calls the provider
+  if (!answer.ok && (answer.code === 'no_usage' || answer.code === 'no_room' || answer.code === 'runs_a_day')) {
+    try {
+      const brick = await prisma.bot.findUnique({ where: { id: viaBrickId }, select: { aiProviderRef: true } });
+      await recheckKeyOf(brick?.aiProviderRef ?? null, now);
+    } catch (error) {
+      console.error('[BrickItems] Could not look at the key again:', error instanceof Error ? error.message : 'unknown');
+    }
+  }
+  return answer;
 }
 
 /**
@@ -711,12 +763,79 @@ export interface RoomSettings {
 }
 
 /**
+ * Whether the server pays for a run of a Brick on this provider now: it is Universe AI or another of the server's providers, or a
+ * personal key that is not the Brick owner's or is gone (the Brick is moved to Universe AI when it next asks), or its owner's own key
+ * set to use Universe AI while it is Down, or while no model the Brick may use on it works. The same answer the bot server gets when the run starts (lib/bot-ai-credentials.ts),
+ * so usage is checked for whoever will pay.
+ */
+export async function paidByUniverse(db: Tx | typeof prisma, brick: { aiProviderRef: string | null; ownerId: string | null; aiModel: string | null }): Promise<boolean> {
+  const { aiProviderRef: ref, ownerId: brickOwnerId } = brick;
+  if (ref === UNIVERSE_AI_REF) return true;
+  if (!ref) return false;
+  const key = await db.botsAiProvider.findUnique({ where: { providerId: ref }, select: { ownerId: true, downSince: true, ifDown: true, model: true, settings: true } });
+  if (!key) return ref.startsWith(OWN_KEY_PREFIX);
+  if (!key.ownerId || key.ownerId !== brickOwnerId) return true;
+  // A Brick is in no universe, so no lend narrows what it may use
+  return key.ifDown !== 'stop' && (!!key.downSince || noModelWorks(brick, key, null));
+}
+
+/** The kinds whose long model ids ("models/…") name the same model as the short one (`writeModelId`). Elsewhere they are two models. */
+const LONG_ID_KINDS = AI_KEY_KINDS.filter((info) => info.modelId === 'strip-models-prefix').map((info) => info.kind);
+
+/** A model's name as it may be marked: the one held, and the id its provider is asked with (`isRefusedModel`). */
+const markNames = (column: Prisma.Sql) => Prisma.sql`ARRAY[${column}, CASE WHEN m."longIds" THEN regexp_replace(${column}, '^models/', '') ELSE ${column} END]`;
+
+/**
+ * The same as `paidByUniverse`, in SQL, for the Brick joined as `b`. `m` is for `noModelWorks` with no lend: the model the Brick wants is
+ * marked, and the key's check model, the only other one, is marked, missing or calls no tools. A mark is kept under the id the provider is
+ * asked with, so where a provider has a long name for a model too, a Brick holding it is looked for both ways.
+ */
+export const PAID_BY_UNIVERSE_SQL = Prisma.sql`(b."ai_provider_ref" = ${UNIVERSE_AI_REF}
+  OR EXISTS (SELECT 1 FROM "bots_ai_providers" p
+    CROSS JOIN LATERAL (SELECT COALESCE(b."ai_model", p."model") AS "wanted", COALESCE(p."settings"::jsonb -> 'refusedModels', '{}'::jsonb) AS "marks",
+      p."settings"::jsonb -> 'modelFacts' -> p."model" AS "listed", p."settings"::jsonb ->> 'standIn' AS "stand",
+      COALESCE(p."settings"::jsonb ->> 'kind' IN (${Prisma.join(LONG_ID_KINDS)}), false) AS "longIds") m
+    WHERE p."provider_id" = b."ai_provider_ref"
+      AND (p."owner_id" IS NULL OR p."owner_id" IS DISTINCT FROM b."owner_id" OR (p."if_down" <> 'stop' AND (p."down_since" IS NOT NULL
+        OR (jsonb_exists_any(m."marks", ${markNames(Prisma.sql`m."wanted"`)})
+          AND (p."model" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`p."model"`)})
+            OR COALESCE(CASE WHEN jsonb_typeof(m."listed") = 'object' THEN m."listed" ->> 'tools' ELSE p."settings"::jsonb -> 'caps' ->> 'tools' END, '') = 'false')
+          -- ...nor the model that answered in the check model's place (standInOf), looked at only while that one is marked or missing
+          AND (NOT (p."model" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`p."model"`)}))
+            OR m."stand" IS NULL OR jsonb_exists_any(m."marks", ${markNames(Prisma.sql`m."stand"`)})
+            OR COALESCE(p."settings"::jsonb -> 'modelFacts' -> m."stand" ->> 'tools', '') = 'false'))))))
+  OR (starts_with(COALESCE(b."ai_provider_ref", ''), ${OWN_KEY_PREFIX}) AND NOT EXISTS (SELECT 1 FROM "bots_ai_providers" p WHERE p."provider_id" = b."ai_provider_ref")))`;
+
+const NO_USAGE = 'Your account has no Universe AI usage right now';
+/** A picked reminder a bot server was handed and then could no longer send (it was rolled back). */
+const NO_SENDER = 'Waiting for a bot server that can send it';
+const NO_ROOM = 'There was no room in the usage for goals and tasks';
+const NO_HOURS = 'It was outside the hours of the check';
+
+/** Outside a check's hours: the `failureNoticeAt` that has the retry rule (`retry` ms after it) hand the notice out when they next begin. */
+function noticeWaits(cadence: Cadence | null, timeZone: string, now: Date, retry: number): Date | null {
+  if (!cadence || !hasHours(cadence) || withinHours(cadence, timeZone, now)) return null;
+  const next = firstDue(cadence, timeZone, now);
+  return next ? new Date(next.getTime() - retry) : null;
+}
+
+/**
+ * No room, and until when. `noUsage`: the person's number of replies is none, so there is no time it carries on. `whole`: their replies
+ * as a whole are used up, so live chat is held too; without it only the share goals and tasks may use is.
+ */
+export type GoalsRoom = { ok: true } | { ok: false; resumesAt: Date; noUsage?: true; whole?: true };
+
+/**
  * Whether a watch, briefing or goal of this person may use their Universe AI now (game #2002). A model run on Universe AI is usage of
  * the owner in the same window as their chat, and goals and tasks may use only a share of it (a Limits row), so live chat always keeps
  * room: no while the window is used up, or goals and tasks have used their share. Read only: a check never starts a window. A Brick
- * on its owner's own key uses its key and is never held here. Returns when it carries on.
+ * on its owner's own key uses its key and is never held here (unless Universe AI pays for it just now, `paidByUniverse`). The number is
+ * the one the person really has, a super admin's exception included, as chat uses it. Returns when it carries on.
+ *
+ * `ownRunId` asks for a run that was let in before (another try of it): its own place and its own calls are left out of the share
+ * goals and tasks have, so it is not held back by itself, but everything still counts against the person's usage as a whole.
  */
-export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings): Promise<{ ok: true } | { ok: false; resumesAt: Date }> {
+export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx | typeof prisma = prisma, settings?: RoomSettings, ownRunId = ''): Promise<GoalsRoom> {
   // A caller inside a transaction passes it, and the settings it has already read, so nothing here takes another connection from the pool
   const [{ signedIn, windowHours }, { goalsShare }, extra] = await Promise.all([
     settings ?? getUniverseAiReplyLimits(),
@@ -726,7 +845,9 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
   // Extra usage a super admin gave (game #1999) raises the person's window while it runs, a multiple of the usual or no limit, so goals and
   // tasks and their share rise with it, exactly as chat does: a person with room on their usage bar is never held
   if (extra?.noLimit) return { ok: true };
-  const total = signedIn * (extra?.multiplier ?? 1);
+  const total = (await repliesPerWindowFor(ownerId, signedIn, now, db)) * (extra?.multiplier ?? 1);
+  // A person with none has none with or without a window running (`resumesAt` is only when it is looked at again)
+  if (total <= 0) return { ok: false, resumesAt: new Date(now.getTime() + windowHours * 60 * MINUTE), noUsage: true, whole: true };
   const window = await db.replyWindow.findUnique({ where: { key: `ua:person:${ownerId}` }, select: { startedAt: true } });
   const ends = window ? new Date(window.startedAt.getTime() + windowHours * 60 * MINUTE) : null;
   // No window, or one that has ended, has nothing counted in it
@@ -735,21 +856,32 @@ export async function goalsRoom(ownerId: string, now: Date = new Date(), db: Tx 
   // either counted as usage or still holds its run's place, never neither. A run still holds its place until a call of its own that is counted
   // here (the same rows the task count takes: a task call, not an error, not a greeting, not on a personal key, inside the window) has been written, so a failed call
   // that is tried again keeps its place, and a call is never counted for one run and subtracted from another. A reminder is fixed text and takes none.
-  const rows = await db.$queryRaw<{ counted: bigint; counted_tasks: bigint; in_flight: bigint }[]>(Prisma.sql`
+  const rows = await db.$queryRaw<{ counted: bigint; counted_tasks: bigint; own_tasks: bigint; in_flight: bigint }[]>(Prisma.sql`
     SELECT
       (SELECT count(*) FROM "bots_ai_usage" a WHERE ${countedUsage(ownerId, window.startedAt)}) AS counted,
       (SELECT count(*) FROM "bots_ai_usage" a WHERE ${countedUsage(ownerId, window.startedAt)} AND a."channel" = 'task') AS counted_tasks,
+      (SELECT count(*) FROM "bots_ai_usage" a WHERE ${countedUsage(ownerId, window.startedAt)} AND a."channel" = 'task' AND a."brick_run_id" = ${ownRunId}) AS own_tasks,
       (SELECT count(*) FROM "brick_item_runs" r
         JOIN "brick_items" i ON i."id" = r."item_id"
         JOIN "bots" b ON b."id" = i."bot_id"
-        WHERE r."state" = 'claimed' AND r."lease_until" > ${now}
-          AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND b."ai_provider_ref" = ${UNIVERSE_AI_REF}
-          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)})) AS in_flight`);
+        WHERE r."state" = 'claimed' AND r."lease_until" > ${now} AND r."item_reminder" = false AND r."id" <> ${ownRunId}
+          AND i."owner_id" = ${ownerId} AND i."kind" <> 'reminder' AND (r."universe_attempt" = r."attempts" OR (r."universe_attempt" IS NULL AND r."universe_ai") OR b."ai_provider_ref" = ${UNIVERSE_AI_REF})
+          AND NOT EXISTS (SELECT 1 FROM "bots_ai_usage" a WHERE a."brick_run_id" = r."id" AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)}))
+      -- Count a card only after admission, and also once it was stopped with a call still running. Use the actual route,
+      -- including an existing fallback to Universe AI, and only this attempt's own usage may release its place.
+      + (SELECT count(*) FROM "brick_work_cards" c
+          WHERE c."owner_id" = ${ownerId} AND c."held_until" > ${now} AND c."id" <> ${ownRunId}
+            AND c."admitted"->(c."attempts"::text)->>'source' IN ('universe-ai', 'provider')
+            -- Held until the call it was last let make is reported: one more counted call of this try than it had then
+            AND (SELECT count(*) FROM "bots_ai_usage" a WHERE a."brick_run_id" = c."id" AND a."bot_id" = c."to_id"
+              AND starts_with(a."report_key", 'w' || c."attempts"::text || '-')
+              AND a."channel" = 'task' AND ${countedUsage(ownerId, window.startedAt)}) <= COALESCE((c."admitted"->>'reported')::int, 0)) AS in_flight`);
   const inFlight = Number(rows[0]?.in_flight ?? 0);
   const used = Number(rows[0]?.counted ?? 0) + inFlight;
-  const byTasks = Number(rows[0]?.counted_tasks ?? 0) + inFlight;
+  const byTasks = Number(rows[0]?.counted_tasks ?? 0) - Number(rows[0]?.own_tasks ?? 0) + inFlight;
   const share = Math.max(1, Math.floor((total * goalsShare) / 100));
-  return used >= total || byTasks >= share ? { ok: false, resumesAt: ends } : { ok: true };
+  if (used >= total) return { ok: false, resumesAt: ends, whole: true };
+  return byTasks >= share ? { ok: false, resumesAt: ends } : { ok: true };
 }
 
 /**
@@ -775,6 +907,8 @@ export interface HeldNotice {
   resumesAt: string;
   /** Names this wait (when it began): the confirm carries it, so a late confirm from an earlier wait marks nothing. */
   waitId: string;
+  /** The person has no Universe AI usage at all: nothing says when it carries on, so Brick does not say a time. */
+  noUsage?: true;
 }
 
 /**
@@ -830,6 +964,9 @@ export interface ClaimedRun {
   deliveredReport: DeliveredReport | null;
   /** What this check already raised with its person and when it last looked completely (a reminder has none). See lib/brick-check-records.ts. */
   checkpoint: Checkpoint | null;
+  history: CheckHistory | null;
+  /** An extra delivery at the time picked for an item. No App reads or model work. */
+  itemReminder: boolean;
 }
 
 const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } }>): ClaimedRun => {
@@ -856,11 +993,70 @@ const claimedOf = (run: Prisma.BrickItemRunGetPayload<{ include: { item: { inclu
     leaseUntil: run.leaseUntil.toISOString(),
     marker: `brick-run:${run.id}`,
     deliveredEventId: run.deliveredEventId,
-    deliveredReport: readDeliveredReport(run.deliveredReport),
+    deliveredReport: handedReport(run),
     checkpoint: null,
+    history: null,
+    itemReminder: run.itemReminder,
   };
 };
 const RUN_INCLUDE = { item: { include: { owner: { select: { uuid: true, matrixChatId: true } } } } } as const;
+
+/**
+ * Remind me is an extra delivery, not a new schedule. Its source of truth stays on each record until delivery, so Undo,
+ * a change, deletion or a failure never leaves a detached timer. Like a fixed reminder it needs no AI or usage.
+ * A completed watch may still have a reminder the person explicitly requested after it finished.
+ */
+async function claimItemReminders(out: ClaimedRun[], now: Date, lease: Date, limit: number, ofKinds: Prisma.Sql) {
+  const picks = await prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+    SELECT i."id" FROM "brick_items" i
+    JOIN "bots" b ON b."id" = i."bot_id"
+    JOIN "brick_check_records" r ON r."item_id" = i."id" AND r."owner_id" = i."owner_id" AND r."bot_id" = i."bot_id"
+    WHERE r."settlement" = 'remind' AND r."remind_at" <= ${now} AND i."kind" <> 'reminder'
+      AND (i."state" = 'on' OR (i."state" = 'done' AND r."settled_at" >= i."done_at"))
+      AND (i."parent_id" IS NULL OR EXISTS (SELECT 1 FROM "brick_items" g WHERE g."id" = i."parent_id" AND g."state" = 'on'))
+      AND b."enabled" AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
+      AND NOT EXISTS (SELECT 1 FROM "brick_item_runs" running WHERE running."item_id" = i."id" AND running."state" = 'claimed')
+      ${ofKinds}
+    GROUP BY i."id" ORDER BY MIN(r."remind_at"), i."id" LIMIT ${limit}`);
+  for (const { id } of picks) {
+    try {
+      const run = await prisma.$transaction(async (tx) => {
+        const item = await lockedItem(tx, { id });
+        if (!item || (item.state !== 'on' && item.state !== 'done')) return null;
+        if (item.parentId && !(await goalIsOn(tx, item.parentId))) return null;
+        const bot = await tx.bot.findFirst({ where: { id: item.botId, enabled: true, deletedAt: null, roomId: null, ownerId: item.ownerId }, select: { id: true } });
+        if (!bot || await tx.brickItemRun.findFirst({ where: { itemId: id, state: 'claimed' }, select: { id: true } })) return null;
+        const due = await tx.brickCheckRecord.findFirst({
+          where: {
+            itemId: id, botId: item.botId, ownerId: item.ownerId, settlement: 'remind', remindAt: { lte: now },
+            ...(item.state === 'done' && item.doneAt ? { settledAt: { gte: item.doneAt } } : {}),
+          },
+          orderBy: { remindAt: 'asc' }, select: { remindAt: true },
+        });
+        if (!due?.remindAt) return null;
+        // A regular occurrence at the exact same instant owns that time, as does a previous failed attempt.
+        // Use this poll's timestamp for the extra occurrence in that case, never move the regular schedule.
+        const collision = item.nextDueAt?.getTime() === due.remindAt.getTime() ||
+          await tx.brickItemRun.findUnique({ where: { itemId_dueAt: { itemId: id, dueAt: due.remindAt } }, select: { id: true } });
+        // One given up because the server holding it was rolled back is taken back as it was: its message may have gone out already,
+        // and the same run carries the same chat transaction, so it is never said twice. One first handed out before a Forget or an
+        // App's disconnect is never taken back: a new one is made from what is still due
+        const before = await tx.brickItemRun.findFirst({ where: { itemId: id, revision: item.revision, itemReminder: true, state: 'dropped', error: NO_SENDER, dueAt: { gte: due.remindAt }, ...(item.recordsClearedAt ? { claimedAt: { gt: item.recordsClearedAt } } : {}) }, select: { id: true } });
+        if (before) return tx.brickItemRun.update({ where: { id: before.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 } }, include: RUN_INCLUDE });
+        const dueAt = collision ? now : due.remindAt;
+        if (dueAt.getTime() === item.nextDueAt?.getTime()) return null;
+        return tx.brickItemRun.create({
+          data: { itemId: id, revision: item.revision, dueAt, claimedAt: now, leaseUntil: lease, itemReminder: true, universeAi: false },
+          include: RUN_INCLUDE,
+        });
+      });
+      if (run) out.push(claimedOf(run));
+    } catch {
+      // Unspent references remain due. A failed extra occurrence cannot strand a regular run the caller already claimed.
+      console.error('[BrickItems] Could not claim an item reminder');
+    }
+  }
+}
 
 /** A one-off (a single moment, never a goal) has no next time: when its run fails for good it ends, it is never left on with nothing due. */
 function endsOnFailure(item: { kind: string; cadence: Prisma.JsonValue }): boolean {
@@ -868,6 +1064,54 @@ function endsOnFailure(item: { kind: string; cadence: Prisma.JsonValue }): boole
 }
 function endedOneOff(now: Date): Prisma.BrickItemUpdateInput {
   return { state: 'done', nextDueAt: null, ...NOT_SNOOZED, doneAt: now, ...NOT_HELD, revision: { increment: 1 } };
+}
+
+/** The models a Working key has marked are asked again, as they are when a Brick asks for the key (at most once in five minutes each). */
+const askMarked = (key: BotsAiProvider, now: Date) => askRefusedModelsIfDue(key, now, () => checkAndRecord(key, { replaceOnly: true }));
+
+/** Where the last look at the marked keys of waiting items got to: the next carries on after it, so every one is reached in turn. */
+let markedCursor = '';
+
+/**
+ * A Down key, and a marked model, is looked at again when its Brick next asks for the key (lib/ai-key-health.ts). An item that waits, or is
+ * due and held back (the runs a day), asks for nothing, so the keys of those are looked at here, Down ones the longest unchecked first; a
+ * check is at most one every five minutes per key.
+ */
+async function recheckWaitingKeys(now: Date): Promise<void> {
+  try {
+    const waiting = await prisma.$queryRaw<{ provider_id: string }[]>(Prisma.sql`
+      SELECT p."provider_id" FROM "bots_ai_providers" p
+      WHERE p."owner_id" IS NOT NULL AND p."down_since" IS NOT NULL AND p."if_down" <> 'stop'
+        AND EXISTS (SELECT 1 FROM "bots" b JOIN "brick_items" i ON i."bot_id" = b."id"
+          WHERE b."ai_provider_ref" = p."provider_id" AND b."enabled" AND b."deleted_at" IS NULL AND i."state" = 'on' AND i."kind" <> 'reminder' AND (i."held_since" IS NOT NULL OR i."next_due_at" <= ${now}))
+      ORDER BY p."health_checked_at" ASC NULLS FIRST LIMIT ${CLAIM_BATCH}`);
+    // The checks themselves go on in the background: the poll does not wait for a provider
+    if (waiting.length > 0) for (const key of await prisma.botsAiProvider.findMany({ where: { providerId: { in: waiting.map((one) => one.provider_id) } } })) await recheckIfDue(key, now);
+    // Nothing in a look at a marked model moves these keys in an order, so they are taken in pages by id, the next look after the last
+    const markedAfter = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ provider_id: string }[]>(Prisma.sql`
+      SELECT p."provider_id" FROM "bots_ai_providers" p
+      WHERE p."owner_id" IS NOT NULL AND p."down_since" IS NULL AND p."if_down" <> 'stop' AND ${range}
+        AND COALESCE(p."settings"::jsonb -> 'refusedModels', '{}'::jsonb) <> '{}'::jsonb
+        AND EXISTS (SELECT 1 FROM "bots" b JOIN "brick_items" i ON i."bot_id" = b."id"
+          WHERE b."ai_provider_ref" = p."provider_id" AND b."enabled" AND b."deleted_at" IS NULL AND i."state" = 'on' AND i."kind" <> 'reminder' AND (i."held_since" IS NOT NULL OR i."next_due_at" <= ${now}))
+      ORDER BY p."provider_id" LIMIT ${size}`);
+    const from = markedCursor;
+    const marked = await markedAfter(Prisma.sql`p."provider_id" > ${from}`, CLAIM_BATCH);
+    // Past the last one it starts over, so keys that fit one page are all looked at every time
+    if (from && marked.length < CLAIM_BATCH) marked.push(...(await markedAfter(Prisma.sql`p."provider_id" <= ${from}`, CLAIM_BATCH - marked.length)));
+    markedCursor = marked.length === CLAIM_BATCH ? (marked.at(-1)?.provider_id ?? '') : '';
+    if (marked.length > 0) for (const key of await prisma.botsAiProvider.findMany({ where: { providerId: { in: marked.map((one) => one.provider_id) } } })) void askMarked(key, now);
+  } catch (error) {
+    console.error('[BrickItems] Could not look at the keys of waiting items:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+async function recheckKeyOf(ref: string | null, now: Date): Promise<void> {
+  if (!ref) return;
+  const key = await prisma.botsAiProvider.findFirst({ where: { providerId: ref, ownerId: { not: null }, ifDown: { not: 'stop' } } });
+  if (!key) return;
+  if (key.downSince) await recheckIfDue(key, now);
+  else void askMarked(key, now);
 }
 
 /**
@@ -881,12 +1125,24 @@ export async function claimDueRuns(now: Date = new Date(), limit = CLAIM_BATCH, 
 }
 
 /**
+ * A person was given more usage: their waiting goals and tasks are due now, so they never queue behind everyone else's. The claim checks
+ * the room again under the person's lock and holds what still has none. Never a reason for the give itself to fail.
+ */
+export async function wakeWaitingItems(ownerId: string, now: Date = new Date()): Promise<void> {
+  try {
+    await prisma.brickItem.updateMany({ where: { ownerId, state: 'on', heldSince: { not: null }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
+  } catch (error) {
+    console.error('[BrickItems] Could not wake waiting items:', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
+/**
  * Everything the bot server does next: the runs to run, and the goals and tasks that are now waiting because their person's usage is
  * used up, each to be told once ("held"). A held item is not run: it carries on at the moment the usage is back, with its work saved.
  * `kinds` is what the bot server can run: it is handed nothing else, and nothing else is claimed, handed out again, counted as a try or
  * counted as a failure for it (a watch or goal that nothing tried is never failed). Without `kinds`, every kind.
  */
-export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, waitingPage = WAITING_PAGE, kinds?: readonly ItemKind[]): Promise<{ runs: ClaimedRun[]; held: HeldNotice[]; failed: FailedNotice[] }> {
+export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, waitingPage = WAITING_PAGE, kinds?: readonly ItemKind[], accepts: BotServerAccepts = ACCEPTS_ALL): Promise<{ runs: ClaimedRun[]; held: HeldNotice[]; failed: FailedNotice[] }> {
   const kindList = kinds ? [...new Set(kinds)] : null;
   // An empty list is "nothing": no run is claimed for it
   if (kindList && kindList.length === 0) return { runs: [], held: [], failed: [] };
@@ -900,9 +1156,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   const held: HeldNotice[] = [];
   const failed: FailedNotice[] = [];
   const noticeRetry = limits.longestRun * MINUTE;
+  await recheckWaitingKeys(now);
 
   // Runs handed out and never reported
   const lapsed = await prisma.brickItemRun.findMany({ where: { state: 'claimed', leaseUntil: { lte: now }, ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: { leaseUntil: 'asc' }, take: limit, select: { id: true, itemId: true } });
+  // How much of the batch was worked through: a run dropped or given up counts like one handed out
+  let worked = lapsed.length;
   for (const { id, itemId } of lapsed) {
     try {
       const again = await prisma.$transaction(async (tx) => {
@@ -914,35 +1173,82 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const run = await tx.brickItemRun.findUniqueOrThrow({ where: { id }, include: RUN_INCLUDE });
         // Only while the item is still the same and still on: a run for something that changed is dropped, not retried
         // A run the owner asked for (Run now) may also be on an item they paused themselves
-        const stillOn = !!item && (item.state === 'on' || (run.manual && manualMayRun(item))) && item.revision === run.revision;
+        const stillOn = !!item && (!item.recordsClearedAt || run.claimedAt > item.recordsClearedAt) && (item.state === 'on' || (run.itemReminder && item.state === 'done') || (run.manual && manualMayRun(item))) && item.revision === run.revision;
         if (!stillOn) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
           return null;
         }
+        // A picked reminder handed to a bot server that has since been rolled back: given up unsent (the reference stays due), so it
+        // is never run on a model and never holds up the check's own runs. One already said is handed out, to be reported.
+        if (run.itemReminder && !run.deliveredEventId && !accepts.itemReminder) {
+          await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_SENDER, finishedAt: now } });
+          return null;
+        }
         // And only while its Brick is on: a Brick that is off or deleted is not handed anything. A one-off that was claimed has no next
         // time, so it is due again now, and runs once when the Brick is back.
-        const bot = await tx.bot.findUnique({ where: { id: run.item.botId }, select: { enabled: true, deletedAt: true } });
-        if (!bot?.enabled || bot.deletedAt) {
+        const bot = await tx.bot.findUnique({ where: { id: run.item.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true, aiModel: true } });
+        if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== item.ownerId) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', finishedAt: now } });
           // (A run that was asked for was extra: the item's own time is not touched)
-          if (!run.manual && readCadence(item.cadence)?.type === 'once') await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now } });
+          if (!run.manual && !run.itemReminder && readCadence(item.cadence)?.type === 'once') await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now } });
+          return null;
+        }
+        // Handing it out again would do the work again: a check that keeps to hours is not started outside them (the next one in hours
+        // covers the gap). One the owner asked for, an item reminder, and one whose message already went out (it only needs closing) go on.
+        const hours = readCadence(item.cadence);
+        if (hours && hasHours(hours) && run.attempts < MAX_TRIES && !run.manual && !run.itemReminder && !run.deliveredEventId && !withinHours(hours, item.timeZone, now)) {
+          await keepCarried(tx, run, run.item);
+          // Why it was put down is kept: the next check takes it back as this same run, so a message it may have sent is never said twice
+          await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: NO_HOURS, finishedAt: now } });
           return null;
         }
         if (run.attempts >= MAX_TRIES) {
           await keepCarried(tx, run, run.item);
           await tx.brickItemRun.update({ where: { id }, data: { state: 'failed', error: 'It did not finish in time', finishedAt: now } });
+          // An unspent reminder stays due for a fresh claim. It cannot finish a check or change its cadence.
+          if (run.itemReminder) return null;
           // Given up with no report, so no report can say "tell the person": the notice goes out with this call (and again until it is
           // confirmed), told once per row of failures like any other
           const tellAt = item.kind === 'reminder' || item.kind === 'schedule' ? 1 : limits.failuresBeforeTelling;
           const tell = item.failuresInRow + 1 >= tellAt && !item.failureTold;
-          await tx.brickItem.update({ where: { id: run.itemId }, data: { failuresInRow: { increment: 1 }, lastRunAt: now, ...(tell ? { tellRunId: id, failureNoticeAt: now } : {}), ...(!run.manual && endsOnFailure(item) ? endedOneOff(now) : {}) } });
-          if (!tell) return null;
+          // A check that keeps to hours is not spoken about outside them: its notice is picked up when they next begin
+          const later = run.manual ? null : noticeWaits(hours, item.timeZone, now, noticeRetry);
+          await tx.brickItem.update({ where: { id: run.itemId }, data: { failuresInRow: { increment: 1 }, lastRunAt: now, ...(tell ? { tellRunId: id, failureNoticeAt: later ?? now } : {}), ...(!run.manual && endsOnFailure(item) ? endedOneOff(now) : {}) } });
+          if (!tell || later) return null;
           const owner = await tx.user.findUnique({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
           return owner ? ({ notice: { runId: id, itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, error: 'It did not finish in time' } } satisfies { notice: FailedNotice }) : null;
         }
-        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease }, include: RUN_INCLUDE });
+        // Who pays may have changed since it was first handed out (the own key went Down). One not yet said asks the model again, so
+        // it is checked like a new one; one already said is only reported, and is handed out as it is.
+        let { universeAi, universeAttempt } = run;
+        if (!run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
+          const onUniverse = await paidByUniverse(tx, bot);
+          if (onUniverse) {
+            // Another try asks the model again, so the room is checked each time. The runs a day only for one that was not counted in them yet.
+            const room = await goalsRoom(item.ownerId, now, tx, roomSettings, id);
+            const today = universeAi ? 0 : await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
+            // Its own calls never hold it back from the share, but usage that is spent since it was let in does
+            if (!room.ok || today >= limits.runsPerDay) {
+              await keepCarried(tx, run, run.item);
+              await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: !room.ok && room.noUsage ? NO_USAGE : NO_ROOM, finishedAt: now } });
+              // Its item is due again, so it waits with its work saved, as for any check (Brick says so when it is the usage; at the runs a
+              // day it only waits). The regular time it was to come next stays where it was.
+              if (!run.manual && item.state === 'on') {
+                const later = item.nextDueAt && item.nextDueAt > now ? item.nextDueAt : null;
+                await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: now, ...(later && !item.regularDueAt ? { regularDueAt: later } : {}) } });
+              }
+              return null;
+            }
+            await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
+            universeAttempt = run.attempts + 1;
+          }
+          // Once a run has used Universe AI it stays counted, whoever pays for a later try
+          universeAi = universeAi || onUniverse;
+        }
+        return tx.brickItemRun.update({ where: { id }, data: { attempts: { increment: 1 }, leaseUntil: lease, universeAi, universeAttempt }, include: RUN_INCLUDE });
       });
       if (again && 'notice' in again) failed.push(again.notice);
       else if (again) out.push(claimedOf(again));
@@ -957,7 +1263,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // one passes (the Brick on, the item as it was asked, the room in their usage, their runs a day, one at a time per person), then handed out
   // with the same lease. One that cannot start is dropped, with why: it never waits for later, so a tap is never run unexpectedly hours after
   // it. Before the scheduled ones, so a person's tap is never behind a full batch.
-  const queued = await prisma.brickItemRun.findMany({ where: { state: 'queued', ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: [{ claimedAt: 'asc' }, { id: 'asc' }], take: limit, select: { id: true, itemId: true } });
+  const queued = await prisma.brickItemRun.findMany({ where: { state: 'queued', ...(kindList ? { item: { kind: { in: kindList } } } : {}) }, orderBy: [{ claimedAt: 'asc' }, { id: 'asc' }], take: roomLeft(limit, worked), select: { id: true, itemId: true } });
   for (const { id, itemId } of queued) {
     try {
       const claimed = await prisma.$transaction(async (tx) => {
@@ -967,6 +1273,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (!locked.length) return null;
         const run = await tx.brickItemRun.findUniqueOrThrow({ where: { id }, include: RUN_INCLUDE });
         const drop = async (why: string) => {
+          worked += 1;
           await tx.brickItemRun.update({ where: { id }, data: { state: 'dropped', error: why, finishedAt: now } });
           return null;
         };
@@ -976,27 +1283,30 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         if (now.getTime() - run.claimedAt.getTime() > LATE_GRACE) return drop('It was not taken up in time');
         // One run of an item at a time: a scheduled run of this item that is still running (it fell due after the tap) goes first. This one stays
         // queued and is handed out by a later ask once that run is over, or dropped as not taken up in time.
-        const running = await tx.brickItemRun.findFirst({ where: { itemId, id: { not: id }, state: 'claimed', leaseUntil: { gt: now } }, select: { id: true } });
+        const running = await tx.brickItemRun.findFirst({ where: { itemId, id: { not: id }, state: 'claimed', ...(item.kind === 'reminder' ? { leaseUntil: { gt: now } } : { revision: item.revision }) }, select: { id: true } });
         if (running) return null;
-        const bot =await tx.bot.findUnique({ where: { id: item.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true } });
+        const bot =await tx.bot.findUnique({ where: { id: item.botId }, select: { enabled: true, deletedAt: true, roomId: true, ownerId: true, aiProviderRef: true, aiModel: true } });
         if (!bot?.enabled || bot.deletedAt || bot.roomId !== null || bot.ownerId !== item.ownerId) return drop('Its Brick is switched off');
         let onUniverse = false;
         if (item.kind !== 'reminder') {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
-          onUniverse = bot.aiProviderRef === UNIVERSE_AI_REF;
+          onUniverse = await paidByUniverse(tx, bot);
           const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings) : ({ ok: true } as const);
-          if (!room.ok) return drop('There was no room in the usage for goals and tasks');
+          if (!room.ok) return drop(room.noUsage ? NO_USAGE : NO_ROOM);
           if (onUniverse) {
             const today = await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
             if (today >= limits.runsPerDay) return drop('The runs a day were used up');
           }
         }
         // It is the person's run now. The item's own time, held wait and state are not touched: it was extra.
-        const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse }, include: RUN_INCLUDE });
+        const handed = await tx.brickItemRun.update({ where: { id }, data: { state: 'claimed', claimedAt: now, leaseUntil: lease, attempts: 1, late: false, fresh: false, universeAi: onUniverse, universeAttempt: onUniverse ? 1 : null }, include: RUN_INCLUDE });
         if (onUniverse) await windowStart(`ua:person:${item.ownerId}`, roomSettings.windowHours, now, tx);
         return handed;
       });
-      if (claimed) out.push(claimedOf(claimed));
+      if (claimed) {
+        worked += 1;
+        out.push(claimedOf(claimed));
+      }
     } catch (error) {
       // One that could not be taken (a deadlock Postgres broke, a dropped connection) stays queued and is looked at again by the next ask
       console.error('[BrickItems] Could not hand out a run that was asked for:', error instanceof Error ? error.message : 'unknown');
@@ -1006,33 +1316,48 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // A wait for usage ends before its window does when there is room again: extra usage was given, the allowance went up, or the Brick moved
   // to its owner's own key. Such an item is made due now (its work is saved) with its wait marks kept: the claim below checks the room again under
   // the person's lock, clears the marks only for an item it hands a run to, and an item it holds again keeps its wait, so is never announced twice.
-  // Every waiting item is looked at, a page at a time by id: one that stays held never keeps a later one from being looked at. Waiting items
-  // are few (a person has them only while their usage is used up), and the room is read once for each person.
-  const roomOf = new Map<string, boolean>();
-  let after = '';
-  for (;;) {
-    const waiting = await prisma.$queryRaw<{ id: string; owner_id: string; ai_provider_ref: string | null }[]>(Prisma.sql`
-      SELECT i."id", i."owner_id", b."ai_provider_ref" FROM "brick_items" i
-      JOIN "bots" b ON b."id" = i."bot_id"
-      WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND i."next_due_at" > ${now} AND i."id" > ${after}
-        AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
-        ${ofKinds}
-      ORDER BY i."id" ASC
-      LIMIT ${waitingPage}`);
-    for (const one of waiting) {
-      try {
-        let ok = one.ai_provider_ref !== UNIVERSE_AI_REF;
-        if (!ok) {
-          if (!roomOf.has(one.owner_id)) roomOf.set(one.owner_id, (await goalsRoom(one.owner_id, now, prisma, roomSettings)).ok);
-          ok = roomOf.get(one.owner_id)!;
-        }
-        if (ok) await prisma.brickItem.updateMany({ where: { id: one.id, state: 'on', heldSince: { not: null }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
-      } catch (error) {
-        console.error('[BrickItems] Could not look again at a waiting item:', error instanceof Error ? error.message : 'unknown');
+  // One ask looks at a bounded number of them, and the next one carries on after the last by id, so one that stays held never keeps a later
+  // one from being looked at and a long queue never slows an ask. Who pays is read once for each provider and owner, and the room once for
+  // each person. A wait that turned from "used up" to "none", or back, is made due too, so it is held and said anew.
+  const roomOf = new Map<string, GoalsRoom>();
+  const paidOf = new Map<string, boolean>();
+  const cursorOf = kindList?.join(',') ?? '';
+  const from = waitingCursor.get(cursorOf) ?? '';
+  const pageOf = (range: Prisma.Sql, size: number) => prisma.$queryRaw<{ id: string; owner_id: string; ai_provider_ref: string | null; held_no_usage: boolean; back_run: string | null; ai_model: string | null }[]>(Prisma.sql`
+    SELECT i."id", i."owner_id", b."ai_provider_ref", b."ai_model", i."held_no_usage", (
+      SELECT CASE WHEN l."revision" = i."revision" AND l."state" = 'dropped' AND l."error" IN (${NO_USAGE}, ${NO_ROOM}, ${NO_HOURS}) AND l."delivered_event_id" IS NULL
+          AND (l."attempts" > 1 OR l."lease_until" <= l."finished_at") AND (i."records_cleared_at" IS NULL OR l."claimed_at" > i."records_cleared_at") THEN l."id" END
+      FROM "brick_item_runs" l WHERE l."item_id" = i."id" AND l."manual" = false AND l."item_reminder" = false ORDER BY l."claimed_at" DESC LIMIT 1
+    ) AS "back_run" FROM "brick_items" i
+    JOIN "bots" b ON b."id" = i."bot_id"
+    WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND (i."next_due_at" > ${now} OR i."held_no_usage") AND ${range}
+      AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
+      ${ofKinds}
+    ORDER BY i."id" ASC
+    LIMIT ${size}`);
+  const waiting = await pageOf(Prisma.sql`i."id" > ${from}`, waitingPage);
+  // Past the last one it starts over, so a queue that fits one page is looked at whole every time
+  if (from && waiting.length < waitingPage) waiting.push(...(await pageOf(Prisma.sql`i."id" <= ${from}`, waitingPage - waiting.length)));
+  waitingCursor.set(cursorOf, waiting.length === waitingPage ? (waiting.at(-1)?.id ?? '') : '');
+  for (const one of waiting) {
+    try {
+      const payer = `${one.owner_id}\n${one.ai_provider_ref ?? ''}\n${one.ai_model ?? ''}`;
+      if (!paidOf.has(payer)) paidOf.set(payer, await paidByUniverse(prisma, { aiProviderRef: one.ai_provider_ref, ownerId: one.owner_id, aiModel: one.ai_model }));
+      let lookAgain = !paidOf.get(payer);
+      if (!lookAgain) {
+        if (!roomOf.has(one.owner_id)) roomOf.set(one.owner_id, await goalsRoom(one.owner_id, now, prisma, roomSettings));
+        const room = roomOf.get(one.owner_id)!;
+        lookAgain = room.ok || !!room.noUsage !== one.held_no_usage;
+        // One that will be taken back as its own run has room without counting what that run itself used
+        if (!lookAgain && one.back_run) lookAgain = (await goalsRoom(one.owner_id, now, prisma, roomSettings, one.back_run)).ok;
+        // There is usage again, even one already used up: it no longer says there is none, even while the runs a day still hold it back.
+        // What was said no longer holds, so this is a new wait, and the next time it waits for usage that is said
+        if (one.held_no_usage && (room.ok || !room.noUsage)) await prisma.brickItem.updateMany({ where: { id: one.id, heldSince: { not: null } }, data: { heldNoUsage: false, heldSince: now, heldToldAt: null, heldNoticeAt: null } });
       }
+      if (lookAgain) await prisma.brickItem.updateMany({ where: { id: one.id, state: 'on', heldSince: { not: null }, nextDueAt: { gt: now } }, data: { nextDueAt: now } });
+    } catch (error) {
+      console.error('[BrickItems] Could not look again at a waiting item:', error instanceof Error ? error.message : 'unknown');
     }
-    if (waiting.length < waitingPage) break;
-    after = waiting[waiting.length - 1].id;
   }
 
   // What has fallen due. Only an item that is on, whose Brick is on and not deleted and still its owner's
@@ -1042,14 +1367,28 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     WHERE i."state" = 'on' AND i."next_due_at" <= ${now}
       AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
       ${ofKinds}
+      AND (i."kind" = 'reminder' OR NOT EXISTS (
+        SELECT 1 FROM "brick_item_runs" busy WHERE busy."item_id" = i."id" AND busy."revision" = i."revision" AND busy."state" = 'claimed'
+      ))
       -- A person who is at their runs a day is left out here, so what they hold back never fills the batch ahead of everyone else
       -- (a Brick on its owner's own key is never held back by them, and what it runs is not counted)
-      AND (i."kind" = 'reminder' OR b."ai_provider_ref" IS DISTINCT FROM ${UNIVERSE_AI_REF} OR (
+      AND (i."kind" = 'reminder' OR NOT COALESCE(${PAID_BY_UNIVERSE_SQL}, false) OR (
         SELECT count(*) FROM "brick_item_runs" r JOIN "brick_items" j ON j."id" = r."item_id"
         WHERE j."owner_id" = i."owner_id" AND j."kind" <> 'reminder' AND r."universe_ai" AND r."state" <> 'queued' AND NOT (r."state" = 'dropped' AND r."attempts" = 0) AND r."claimed_at" > ${new Date(now.getTime() - DAY)}
-      ) < ${limits.runsPerDay})
+      ) < ${limits.runsPerDay}
+      -- One whose run of today was refused for usage goes on as that run, which is in the count already. Only as the claim takes a run
+      -- back (below): its latest scheduled one, or the item would take a place in the batch and be refused there
+      OR EXISTS (
+        SELECT 1 FROM (
+          SELECT * FROM "brick_item_runs" l WHERE l."item_id" = i."id" AND l."manual" = false AND l."item_reminder" = false
+          ORDER BY l."claimed_at" DESC LIMIT 1
+        ) back WHERE back."revision" = i."revision" AND back."state" = 'dropped' AND back."universe_ai"
+          AND back."error" IN (${NO_USAGE}, ${NO_ROOM}, ${NO_HOURS}) AND back."delivered_event_id" IS NULL AND back."claimed_at" > ${new Date(now.getTime() - DAY)}
+          AND back."finished_at" IS NOT NULL AND (back."attempts" > 1 OR back."lease_until" <= back."finished_at")
+          AND (i."records_cleared_at" IS NULL OR back."claimed_at" > i."records_cleared_at")
+      ))
     ORDER BY i."next_due_at" ASC, i."id" ASC
-    LIMIT ${limit}`);
+    LIMIT ${roomLeft(limit, worked)}`);
   for (const { id } of due) {
     let claimed: Prisma.BrickItemRunGetPayload<{ include: typeof RUN_INCLUDE }> | null = null;
     let notice: HeldNotice | null = null;
@@ -1063,16 +1402,44 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             ${ofKinds}
           FOR UPDATE OF i SKIP LOCKED`);
         if (!locked.length) return null;
-        // One run of an item at a time: while a run the owner asked for (Run now) is still running, the scheduled one waits. The item stays due
-        // and is claimed by the next ask once that run is reported or its lease is over, as one catch-up run and never a backlog.
-        const manualRunning = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: true, state: 'claimed', leaseUntil: { gt: now } }, select: { id: true } });
-        if (manualRunning) return null;
+        // A later check cannot use a stale checkpoint while the previous run is delivering, reporting or awaiting recovery.
+        // The item stays due until the existing run finishes, including any owner-requested run.
         const item = await tx.brickItem.findUniqueOrThrow({ where: { id } });
+        const running = await tx.brickItemRun.findFirst({
+          where: { itemId: id, state: 'claimed', ...(item.kind === 'reminder' ? { manual: true, leaseUntil: { gt: now } } : { revision: item.revision }) },
+          select: { id: true },
+        });
+        if (running) return null;
         const dueAt = item.nextDueAt!;
         const cadence = readCadence(item.cadence);
         const behind = now.getTime() - dueAt.getTime();
         const overdue = behind > LATE_GRACE;
         const reminderLike = item.kind === 'reminder' || item.kind === 'schedule';
+
+        // A try that ran out of time and was then refused for usage, or put down outside the check's hours, may have sent its message without saying so: the check is taken back as that
+        // same run, so it carries the same chat transaction and is never said twice. A new try, so the old one can no longer report.
+        const lost = await tx.brickItemRun.findFirst({ where: { itemId: id, manual: false, itemReminder: false }, orderBy: { claimedAt: 'desc' } });
+        const takeBack = lost && lost.state === 'dropped' && lost.revision === item.revision && !lost.deliveredEventId && (lost.error === NO_USAGE || lost.error === NO_ROOM || lost.error === NO_HOURS) && lost.finishedAt && (lost.attempts > 1 || lost.leaseUntil <= lost.finishedAt) && (!item.recordsClearedAt || lost.claimedAt > item.recordsClearedAt) ? lost : null;
+
+        // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
+        // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said, if taken up then. Looked at
+        // before the usage, so nobody is told at night that a check is waiting.
+        const windowed = cadence && hasHours(cadence) ? cadence : null;
+        if (windowed && !withinHours(windowed, item.timeZone, now) && !(behind <= HOURS_SLACK && item.heldSince === null && (item.snoozedUntil !== null || withinHours(windowed, item.timeZone, dueAt)))) {
+          const next = item.regularDueAt && item.regularDueAt.getTime() > now.getTime() ? item.regularDueAt : nextDue(windowed, item.timeZone, item.regularDueAt ?? dueAt, now);
+          // A wait already under way goes on while its reason still holds: cleared here, the owner would be told of it a second time
+          let waits = false;
+          if (item.heldSince !== null) {
+            const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
+            if (await paidByUniverse(tx, bot)) {
+              const room = await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id);
+              waits = !room.ok && !!room.noUsage === item.heldNoUsage;
+            }
+          }
+          await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, ...(waits ? {} : NOT_HELD) } });
+          return null;
+        }
+
 
         // Usage: a watch, briefing or goal that runs on Universe AI uses the owner's usage, inside the share goals and tasks may use. When it
         // is used up the item waits, with its work saved, and is due again the moment it is back; Brick says so once per wait. A reminder
@@ -1082,18 +1449,27 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           // The person's lock comes before the usage is read and is held until the run is made: two items of theirs claimed at the same moment
           // are checked one after the other, each seeing the run the other made, so the last place in their room is never given twice
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
-          const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true } });
-          onUniverse = bot.aiProviderRef === UNIVERSE_AI_REF;
-          const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings) : ({ ok: true } as const);
+          const bot = await tx.bot.findUniqueOrThrow({ where: { id: item.botId }, select: { aiProviderRef: true, ownerId: true, aiModel: true } });
+          onUniverse = await paidByUniverse(tx, bot);
+          // A run taken back was let in before: its own calls do not count against it, as for any other try of a run
+          const room = onUniverse ? await goalsRoom(item.ownerId, now, tx, roomSettings, takeBack?.id) : ({ ok: true } as const);
           if (!room.ok) {
+            // A check that keeps to hours carries on inside them, and that is the time it is told
+            const resumesAt = windowed && !withinHours(windowed, item.timeZone, room.resumesAt) ? firstDue(windowed, item.timeZone, room.resumesAt) ?? room.resumesAt : room.resumesAt;
             // The notice is owed until the bot server confirms it (markHeldTold); it is handed out now, and handed out again after the
             // retry interval if no confirm came, so an answer that never arrived does not lose it and a quick second ask does not repeat it
-            const since = item.heldSince ?? now;
-            const owed = item.heldToldAt === null && (item.heldNoticeAt === null || item.heldNoticeAt.getTime() <= now.getTime() - noticeRetry);
-            await tx.brickItem.update({ where: { id }, data: { nextDueAt: room.resumesAt, heldSince: since, ...(owed ? { heldNoticeAt: now } : {}) } });
+            const noUsage = !!room.noUsage;
+            // A wait that turned from "used up" (which named a time) to "none", or back, is a new one: what was said no longer holds
+            const turned = item.heldSince !== null && item.heldNoUsage !== noUsage;
+            const since = turned ? now : (item.heldSince ?? now);
+            const toldAt = turned ? null : item.heldToldAt;
+            const noticeAt = turned ? null : item.heldNoticeAt;
+            // Words for "none" need a bot server that has them: until one asks, the notice stays owed
+            const owed = (!noUsage || accepts.noUsageNotice) && toldAt === null && (noticeAt === null || noticeAt.getTime() <= now.getTime() - noticeRetry);
+            await tx.brickItem.update({ where: { id }, data: { nextDueAt: resumesAt, heldSince: since, heldNoUsage: noUsage, ...(turned ? { heldToldAt: null, heldNoticeAt: null } : {}), ...(owed ? { heldNoticeAt: now } : {}) } });
             if (owed) {
               const owner = await tx.user.findUniqueOrThrow({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } });
-              notice = { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: room.resumesAt.toISOString(), waitId: since.toISOString() };
+              notice = { itemId: item.id, brickId: item.botId, userId: owner.uuid, matrixUserId: owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: resumesAt.toISOString(), waitId: since.toISOString(), ...(room.noUsage ? { noUsage: true as const } : {}) };
             }
             return null;
           }
@@ -1104,15 +1480,17 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
 
         // Runs a day: what Universe AI runs for watches, schedules and goals together, per person. A reminder is fixed text with no AI and never uses
         // them, and a Brick on the person's own key is never limited by them.
-        if (item.kind !== 'reminder' && onUniverse) {
+        const counted = !!takeBack?.universeAi && takeBack.claimedAt.getTime() > now.getTime() - DAY;
+        if (item.kind !== 'reminder' && onUniverse && !counted) {
           const today = await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
           if (today >= limits.runsPerDay) return null;
         }
 
+        if (takeBack) await tx.brickItemRun.update({ where: { id: takeBack.id }, data: { state: 'claimed', error: null, finishedAt: null, claimedAt: now, leaseUntil: lease, attempts: { increment: 1 }, universeAi: takeBack.universeAi || onUniverse, ...(onUniverse ? { universeAttempt: takeBack.attempts + 1 } : {}), late: takeBack.late || (reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE), fresh: takeBack.fresh || (!reminderLike && now.getTime() - takeBack.dueAt.getTime() > LATE_GRACE) } });
         // The run, once per item and due time: the unique pair is the backstop under the row lock
-        const made = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
-          INSERT INTO "brick_item_runs" ("id", "item_id", "due_at", "revision", "claimed_at", "lease_until", "late", "fresh", "universe_ai")
-          VALUES (${randomUUID()}, ${id}, ${dueAt}, ${item.revision}, ${now}, ${lease}, ${overdue && reminderLike}, ${overdue && !reminderLike}, ${onUniverse})
+        const made = takeBack ? [{ id: takeBack.id }] : await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+          INSERT INTO "brick_item_runs" ("id", "item_id", "due_at", "revision", "claimed_at", "lease_until", "late", "fresh", "universe_ai", "universe_attempt")
+          VALUES (${randomUUID()}, ${id}, ${dueAt}, ${item.revision}, ${now}, ${lease}, ${overdue && reminderLike}, ${overdue && !reminderLike}, ${onUniverse}, ${onUniverse ? 1 : null})
           ON CONFLICT ("item_id", "due_at") DO NOTHING
           RETURNING "id"`);
         // The next one is the first still to come: after an outage everything missed but this one is skipped, never replayed. A snoozed
@@ -1128,7 +1506,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
             ? nextDue(cadence, item.timeZone, dueAt, now)
             : null;
         // A run is being made, so nothing is waiting any more, and nothing is snoozed any more
-        await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, heldSince: null, heldToldAt: null, heldNoticeAt: null } });
+        await tx.brickItem.update({ where: { id }, data: { nextDueAt: next, ...NOT_SNOOZED, ...NOT_HELD } });
         if (!made.length) return null;
         // A run on Universe AI is the person's first use of the window when none is running, exactly as their first chat reply is: it
         // starts the window, so what goals and tasks use is counted in it and held against their share, never left outside any window
@@ -1144,37 +1522,68 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     if (notice) held.push(notice);
   }
 
+  // Extra occurrences come after regular work. If both are due, one can never replace the other.
+  try {
+    if (accepts.itemReminder) await claimItemReminders(out, now, lease, limit, ofKinds);
+  } catch {
+    // The due list itself can be unreadable. The regular claims still have to reach their worker.
+    console.error('[BrickItems] Could not load item reminders');
+  }
+
   // A held notice handed out and never confirmed is handed out again once the retry interval is over: the item itself is not due until its
   // usage is back, so it is found here, not above
-  const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string }[]>(Prisma.sql`
-    SELECT i."id", i."bot_id", i."owner_id" FROM "brick_items" i
-    JOIN "bots" b ON b."id" = i."bot_id"
-    WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now}
-      AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
-      AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
-      ${ofKinds}
-    ORDER BY i."held_since" ASC, i."id" ASC
-    LIMIT ${limit}`);
-  for (const { id, bot_id: botId, owner_id: ownerId } of owing) {
-    try {
-      const notice = await prisma.$transaction(async (tx) => {
-        // The Brick is looked at again under a lock held to the end: it may have been switched off, deleted or handed over since it was chosen
-        if (!(await holdOwnBrick(tx, botId, ownerId))) return null;
-        const locked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
-          SELECT i."id" FROM "brick_items" i
-          WHERE i."id" = ${id} AND i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now}
-            AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
-          FOR UPDATE OF i SKIP LOCKED`);
-        if (!locked.length) return null;
-        const item = await tx.brickItem.findUniqueOrThrow({ where: { id }, include: { owner: { select: { uuid: true, matrixChatId: true } } } });
-        if (!item.heldSince || !item.nextDueAt) return null;
-        await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now } });
-        return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString() } satisfies HeldNotice;
-      });
-      if (notice) held.push(notice);
-    } catch (error) {
-      console.error('[BrickItems] Could not hand a held notice out again:', error instanceof Error ? error.message : 'unknown');
+  // Read a page at a time, oldest wait first: one kept back (outside its check's hours) is not marked, and never keeps a later one from being handed out
+  let resent = 0;
+  let afterOwed = { since: new Date(0), id: '' };
+  // (A caller that looks at no waiting items, a page of 0, is still handed what is owed)
+  const owedPage = Math.max(1, waitingPage);
+  while (resent < limit) {
+    const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string; held_since: Date; cadence: unknown; time_zone: string }[]>(Prisma.sql`
+      SELECT i."id", i."bot_id", i."owner_id", i."held_since", i."cadence", i."time_zone" FROM "brick_items" i
+      JOIN "bots" b ON b."id" = i."bot_id"
+      WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now} AND (i."held_since", i."id") > (${afterOwed.since}, ${afterOwed.id})
+        AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
+        AND b."enabled" = true AND b."deleted_at" IS NULL AND b."room_id" IS NULL AND b."owner_id" = i."owner_id"
+        -- Left out here, not skipped below, so those this server cannot word never fill the page ahead of the others
+        AND (NOT i."held_no_usage" OR ${accepts.noUsageNotice})
+        ${ofKinds}
+      ORDER BY i."held_since" ASC, i."id" ASC
+      LIMIT ${owedPage}`);
+    for (const { id, bot_id: botId, owner_id: ownerId, cadence: kept, time_zone: zone } of owing) {
+      if (resent >= limit) break;
+      // Outside its check's hours: passed over here, so a night of kept-back notices costs no lock each on every ask
+      const hours = readCadence(kept);
+      if (hours && hasHours(hours) && !withinHours(hours, zone, now)) continue;
+      try {
+        const notice = await prisma.$transaction(async (tx) => {
+          // The Brick is looked at again under a lock held to the end: it may have been switched off, deleted or handed over since it was chosen
+          if (!(await holdOwnBrick(tx, botId, ownerId))) return null;
+          const locked = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+            SELECT i."id" FROM "brick_items" i
+            WHERE i."id" = ${id} AND i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now}
+              AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
+              AND (NOT i."held_no_usage" OR ${accepts.noUsageNotice})
+            FOR UPDATE OF i SKIP LOCKED`);
+          if (!locked.length) return null;
+          const item = await tx.brickItem.findUniqueOrThrow({ where: { id }, include: { owner: { select: { uuid: true, matrixChatId: true } } } });
+          if (!item.heldSince || !item.nextDueAt) return null;
+          // A check that keeps to hours is not spoken about outside them: the notice still owed goes out inside them
+          const cadence = readCadence(item.cadence);
+          if (cadence && hasHours(cadence) && !withinHours(cadence, item.timeZone, now)) return null;
+          await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now } });
+          return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString(), ...(item.heldNoUsage ? { noUsage: true as const } : {}) } satisfies HeldNotice;
+        });
+        if (notice) {
+          held.push(notice);
+          resent++;
+        }
+      } catch (error) {
+        console.error('[BrickItems] Could not hand a held notice out again:', error instanceof Error ? error.message : 'unknown');
+      }
     }
+    if (owing.length < owedPage) break;
+    const last = owing[owing.length - 1];
+    afterOwed = { since: last.held_since, id: last.id };
   }
 
   // A failure notice handed out and never confirmed is handed out again once the retry interval is over. Only the ones this call made up
@@ -1195,6 +1604,12 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         const item = await lockedItem(tx, { id });
         // A deleted item is told of no more (a done one still is: it finished with a failure the person has not been told of)
         if (!item || item.state === 'deleted' || item.botId !== botId || item.ownerId !== ownerId || item.tellRunId !== runId || item.failureTold || !item.failureNoticeAt || item.failureNoticeAt.getTime() > now.getTime() - noticeRetry) return null;
+        // Put off to the check's next hours, so it neither goes out now nor holds a place ahead of the others
+        const later = noticeWaits(readCadence(item.cadence), item.timeZone, now, noticeRetry);
+        if (later) {
+          await tx.brickItem.update({ where: { id }, data: { failureNoticeAt: later } });
+          return null;
+        }
         const [run, owner] = await Promise.all([tx.brickItemRun.findUnique({ where: { id: runId }, select: { error: true } }), tx.user.findUnique({ where: { id: item.ownerId }, select: { uuid: true, matrixChatId: true } })]);
         if (!owner) return null;
         await tx.brickItem.update({ where: { id }, data: { failureNoticeAt: now } });
@@ -1211,11 +1626,18 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
     // The runs are already claimed above: a failure reading the records must not lose them (they would sit until the lease lapses). A check
     // that cannot be handed its records runs as it did before, without them.
     try {
-      const points = await checkpointsOf(checks.map((run) => run.itemId));
+      const points = await checkpointsOf(checks.map((run) => run.itemId), prisma, now);
       for (const run of checks) run.checkpoint = points.get(run.itemId) ?? null;
     } catch (error) {
       console.error('[BrickItems] Could not read what the checks already raised:', error instanceof Error ? error.message : 'unknown');
       for (const run of checks) run.checkpoint = null;
+    }
+    try {
+      const histories = await historiesOf(checks.map(({ itemId, runId }) => ({ itemId, runId })));
+      for (const run of checks) run.history = histories.get(run.runId) ?? null;
+    } catch {
+      // History is context, never a condition of handing out a claimed run.
+      for (const run of checks) run.history = null;
     }
   }
   return { runs: out, held, failed };
@@ -1229,34 +1651,40 @@ export const runReportSchema = z
     /** quiet: nothing to say; spoke: it said something; waiting: it needs something and says what. */
     outcome: z.enum(['quiet', 'spoke', 'waiting']).nullish(),
     /** The run in a line, for "Everything Brick did". */
-    result: line(1000).nullish(),
+    result: line(1000).transform(hiddenCheckResult).nullish(),
+    /** What the run's message was, in a few words, for its row in that list ("Sent you today's plan"). */
+    headline: line(120).transform(hiddenCheckResult).nullish(),
     error: line(300).nullish(),
     /** A goal's progress after this run. Applied only while the item is still the revision the run was claimed for. */
     progress: z.object({ statusLine: line(300).nullish(), steps: stepsSchema.optional(), waitingFor: line(300).nullish() }).strict().optional(),
-    /** A goal that reached the outcome the person named: it closes itself, stops its own checks and moves to Done. It says so with the evidence, in `result`. */
+    /** A goal that found the outcome the person named, with the evidence in `result`. It never closes the goal: its person is asked. */
     reached: z.boolean().optional(),
     /** A goal that is not sure it reached its outcome, or whose date has passed, needs to ask its person once: close it, keep going, or change it. */
     ask: z.enum(GOAL_ASKS).optional(),
+    /** The question is about something its person was never asked about, so "keep going" to an earlier one does not answer it. */
+    askAgain: z.boolean().optional(),
     /** Whether the run saw everything it meant to (every source read, none denied or cut short). Only a complete run moves the "look from here" time. Left out, it counts as not complete. */
     complete: z.boolean().optional(),
     /** What the run's message carried, by the source's own ids (never a subject or words), so the next run leaves it out. */
     raised: raisedSchema.optional(),
     /** What the run saw and left out because it was already told: seen again now, so a thing still open stays on the list the next run is handed. */
     held: raisedSchema.optional(),
+    /** Not all of a watch's news fitted its message: speaking does not end it this time, so the next run says the rest. */
+    more: z.boolean().optional(),
   })
   .strict()
   .refine((report) => report.reached !== true || (typeof report.result === 'string' && report.result.trim() !== ''), { message: 'a goal that reached its outcome says so with the result', path: ['result'] })
   .refine((report) => report.reached !== true || report.ask === undefined, { message: 'a goal is either done or asking, not both', path: ['ask'] });
 
-export type RunCheck = { ok: true } | { ok: false; reason: 'changed' | 'paused' | 'done' | 'deleted' | 'off' | 'finished' | 'not_found' | 'stale' | 'expired' };
+export type RunCheck = { ok: true } | { ok: false; reason: 'no_room' | 'changed' | 'paused' | 'done' | 'deleted' | 'off' | 'finished' | 'not_found' | 'stale' | 'expired' };
 
 /**
  * May this run take its next step? Asked by the bot server before every step that reaches outside Universe (a send, a
  * change in an app, paying), not once per run: the answer is no from the moment a change to the item is saved, or its Brick
  * is switched off or deleted, so nothing new starts and anything already sent is reconciled.
  */
-export async function checkRun(runId: string, attempt: number, now: Date = new Date()): Promise<RunCheck> {
-  const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, include: { item: { include: { bot: { select: { enabled: true, deletedAt: true } } } } } });
+export async function checkRun(runId: string, attempt: number, now: Date = new Date(), paidBy?: 'universe'): Promise<RunCheck> {
+  const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, include: { item: { include: { bot: { select: { enabled: true, deletedAt: true, ownerId: true, roomId: true } } } } } });
   if (!run) return { ok: false, reason: 'not_found' };
   if (run.state !== 'claimed') return { ok: false, reason: 'finished' };
   // Handed out again to another try: this one stops, so it can never carry on beside the newer one
@@ -1267,11 +1695,62 @@ export async function checkRun(runId: string, attempt: number, now: Date = new D
   const { item } = run;
   // A run the owner asked for on an item they paused themselves may go on: they asked for it. Any other pause stops it, as does a change.
   if (item.state === 'paused' && !(run.manual && manualMayRun(item))) return { ok: false, reason: 'paused' };
-  if (item.state === 'done') return { ok: false, reason: 'done' };
+  if (item.state === 'done' && !run.itemReminder) return { ok: false, reason: 'done' };
   if (item.state === 'deleted') return { ok: false, reason: 'deleted' };
-  if (!item.bot.enabled || item.bot.deletedAt) return { ok: false, reason: 'off' };
+  if (!item.bot.enabled || item.bot.deletedAt || item.bot.roomId !== null || item.bot.ownerId !== item.ownerId) return { ok: false, reason: 'off' };
+  if (item.recordsClearedAt && run.claimedAt <= item.recordsClearedAt) return { ok: false, reason: 'changed' };
+  if (run.itemReminder && !run.deliveredEventId) {
+    const stillDue = await prisma.brickCheckRecord.findFirst({
+      where: { itemId: item.id, ownerId: item.ownerId, botId: item.botId, settlement: 'remind', remindAt: { lte: run.dueAt } },
+      select: { id: true },
+    });
+    if (!stillDue) return { ok: false, reason: 'changed' };
+  }
   if (item.revision !== run.revision) return { ok: false, reason: 'changed' };
+  // Who pays is settled when the model is reached, not when the run was handed out: an own key that stopped serving in between means
+  // Universe AI would pay for a try that was never checked against the person's usage. An earlier try's check does not count for this one
+  if (paidBy === 'universe' && run.universeAttempt !== run.attempts && !run.itemReminder && item.kind !== 'reminder' && !run.deliveredEventId) return admitOnUniverse(run.id, attempt, item, now);
   return { ok: true };
+}
+
+/** How soon an item whose run could not be admitted late is looked at again. */
+const LATE_ADMISSION_RETRY = 5 * MINUTE;
+
+/** The checks a claim makes for a run on Universe AI, for a try handed out as running on its owner's own key: taken on, or dropped. */
+async function admitOnUniverse(runId: string, attempt: number, item: { id: string; ownerId: string }, now: Date): Promise<RunCheck> {
+  const [limits, universe] = await Promise.all([getBrickLimits(), getUniverseAiReplyLimits()]);
+  const settings: RoomSettings = { signedIn: universe.signedIn, windowHours: universe.windowHours, goalsShare: limits.goalsShare };
+  const asked = Date.now();
+  return prisma.$transaction(async (tx) => {
+    // The item, then the person's lock, then the usage: the order every claim takes them in
+    const locked = await lockedItem(tx, { id: item.id });
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`brick-runs:${item.ownerId}`}))`;
+    const run = await tx.brickItemRun.findUnique({ where: { id: runId } });
+    if (!locked || !run || run.state !== 'claimed') return { ok: false as const, reason: 'finished' as const };
+    // Looked at again under the lock: it may have been handed out again, or its item changed, while this waited
+    if (run.attempts !== attempt) return { ok: false as const, reason: 'stale' as const };
+    // The locks may have taken a while: the lease is measured against the time it is now
+    if (run.leaseUntil.getTime() <= now.getTime() + (Date.now() - asked)) return { ok: false as const, reason: 'expired' as const };
+    if (locked.revision !== run.revision) return { ok: false as const, reason: 'changed' as const };
+    if (locked.recordsClearedAt && run.claimedAt <= locked.recordsClearedAt) return { ok: false as const, reason: 'changed' as const };
+    // Sent while this waited (the delivery takes the item's lock too): it is only reported now, never dropped
+    if (run.universeAttempt === run.attempts || run.deliveredEventId) return { ok: true as const };
+    const room = await goalsRoom(item.ownerId, now, tx, settings, runId);
+    // A run that used Universe AI on an earlier try is counted in the runs a day already
+    const today = run.universeAi ? 0 : await tx.brickItemRun.count({ where: { ...UNIVERSE_AI_RUN, state: { not: 'queued' }, NOT: NEVER_RAN, claimedAt: { gt: new Date(now.getTime() - DAY) }, item: { ownerId: item.ownerId, kind: { not: 'reminder' } } } });
+    if (room.ok && today < limits.runsPerDay) {
+      await tx.brickItemRun.update({ where: { id: runId }, data: { universeAi: true, universeAttempt: attempt } });
+      await windowStart(`ua:person:${item.ownerId}`, settings.windowHours, now, tx);
+      return { ok: true as const };
+    }
+    await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'dropped', error: !room.ok && room.noUsage ? NO_USAGE : NO_ROOM, finishedAt: now } });
+    // Its item comes up again shortly, and the claim then holds it and says why, as for any other. A run someone asked for was extra.
+    if (!run.manual && locked.state === 'on') {
+      const later = locked.nextDueAt && locked.nextDueAt > now ? locked.nextDueAt : null;
+      await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: new Date(now.getTime() + LATE_ADMISSION_RETRY), ...(later && !locked.regularDueAt ? { regularDueAt: later } : {}) } });
+    }
+    return { ok: false as const, reason: 'no_room' as const };
+  });
 }
 
 export type RunFinished = { ok: true; item: ItemView; applied: boolean; failuresInRow: number; tellPerson: boolean; askPerson: GoalAsk | null } | { ok: false; status: 404 | 409; error: string };
@@ -1293,14 +1772,24 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     if (run.state !== 'claimed') return { ok: false as const, status: 409 as const, error: 'This run was already reported' };
     if (run.attempts !== report.attempt) return { ok: false as const, status: 409 as const, error: 'This run was handed out again, so this try can no longer report it' };
 
+    if (report.result) report = { ...report, result: hiddenCheckResult(report.result) };
+    // The delivery said more is left. A bot server from before that word drops it when it reports the run again, and the watch would end
+    if (!report.more && run.deliveredMore) report = { ...report, more: true };
+    // Or only this report says so (the delivery came without its report): kept with the delivery, so a later quiet look can end the watch
+    const moreLeft = report.state === 'done' && report.more && !run.deliveredMore && run.deliveredEventId && (report.outcome === 'spoke' || report.outcome === 'waiting') && canKeep(item, run)
+      ? { deliveredMore: report.outcome, deliveredReport: run.deliveredReport ?? { outcome: 'waiting', result: report.result ?? 'Said in chat' } }
+      : {};
     await tx.brickItemRun.update({
       where: { id: runId },
-      data: { state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
+      data: { ...moreLeft, state: report.state, outcome: report.outcome ?? null, result: report.result ?? null, ...(report.headline ? { headline: report.headline } : {}), error: report.state === 'failed' ? report.error ?? 'It did not work' : null, finishedAt: now, complete: !run.itemReminder && report.state === 'done' && report.complete === true && item.revision === run.revision && (report.outcome === 'quiet' || !report.outcome || run.deliveredEventId !== null) },
     });
     await keepCarried(tx, run, item);
+    if (run.itemReminder) {
+      return { ok: true as const, item: viewOf(item), applied: item.revision === run.revision, failuresInRow: item.failuresInRow, tellPerson: false, askPerson: null };
+    }
     // What a finished run saw is kept for the next run of this check, even when the item changed since. What was TOLD was kept when the message was delivered
     // (markDelivered); a finished run is not a sent message
-    if (report.state === 'done' && item.kind !== 'reminder' && ((report.raised?.length ?? 0) > 0 || (report.held?.length ?? 0) > 0)) {
+    if (report.state === 'done' && canKeep(item, run) && ((report.raised?.length ?? 0) > 0 || (report.held?.length ?? 0) > 0)) {
       await recordSeen(tx, { id: runId, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, report.raised ?? [], report.held ?? [], now);
     }
     // Whether the item is still what the run was claimed for
@@ -1313,7 +1802,7 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
       const pausedOnly = item.state === 'paused' && item.revision === run.revision + 1;
       const cadenceNow = readCadence(item.cadence);
       // An extra run (Run now) is never the one-off's own occurrence, so it does not end the one-off: only a watch that spoke is done
-      const workDone = report.state === 'done' && ((!run.manual && item.kind !== 'goal' && cadenceNow?.type === 'once') || (item.kind === 'watch' && report.outcome === 'spoke'));
+      const workDone = report.state === 'done' && ((!run.manual && item.kind !== 'goal' && cadenceNow?.type === 'once') || (item.kind === 'watch' && report.outcome === 'spoke' && !report.more));
       if (pausedOnly && workDone) {
         const ended = await tx.brickItem.update({
           where: { id: item.id },
@@ -1341,25 +1830,55 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
     }
     // A one-off ends with its one run: once it was sent, or when that run failed (it has no next time to come back on, so left on
     // it would sit there forever and count against the person's limit). The failed run stays in "Everything Brick did".
-    // A goal is never a one-off: it lasts until the outcome is reached (goalReached below), whatever its first check was.
+    // A goal is never a one-off: it lasts until its owner says it is done, whatever its first check was.
     // A run that was asked for (Run now) is extra: it never ends a one-off, whose own time still comes
     const oneOffSent = !run.manual && kind !== 'goal' && cadence?.type === 'once' && (report.state === 'done' || report.state === 'failed');
-    // A watch speaks only when its condition is met, says so once, then moves to Done (Reopen starts it again)
-    const watchSpoke = kind === 'watch' && report.state === 'done' && report.outcome === 'spoke';
-    const goalReached = kind === 'goal' && report.state === 'done' && report.reached === true;
+    // A watch speaks only when its condition is met, says so once, then moves to Done (Reopen starts it again). One with news still to
+    // tell stays on: what it did say is recorded as told, so its next run says only the rest
+    const watchSpoke = kind === 'watch' && report.state === 'done' && report.outcome === 'spoke' && !report.more;
+    // Only the owner closes a goal. A bot server's "reached" (from an earlier version, or a report kept from one) is what it found, so it raises
+    // the goal's question
+    if (report.reached) report = { ...report, ask: 'unsure', askAgain: true };
     // A goal that is not sure, or whose date has passed, asks its person once. One question is open at a time, owed until the bot server
     // confirms it (markAsked) and asked again by a later run only while it is unconfirmed; the same question is never asked again once the
     // person answered "keep going", and later checks add none while one is open (one need is one message).
     let askPerson: GoalAsk | null = null;
-    if (kind === 'goal' && report.state === 'done' && !goalReached && report.ask && !keptKinds(item).includes(report.ask)) {
-      if (!item.askKind || (item.askKind === report.ask && !item.askToldAt)) {
+    // "Keep going" answers what it was asked about. A check that found the outcome since (`askAgain`) may ask again, once a day at most,
+    // also over an earlier question nobody answered: a found outcome is never left unsaid while the goal goes on checking
+    const again = report.askAgain && (!item.askToldAt || now.getTime() - item.askToldAt.getTime() >= ASK_AGAIN_MS);
+    const kept = keptKinds(item);
+    // A found outcome waits out the day since the last question, whatever it is asked as; a plain question only needs a kind not answered yet
+    // A read that began before the owner's Forget or an App's disconnect did not see everything the next one will: it asks nothing
+    const beforeClear = !!item.recordsClearedAt && run.claimedAt <= item.recordsClearedAt;
+    if (kind === 'goal' && report.state === 'done' && !beforeClear && report.ask && (report.askAgain ? again : !kept.includes(report.ask))) {
+      // A found question that is still unsaid after a day (its send failed) no longer keeps a plain one back
+      const holds = !report.askAgain && kept.includes(FOUND) && !!item.askRunId && now.getTime() - ((await tx.brickItemRun.findUnique({ where: { id: item.askRunId }, select: { finishedAt: true } }))?.finishedAt?.getTime() ?? 0) < FOUND_HOLDS;
+      if (!item.askKind || (item.askKind === report.ask && !item.askToldAt && !holds) || (again && !kept.includes(FOUND))) {
         askPerson = report.ask;
-        Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null });
+        const marks = [...kept.filter((one) => one !== FOUND), ...(report.askAgain ? [FOUND] : [])];
+        Object.assign(data, { askKind: report.ask, askRunId: runId, askToldAt: null, askKept: marks.join(',') || null });
       }
     }
-    if (oneOffSent || watchSpoke || goalReached) {
-      Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: report.result ?? item.result, ...NOT_HELD, ...(goalReached ? NOT_ASKING : {}), revision: { increment: 1 } });
-      if (goalReached) await moveChecks(tx, item.id, ['on', 'paused'], { state: 'done', pausedBy: null, doneAt: now }, now, false);
+    // A watch kept on for one more look (its last message left something) ends with a complete look that finds nothing new, unless it
+    // waits for their OK. An App that always answers in pages never gives a complete one, so enough quiet looks end it too. Only a message from the watch as it is now counts: reopened or changed, it starts again
+    let lookedAgain: string | null = null;
+    // What was read before the owner's Forget or an App's disconnect is not carried over one: neither that look nor its message ends the watch
+    const clearedAt = item.recordsClearedAt;
+    if (kind === 'watch' && report.state === 'done' && report.outcome === 'quiet' && !report.progress?.waitingFor && (!clearedAt || run.claimedAt > clearedAt)) {
+      // The watch's own looks only: a reminder picked on it says nothing about its news
+      const looks = { itemId: item.id, revision: item.revision, itemReminder: false, ...(clearedAt ? { claimedAt: { gt: clearedAt } } : {}) };
+      const said = await tx.brickItemRun.findFirst({ where: { ...looks, id: { not: runId }, deliveredAt: { not: null } }, orderBy: { deliveredAt: 'desc' }, select: { deliveredReport: true, deliveredMore: true, deliveredAt: true } });
+      let over = false;
+      if (said?.deliveredMore) {
+        // Quiet looks count only in a row, this one (already recorded) among them: a check that failed or said something starts them over
+        const last = report.complete === true ? [] : await tx.brickItemRun.findMany({ where: { ...looks, state: { in: ['done', 'failed'] }, finishedAt: { gt: said.deliveredAt! } }, orderBy: [{ finishedAt: 'desc' }, { claimedAt: 'desc' }], take: QUIET_LOOKS, select: { state: true, outcome: true } });
+        over = report.complete === true || (last.length === QUIET_LOOKS && last.every((one) => one.state === 'done' && one.outcome === 'quiet'));
+      }
+      lookedAgain = over ? (readDeliveredReport(said!.deliveredReport)?.result ?? null) : null;
+    }
+    if (oneOffSent || watchSpoke || lookedAgain !== null) {
+      // A look that found nothing says nothing of its own: what the watch last said stays
+      Object.assign(data, { state: 'done', pausedBy: null, nextDueAt: null, ...NOT_SNOOZED, doneAt: now, result: lookedAgain ?? report.result ?? item.result, ...NOT_HELD, revision: { increment: 1 } });
       await endTaskCards(tx, item.botId, item.id, now);
     }
     const updated = await tx.brickItem.update({ where: { id: item.id }, data });
@@ -1369,27 +1888,69 @@ export async function finishRun(runId: string, report: z.infer<typeof runReportS
   });
 }
 
+function canKeep(item: Pick<ItemRow, 'kind' | 'state' | 'recordsClearedAt'>, run: { claimedAt: Date }) {
+  return item.kind !== 'reminder' && item.state !== 'deleted' && (!item.recordsClearedAt || run.claimedAt > item.recordsClearedAt);
+}
+
+/**
+ * A try that ran out of time was refused for usage and then said it had sent its message: the run is open again, on a new lease, to be
+ * reported. Its item no longer waits to be checked for it.
+ */
+async function reopenSent(tx: Prisma.TransactionClient, runId: string, item: Pick<ItemRow, 'id' | 'state' | 'revision' | 'regularDueAt'>, leaseUntil: Date): Promise<void> {
+  const run = await tx.brickItemRun.findUniqueOrThrow({ where: { id: runId }, select: { state: true, error: true, revision: true, manual: true } });
+  if (run.state !== 'dropped' || (run.error !== NO_USAGE && run.error !== NO_ROOM && run.error !== NO_HOURS)) return;
+  await tx.brickItemRun.update({ where: { id: runId }, data: { state: 'claimed', error: null, finishedAt: null, leaseUntil } });
+  if (!run.manual && item.state === 'on' && item.revision === run.revision && item.regularDueAt) {
+    await tx.brickItem.update({ where: { id: item.id }, data: { nextDueAt: item.regularDueAt, regularDueAt: null, ...NOT_HELD } });
+  }
+}
+
 /**
  * The run's message went out: keep where it went, once, right after it was sent and before the run is reported. A run that is
  * handed out again (its server stopped between the send and the report) is given this event id and does not send again. The
  * first one stands; the same id twice is fine; a different one is refused so a second send shows up instead of hiding.
  */
 export async function markDelivered(runId: string, eventId: string, now: Date = new Date(), report?: DeliveredReport): Promise<{ ok: true; eventId: string; first: boolean } | { ok: false; status: 404 | 409; error: string }> {
-  const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { id: true, item: { select: { id: true, kind: true, ownerId: true, botId: true } } } });
-  if (!run) return { ok: false, status: 404, error: 'Run not found' };
-  // The delivery mark is what stops a message being sent twice: it is saved on its own, and nothing about the check's records can undo it
-  const { count } = await prisma.brickItemRun.updateMany({ where: { id: runId, deliveredEventId: null }, data: { deliveredEventId: eventId, deliveredAt: now, ...(report ? { deliveredReport: report } : {}) } });
-  const first = count > 0;
-  // What the message carried is TOLD from this moment, whatever the run does next (a failure after the send does not un-tell it). If this cannot be written now,
-  // the run's own report writes it again (finishRun), so a failure here is logged and never changes the answer
-  if (first && report?.raised && report.raised.length > 0 && run.item.kind !== 'reminder') {
+  const found = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { itemId: true, claimedAt: true } });
+  if (!found) return { ok: false, status: 404, error: 'Run not found' };
+  const limits = await getBrickLimits();
+  // Serialize the report copy with Forget and disconnect, but commit the mark independently of the optional record write.
+  const first = await prisma.$transaction(async (tx) => {
+    const item = await lockedItem(tx, { id: found.itemId });
+    if (!item) return false;
+    const carried = report && (item.kind === 'reminder' || canKeep(item, found)) ? deliveredReportSchema.parse(report) : undefined;
+    const copy = carried
+      ? {
+          ...carried,
+          ...(carried.raised ? { raised: await grantedEntries(tx, item.botId, carried.raised) } : {}),
+          ...(carried.held ? { held: await grantedEntries(tx, item.botId, carried.held) } : {}),
+        }
+      : carried;
+    // `more` has a column of its own (see handedReport). With news left, the saved report says `waiting`, not `spoke`: an Orbit from before
+    // the column, handed this run after a rollback, then keeps the watch on instead of marking it Done
+    const { more, ...saved } = copy ?? ({} as Partial<DeliveredReport>);
+    const moreAs = more === true ? saved.outcome! : null;
+    if (moreAs) saved.outcome = 'waiting';
+    // The few words go on the run too, not into the kept report: its reader refuses a key it does not know, so an Orbit put back to an
+    // earlier release would read the whole report as missing
+    delete saved.headline;
+    const headline = report?.headline ? hiddenCheckResult(report.headline) : undefined;
+    const { count } = await tx.brickItemRun.updateMany({
+      where: { id: runId, deliveredEventId: null },
+      data: { deliveredEventId: eventId, deliveredAt: now, ...(copy ? { deliveredReport: saved, deliveredMore: moreAs } : {}), ...(headline ? { headline } : {}) },
+    });
+    if (count > 0) await reopenSent(tx, runId, item, new Date(now.getTime() + limits.longestRun * MINUTE));
+    return count > 0;
+  });
+  if (first && report?.raised?.length) {
     try {
-      // The check's row is locked first, as finishRun and the lapse sweep do, so two writers never create the same record at once
       await prisma.$transaction(async (tx) => {
-        if (!(await lockedItem(tx, { id: run.item.id }))) return;
-        await recordTold(tx, { id: runId, itemId: run.item.id, ownerId: run.item.ownerId, botId: run.item.botId }, report.raised!, now);
+        const item = await lockedItem(tx, { id: found.itemId });
+        if (!item || !canKeep(item, found)) return;
+        await recordTold(tx, { id: runId, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, report.raised!, now);
       });
     } catch (error) {
+      // The committed delivery mark is authoritative. finishRun and recovery replay what it carried.
       console.error('[BrickItems] Could not keep what a delivered message carried:', error instanceof Error ? error.message : 'unknown');
     }
   }
@@ -1403,9 +1964,12 @@ export async function markDelivered(runId: string, eventId: string, now: Date = 
  * failure in the same row does not tell again. Called only after the tell went through; if it never comes, the next failure asks for
  * the tell again, so a tell that failed is never lost. Only the run that was asked to tell can confirm it, so a late call never marks a newer row of failures.
  */
-export async function markTold(runId: string): Promise<{ ok: true; told: boolean } | { ok: false; status: 404; error: string }> {
+export async function markTold(runId: string, eventId?: string): Promise<{ ok: true; told: boolean } | { ok: false; status: 404; error: string }> {
   const run = await prisma.brickItemRun.findUnique({ where: { id: runId }, select: { itemId: true } });
   if (!run) return { ok: false, status: 404, error: 'Run not found' };
+  // Where the message went is kept on the run, apart from `deliveredEventId`: that one is what the check last said, and a failure is not that.
+  // A call that names no message proves no message: the bot server also makes it for a person it could never say this to
+  if (eventId) await prisma.brickItemRun.updateMany({ where: { id: runId, toldEventId: null }, data: { toldEventId: eventId } });
   // Only the run that was asked to tell, and only while its row of failures is still the item's: a late confirmation from a row that has
   // since started over (a run worked, or the item was reopened) matches nothing and marks nothing
   const { count } = await prisma.brickItem.updateMany({ where: { id: run.itemId, tellRunId: runId, failureTold: false }, data: { failureTold: true, tellRunId: null } });
@@ -1423,6 +1987,8 @@ export async function markAsked(runId: string): Promise<{ ok: true; asked: boole
   const { count } = await prisma.brickItem.updateMany({ where: { id: run.itemId, askRunId: runId, askKind: { not: null }, askToldAt: null }, data: { askToldAt: new Date() } });
   return { ok: true, asked: count > 0 };
 }
+
+export const toldSchema = z.object({ eventId: z.string().trim().min(1).max(255).optional() });
 
 export const heldToldSchema = z.object({ waitId: z.string().trim().min(1).max(64) }).strict();
 
@@ -1444,11 +2010,16 @@ export async function markHeldTold(itemId: string, waitId: string): Promise<{ ok
 export const deliveredReportSchema = z
   .object({
     outcome: z.enum(['spoke', 'waiting']),
-    result: line(1000),
+    result: line(1000).transform(hiddenCheckResult),
+    headline: line(120).transform(hiddenCheckResult).optional(),
     progress: z.object({ statusLine: line(300).nullish(), steps: stepsSchema.optional(), waitingFor: line(300).nullish() }).strict().optional(),
     reached: z.boolean().optional(),
     /** What the delivered message carried, by the source's ids: these are the things the person was told. */
     raised: raisedSchema.optional(),
+    /** What the run saw and left out because its person was already told that very state, and whether it looked at everything: a run handed out again after a restart reports them whole. */
+    held: raisedSchema.optional(),
+    complete: z.boolean().optional(),
+    more: z.boolean().optional(),
   })
   .strict();
 export type DeliveredReport = z.infer<typeof deliveredReportSchema>;
@@ -1459,12 +2030,20 @@ function readDeliveredReport(value: Prisma.JsonValue | null | undefined): Delive
   return read.success ? read.data : null;
 }
 
+/** The saved report as the bot server is handed it, with what is kept beside it: the news left and the run's few words. */
+function handedReport(run: { deliveredReport: Prisma.JsonValue | null; deliveredMore: string | null; headline: string | null }): DeliveredReport | null {
+  const kept = readDeliveredReport(run.deliveredReport);
+  const read = kept && run.headline ? { ...kept, headline: run.headline } : kept;
+  // The column holds the report's own outcome
+  return read && run.deliveredMore ? { ...read, outcome: run.deliveredMore === 'spoke' ? 'spoke' : 'waiting', more: true } : read;
+}
+
 /**
  * A run that went out (its message was delivered) and now ends some other way (reported, dropped, given up): what the message carried is TOLD, kept
  * again here if it could not be kept when the message went out. The same facts again change nothing, and older facts never replace newer ones.
  */
-async function keepCarried(tx: Prisma.TransactionClient, run: { id: string; deliveredEventId: string | null; deliveredAt: Date | null; deliveredReport: Prisma.JsonValue | null }, item: { id: string; kind: string; ownerId: string; botId: string }): Promise<void> {
-  if (!run.deliveredEventId || !run.deliveredAt || item.kind === 'reminder') return;
+async function keepCarried(tx: Prisma.TransactionClient, run: { id: string; claimedAt: Date; deliveredEventId: string | null; deliveredAt: Date | null; deliveredReport: Prisma.JsonValue | null }, item: Pick<ItemRow, 'id' | 'kind' | 'state' | 'ownerId' | 'botId' | 'recordsClearedAt'>): Promise<void> {
+  if (!run.deliveredEventId || !run.deliveredAt || !canKeep(item, run)) return;
   const carried = readDeliveredReport(run.deliveredReport)?.raised;
   if (carried && carried.length > 0) await recordTold(tx, { id: run.id, itemId: item.id, ownerId: item.ownerId, botId: item.botId }, carried, run.deliveredAt);
 }

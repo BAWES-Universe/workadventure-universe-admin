@@ -3,6 +3,13 @@ import { cleanStepLabel, hasSecretShape, STEP_LABEL_FALLBACK } from '@/lib/compu
 const KEY = `cjt_${'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7dE9f'.slice(0, 43)}`;
 
 describe('a step label never carries a secret', () => {
+  it('uses the existing fallback for machine output in a progress label', () => {
+    for (const raw of ['Opening /home/runner/result.csv', 'Reading C:\\Temp\\report.csv', 'HOME=$WORKSPACE', 'Reading ${HOME}/private', 'curl -s https://example.test', 'git clone https://example.test']) {
+      expect(cleanStepLabel(raw)).toBe(STEP_LABEL_FALLBACK);
+    }
+    expect(cleanStepLabel('Checking the Git repository')).toBe('Checking the Git repository');
+  });
+
   it('turns the real shapes seen on dev, and the other places a key can sit in a command, into the plain phrase', () => {
     const risky = [
       // What dev showed: an env assignment holding the job's own relay key, then "+ 7 commands"

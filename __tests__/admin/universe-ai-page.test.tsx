@@ -22,10 +22,14 @@ const vision = { ...base, providerId: 'vision', name: 'OpenAI vision', type: 'op
 function answer(providers: unknown[], patch: { ok: boolean; body?: unknown } = { ok: true, body: {} }) {
   fetchMock.mockImplementation((url: string, init?: RequestInit) => {
     if (url === '/api/auth/me') return Promise.resolve({ ok: true, json: () => Promise.resolve({ user: { isSuperAdmin: true } }) });
+    if (url === '/api/admin/decisions') return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(checks) });
     if (init?.method === 'PATCH') return Promise.resolve({ ok: patch.ok, status: patch.ok ? 200 : 400, json: () => Promise.resolve(patch.body) });
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(providers) });
   });
 }
+
+// The Automatic checks before any decision model was added
+const checks = { slots: [], connections: [], today: {}, unsureToday: {}, resting: {}, fixed: [], testMicros: {}, voicePerMinute: { value: 600, typed: false }, termsChecked: '2026-12-23' };
 
 const row = (name: string) => screen.getByText(name).closest('[data-kind="provider"]') as HTMLElement;
 
@@ -42,13 +46,24 @@ describe('Universe AI page', () => {
     expect(screen.getByText(/People see one choice, Universe AI: it uses the default below/)).toBeTruthy();
   });
 
+  it('has the Automatic checks on it, above the providers, with the one step to add a model', async () => {
+    answer([deepseek]);
+    render(<AiProvidersPage />);
+    const heading = await screen.findByRole('heading', { name: 'Automatic checks' });
+    const add = await screen.findByRole('button', { name: /Add a decision model/ });
+    expect(screen.getByTestId('decision-job-community').getAttribute('href')).toBe('/admin/checks/community');
+    expect(screen.getByTestId('decision-job-voice').textContent).toContain('Is this meant for the Brick?');
+    const provider = await screen.findByText('DeepSeek V4 Flash');
+    for (const part of [heading, add]) expect(part.compareDocumentPosition(provider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('marks the Default, which can’t be turned off, and counts its bots', async () => {
     answer([deepseek, lmstudio, vision]);
     render(<AiProvidersPage />);
     await screen.findByText('DeepSeek V4 Flash');
     const first = row('DeepSeek V4 Flash');
     expect(within(first).getByText('Default')).toBeTruthy();
-    expect(within(first).getByText(/31 bots/)).toBeTruthy();
+    expect(within(first).getByText(/31 Bricks/)).toBeTruthy();
     expect(within(first).queryByRole('button')).toBeNull();
   });
 
@@ -59,7 +74,7 @@ describe('Universe AI page', () => {
     const second = row('LM Studio Local');
     expect(within(second).getByRole('button', { name: 'Make LM Studio Local the default' })).toBeTruthy();
     expect(within(second).getByRole('button', { name: 'Disable LM Studio Local' })).toBeTruthy();
-    expect(within(second).getByText(/2 bots pinned/)).toBeTruthy();
+    expect(within(second).getByText(/2 Bricks pinned/)).toBeTruthy();
     const third = row('OpenAI vision');
     expect(within(third).queryByRole('button', { name: /default/i })).toBeNull();
     expect(within(third).getByRole('button', { name: 'Enable OpenAI vision' })).toBeTruthy();
@@ -71,8 +86,8 @@ describe('Universe AI page', () => {
     render(<AiProvidersPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Make LM Studio Local the default' }));
     expect(await screen.findByText('Make LM Studio Local the default?')).toBeTruthy();
-    expect(screen.getByText(/The 29 bots on Universe AI switch to it on their next reply/)).toBeTruthy();
-    expect(screen.getByText(/The 4 bots pinned to a provider keep theirs/)).toBeTruthy();
+    expect(screen.getByText(/The 29 Bricks on Universe AI switch to it on their next reply/)).toBeTruthy();
+    expect(screen.getByText(/The 4 Bricks pinned to a provider keep theirs/)).toBeTruthy();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: 'Make default' }));

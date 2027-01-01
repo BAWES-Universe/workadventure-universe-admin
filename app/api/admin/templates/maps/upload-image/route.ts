@@ -232,7 +232,7 @@ export async function POST(request: NextRequest) {
       }
     } else if (typeof error === 'object' && error !== null) {
       // Handle AWS SDK errors
-      const awsError = error as any;
+      const awsError = error as { Code?: string; message?: string };
       if (awsError.Code === 'NoSuchBucket') {
         errorMessage = `S3 bucket "${process.env.AWS_BUCKET}" does not exist. Please verify your bucket configuration.`;
       } else if (awsError.Code) {

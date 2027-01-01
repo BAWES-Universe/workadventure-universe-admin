@@ -134,7 +134,7 @@ describe('POST /api/meter/events', () => {
 
   it('answers a bot that does not exist, and writes nothing for it', async () => {
     describe_.mockResolvedValue(null);
-    expect(await (await post(event({ botId: 'gone' }))).json()).toEqual({ results: [{ eventId: 'e1', status: 'unknown_bot', error: 'Bot not found' }] });
+    expect(await (await post(event({ botId: 'gone' }))).json()).toEqual({ results: [{ eventId: 'e1', status: 'unknown_bot', error: 'Brick not found' }] });
     expect(record).not.toHaveBeenCalled();
   });
 

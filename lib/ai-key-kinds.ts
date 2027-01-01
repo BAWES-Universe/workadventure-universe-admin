@@ -78,6 +78,11 @@ export interface AiKeyKindInfo {
   /** Some providers answer a wrong key with a 400 and not a 401. This text in the answer says it was the key (Gemini). */
   wrongKeyText?: RegExp;
   tier: KeyTier;
+  /**
+   * The provider has its own OpenAI `/responses` route (and honors `store: false` there). Speaking the OpenAI chat format says nothing about it
+   * (OpenRouter, Gemini and the rest answer the chat route only), so a check that follows a Responses redirect asks only a kind that says so.
+   */
+  responsesApi?: boolean;
   /** The model the Add a key page picks first, when the provider lists it (the one that gets a person started fastest). */
   suggestedModel?: string;
   /** What the provider's docs say about a model when its list says nothing (DeepSeek's list holds ids only). A fact the list does give wins. */
@@ -140,7 +145,7 @@ const NAMED_KINDS: AiKeyKindInfo[] = [
   }),
   define({
     kind: 'openai', label: 'OpenAI', logo: 'openai', group: 'hosted', providerType: 'openai', address: 'none', apiKey: 'required',
-    benefit: 'The GPT models.', base: 'https://api.openai.com/v1', tokenLimitField: 'max_completion_tokens',
+    benefit: 'The GPT models.', base: 'https://api.openai.com/v1', tokenLimitField: 'max_completion_tokens', responsesApi: true,
     steps: [{ text: 'On platform.openai.com, open API keys.' }],
   }),
   define({
@@ -367,12 +372,21 @@ export function chatPath(info: AiKeyKindInfo): string {
  */
 const PROBE_TOOL = { name: 'noop', description: 'Does nothing.', schema: { type: 'object', properties: { note: { type: 'string', description: 'Not used.' } } } };
 
+// The same harmless probe on a model that expressly requires the Responses API for tools.
+export function responsesProbeBody(model: string, maxTokens?: number) {
+  const chat = chatProbeBody({ protocol: 'openai', tokenLimitField: 'max_completion_tokens' }, model, { maxTokens });
+  return {
+    model, input: chat.messages, max_output_tokens: chat.max_completion_tokens, stream: false, store: false,
+    tools: [{ type: 'function', name: PROBE_TOOL.name, description: PROBE_TOOL.description, parameters: PROBE_TOOL.schema, strict: false }],
+  };
+}
+
 /** The smallest chat call that gets one reply, in the provider's own format. */
-export function chatProbeBody(info: Pick<AiKeyKindInfo, 'protocol' | 'tokenLimitField'>, model: string, options: { withTool?: boolean } = {}): Record<string, unknown> {
+export function chatProbeBody(info: Pick<AiKeyKindInfo, 'protocol' | 'tokenLimitField'>, model: string, options: { withTool?: boolean; maxTokens?: number } = {}): Record<string, unknown> {
   if (info.protocol === 'anthropic') {
     return {
       model,
-      max_tokens: 32,
+      max_tokens: options.maxTokens ?? 32,
       messages: [{ role: 'user', content: 'Say ok.' }],
       ...(options.withTool ? { tools: [{ name: PROBE_TOOL.name, description: PROBE_TOOL.description, input_schema: PROBE_TOOL.schema }] } : {}),
     };
@@ -381,7 +395,7 @@ export function chatProbeBody(info: Pick<AiKeyKindInfo, 'protocol' | 'tokenLimit
     model,
     messages: [{ role: 'user', content: 'Say ok.' }],
     stream: false,
-    [info.tokenLimitField ?? 'max_tokens']: 16,
+    [info.tokenLimitField ?? 'max_tokens']: options.maxTokens ?? 16,
     ...(options.withTool ? { tools: [{ type: 'function', function: { name: PROBE_TOOL.name, description: PROBE_TOOL.description, parameters: PROBE_TOOL.schema } }] } : {}),
   };
 }
