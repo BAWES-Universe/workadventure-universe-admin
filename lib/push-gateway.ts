@@ -164,6 +164,11 @@ export function pushText(
   senderName: string,
   ourBot: boolean,
 ): { title: string; body: string } {
+  const task = notification.content?.['universe.task'];
+  if (task === 'ar' || task === 'en' || notification.content?.['universe.held']) {
+    const arabic = task === 'ar' || (!task && /\p{Script=Arabic}/u.test(text(notification.content?.body) ?? ''));
+    return { title: senderName, body: arabic ? 'رسالة جديدة' : 'New message' };
+  }
   const ordinary = { title: senderName, body: messageLine(notification, previews, senderName) };
   const content = notification.content;
   if (!ourBot || !previews || notification.type !== 'm.room.message' || content?.msgtype === undefined || content[OWN_INITIATIVE_KEY] !== true) return ordinary;
