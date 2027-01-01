@@ -120,6 +120,32 @@ describe('People page', () => {
     expect(body).toMatchObject({ what: 'replies', amount: '20', endsAt: endOf('month', '') });
   });
 
+  it('a try whose answer was lost sends the same gift again, even after the month has turned', async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-31T23:59:00Z'), doNotFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'nextTick', 'queueMicrotask', 'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback', 'performance'] });
+    try {
+      let answer: (value: unknown) => void = () => undefined;
+      fetchMock.mockImplementation((url: string) => {
+        if (url === '/api/admin/people/lina/extra') return new Promise((resolve) => { answer = resolve; });
+        return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
+      });
+      const sent = () => fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/lina/extra').map(([, init]) => JSON.parse((init as { body: string }).body));
+      await open();
+      fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+      fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+      await waitFor(() => expect(sent()).toHaveLength(1));
+      jest.setSystemTime(new Date('2027-01-01T00:01:00Z'));
+      answer({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      await waitFor(() => expect((screen.getByRole('button', { name: 'Give extra' }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+      await waitFor(() => expect(sent()).toHaveLength(2));
+      expect(sent()[1]).toEqual(sent()[0]);
+      expect(sent()[0].endsAt).toBe('2026-12-31T23:59:59.000Z');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('offers a second one when they already have it, and sends it as meant', async () => {
     fetchMock.mockImplementation((url: string, init?: { method?: string; body?: string }) => {
       if (url === '/api/admin/people/lina/extra' && !JSON.parse(init!.body!).again) return Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ error: 'They already have this extra until that day. Nothing was added.', code: 'already' }) });

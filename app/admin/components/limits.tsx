@@ -139,6 +139,9 @@ export function LimitRow({ limit, onOpen }: { limit: Limit; onOpen: () => void }
   );
 }
 
+/** A bound as it is: the smallest money ones are millionths of a dollar, which the usual three places would call 0. */
+const boundText = (bound: number) => bound.toLocaleString('en', { maximumFractionDigits: bound > 0 && bound < 0.001 ? 6 : 3 });
+
 /** The choices for one limit: radio cards with what each means, the recommended one marked, and Other. */
 export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone: (value: number) => Promise<void> | void; onCancel: () => void }) {
   const { ar, dir } = useAdminLanguage();
@@ -153,7 +156,7 @@ export function LimitChoices({ limit, onDone, onCancel }: { limit: Limit; onDone
   const range = limit.range;
   // A row that can't go above another says the lower of the two as its most
   const most = range ? Math.min(range.max, limit.atMost?.value ?? range.max) : 0;
-  const rangeLine = range ? ar ? `بين ${range.min} و${most} ${unit}.` : `Between ${range.min.toLocaleString('en')} and ${most.toLocaleString('en')} ${limit.unit}.` : null;
+  const rangeLine = range ? ar ? `بين ${range.min} و${most} ${unit}.` : `Between ${boundText(range.min)} and ${boundText(most)} ${limit.unit}.` : null;
   const outOfRange = picked === 'other' && other.trim() !== '' && !!range && (Number.isNaN(value) || value < range.min || value > range.max || (!!range.whole && !Number.isInteger(value)));
   const aboveOther = !!limit.atMost && value > limit.atMost.value;
   // "Never" (0) is a choice of its own; an empty "Other" is never a choice, and a typed 0 is one only on a row whose range starts at 0
@@ -816,6 +819,20 @@ export function brickLimits(values: BrickLimits): Limit[] {
         { value: 4, label: '4 hours', meaning: 'Keeps sign-ins for the shortest time.' },
         { value: 24, label: '1 day', meaning: 'Time to come back to it.' },
         { value: 72, label: '3 days', meaning: 'For people who step away.' },
+      ],
+    },
+    {
+      id: 'checkRounds',
+      label: 'Steps one check may take',
+      hint: 'A reminder, briefing, watch or goal thinks and uses Apps in steps. On its last one it reports what it found and what is left.',
+      unit: 'steps',
+      value: values.checkRounds,
+      recommended: recommended.checkRounds,
+      note: 'Applies from the next check. More steps use more of the person’s usage.',
+      options: [
+        { value: 8, label: '8 steps', meaning: 'A short check.' },
+        { value: 20, label: '20 steps', meaning: 'Several lookups.' },
+        { value: 40, label: '40 steps', meaning: 'Long checks.' },
       ],
     },
     {

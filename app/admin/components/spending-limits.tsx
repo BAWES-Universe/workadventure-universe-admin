@@ -55,15 +55,15 @@ export function appLimitRows(settings: Settings, report: AppUseReport | null, ar
     const used = dollars(everyone.usedMicros, ar);
     if (everyone.limitMicros === null) {
       everyoneStatus = ar
-        ? `لم يُحدّد الحد، فتوقفت التطبيقات المرتبطة بتسجيل الدخول للجميع. استُخدم ${used} هذا الشهر.`
-        : `Not set, so Apps connected by sign-in are stopped for everyone. ${used} used this month.`;
+        ? `لم يُحدّد الحد، فتوقفت الخطوات المدفوعة في التطبيقات المرتبطة بتسجيل الدخول للجميع. استُخدم ${used} هذا الشهر.`
+        : `Not set, so paid steps in Apps connected by sign-in are stopped for everyone. ${used} used this month.`;
     } else {
       const limit = dollars(everyone.limitMicros, ar);
       const left = dollars(everyone.limitMicros - everyone.usedMicros, ar);
       if (everyone.atLimit) {
         everyoneStatus = ar
-          ? `بلغ الاستخدام الحد المسموح به. استُخدم ${used} من ${limit}. توقفت التطبيقات المرتبطة بتسجيل الدخول للجميع حتى ${back} أو حتى ترفع الحد.`
-          : `Reached: ${used} of ${limit} used. Apps connected by sign-in are stopped for everyone until ${back}, or until you raise this.`;
+          ? `بلغ الاستخدام الحد المسموح به. استُخدم ${used} من ${limit}. توقفت الخطوات المدفوعة في التطبيقات المرتبطة بتسجيل الدخول للجميع حتى ${back} أو حتى ترفع الحد.`
+          : `Reached: ${used} of ${limit} used. Paid steps in Apps connected by sign-in are stopped for everyone until ${back}, or until you raise this.`;
       } else {
         everyoneStatus = ar
           ? `استُخدم ${used} من ${limit} هذا الشهر، وتبقّى ${left}.`
@@ -77,7 +77,7 @@ export function appLimitRows(settings: Settings, report: AppUseReport | null, ar
   return [
     row(settings, 'appUseCeilingMicros', {
       label: ar ? 'التطبيقات: الحد الشهري للجميع معًا' : 'Apps: monthly limit for everyone together',
-      hint: ar ? 'أقصى ما تدفعه Universe شهريًا للخطوات في التطبيقات المرتبطة بتسجيل الدخول. ضع ٠ لإيقافها مؤقتًا.' : 'The most Universe pays in a month for steps in Apps connected by sign-in. 0 pauses them.',
+      hint: ar ? 'أقصى ما تدفعه Universe شهريًا للخطوات في التطبيقات المرتبطة بتسجيل الدخول. ضع ٠ لإيقاف الخطوات المدفوعة مؤقتًا.' : 'The most Universe pays in a month for steps in Apps connected by sign-in. 0 pauses the paid steps.',
       unit: 'dollars', status: everyoneStatus, note,
     }),
     row(settings, 'appUseMemberCeilingMicros', {
@@ -87,7 +87,7 @@ export function appLimitRows(settings: Settings, report: AppUseReport | null, ar
     }),
     row(settings, 'appUseMicros', {
       label: ar ? 'التطبيقات: سعر موحّد لكل خطوة' : 'Apps: one price for every step',
-      hint: ar ? 'تُحسب كل خطوة مدفوعة في التطبيقات بهذا السعر بدلًا من قائمة أسعار المزوّد. لإيقاف التطبيقات، ضع ٠ لأحد حدود الاستخدام.' : 'Counts every paid App step at this price instead of the provider’s price list. To stop Apps, set a limit to 0.',
+      hint: ar ? 'تُحسب كل خطوة مدفوعة في التطبيقات بهذا السعر بدلًا من قائمة أسعار المزوّد. لإيقاف الخطوات المدفوعة، ضع ٠ لأحد حدود الاستخدام. الخطوة التي سعرها ٠ تبقى تعمل.' : 'Counts every paid App step at this price instead of the provider’s price list. To stop paid steps, set a limit to 0. A step priced at 0 still runs.',
       unit: 'dollars',
       clearable: { label: ar ? 'استخدام قائمة الأسعار' : 'Use the price list', meaning: ar ? 'تُحسب كل خطوة بسعر المزوّد لها.' : 'Each step counts at the provider’s own price.' },
     }),
