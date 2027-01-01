@@ -17,9 +17,9 @@ describe('what a pasted artifact link previews as', () => {
     opened.mockResolvedValue({ ...page, content: '# Secret notes' });
     const metadata = await metadataFor('a1');
     expect(metadata.title).toBe('Dubai trip, day 3');
-    expect(metadata.description).toBe('By Laura');
+    expect(metadata.description).toBe('By Laura Brick');
     expect(metadata.openGraph).toEqual({
-      title: 'Dubai trip, day 3', description: 'By Laura', siteName: 'Universe',
+      title: 'Dubai trip, day 3', description: 'By Laura Brick', siteName: 'Universe',
       images: [{ url: '/a/a1/cover.jpg?v=4&p=pending', width: 1200, height: 630, alt: 'Dubai trip, day 3' }],
     });
     expect(JSON.stringify(metadata)).not.toContain('Secret notes');
@@ -30,7 +30,7 @@ describe('what a pasted artifact link previews as', () => {
   it('shows the public line before the credit, for each format', async () => {
     for (const [kind, name] of [['app', 'Mini app'], ['markdown', 'Document'], ['svg', 'Drawing']] as const) {
       opened.mockResolvedValue({ ...page, kind, line: name });
-      expect((await metadataFor(`k-${kind}`)).description).toBe(`${name} By Laura`);
+      expect((await metadataFor(`k-${kind}`)).description).toBe(`${name} By Laura Brick`);
     }
   });
 

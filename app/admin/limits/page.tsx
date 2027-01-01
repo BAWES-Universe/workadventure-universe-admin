@@ -28,6 +28,8 @@ interface Typed {
   saved: string;
   /** What is saved for the typed text, or null while the text is not a figure that can be saved. */
   read: (text: string) => number | null;
+  /** Why a typed figure cannot be saved, where that is not plain from the box. */
+  refused?: (text: string) => string | null;
   url: string;
   field: string;
   after: string;
@@ -42,6 +44,9 @@ const wholeOf = (scale: number) => (text: string) => {
 
 /** Two decimals, and more for a limit so small it would read as 0. */
 const gigabytesText = (gigabytes: number) => String(gigabytes > 0 && gigabytes < 0.01 ? +gigabytes.toPrecision(2) : +gigabytes.toFixed(2));
+
+/** Minutes as saved, with the part of a minute kept: a limit of a few seconds must not read as 0. */
+const minutesText = (seconds: number) => String(+(seconds / 60).toFixed(2));
 
 /** A limit may be 0 (it stops that thing), which `microsOfDollars` does not take: it reads amounts to give. */
 const dollarsOrZero = (text: string) => (/^\$?0+(\.0{1,2})?$/.test(text.trim()) ? 0 : microsOfDollars(text));
@@ -73,12 +78,17 @@ function typedRows(data: LimitsOverview, ar: boolean): Partial<Record<Exclude<Op
       after: ar ? 'إذا تجاوز الملف الحد فلن يُحفظ، وسيخبر Brick الشخص بذلك.' : 'A file that would take someone over this isn’t kept, and their Brick says so.',
     },
     apps: money(ar ? 'التطبيقات للجميع' : 'Apps, everyone together', ar ? 'أقصى ما تدفعه Universe شهريًا للخطوات في التطبيقات المرتبطة بتسجيل الدخول.' : 'The most Universe pays in a month for steps in Apps connected by sign-in.', shared('apps'), 'appUseCeilingMicros', ar ? 'عند نفاد الحصة تنتظر التطبيقات حتى أول الشهر. يوقفها الصفر.' : 'When it is used up, those Apps wait for the 1st. 0 stops them.'),
-    computers: money(ar ? 'أجهزة الكمبيوتر للجميع' : 'Computers, everyone together', ar ? 'أقصى تكلفة شهرية لجميع مهام الكمبيوتر.' : 'The most all computer work may cost in a month.', shared('computers'), 'poolCeilingMicros', ar ? 'عند نفاد الحصة تنتظر مهام الكمبيوتر.' : 'When it is used up, computer jobs wait.'),
+    // The one money limit that cannot be 0
+    computers: {
+      ...money(ar ? 'أجهزة الكمبيوتر للجميع' : 'Computers, everyone together', ar ? 'أقصى تكلفة شهرية لجميع مهام الكمبيوتر.' : 'The most all computer work may cost in a month.', shared('computers'), 'poolCeilingMicros', ar ? 'عند نفاد الحصة تنتظر مهام الكمبيوتر.' : 'When it is used up, computer jobs wait.'),
+      read: microsOfDollars,
+      refused: (text) => (dollarsOrZero(text) === 0 ? (ar ? 'يجب أن تكون الميزانية أكبر من 0.' : 'The budget must be above 0.') : null),
+    },
     voice: {
       title: ar ? 'الصوت للجميع' : 'Voice, everyone together',
       description: ar ? 'الصوت الوارد والمنطوق عبر ذكاء Universe الاصطناعي في الشهر.' : 'Audio heard and voice spoken on Universe AI in a month.',
       unit: ar ? 'دقيقة شهريًا' : 'minutes a month',
-      saved: shared('voice') === null ? '' : String(Math.round((shared('voice') as number) / 60)),
+      saved: shared('voice') === null ? '' : minutesText(shared('voice') as number),
       read: wholeOf(60),
       url: '/api/admin/meter-settings',
       field: 'speechCeilingSeconds',
@@ -135,6 +145,7 @@ function TypedSheet({ row, onClose, onSaved }: { row: Typed | null; onClose: () 
             <Input className="h-12" inputMode="decimal" aria-label={row.title} placeholder={ar ? 'أدخل المبلغ' : 'Type an amount'} value={text} onChange={(event) => setText(event.target.value)} />
             <span className="whitespace-nowrap text-sm text-muted-foreground">{row.unit}</span>
           </div>
+          {row.refused?.(text) && <p className="text-sm text-destructive" role="alert">{row.refused(text)}</p>}
           <RanOutBox stat={row.stat} />
           <p className="text-sm text-muted-foreground">{row.after}</p>
           <SheetButtons go="Save" disabled={value === null} saving={saving} onCancel={onClose} />

@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { answerRequests } from '@/lib/meter-requests';
+import { answerRequests, lockRequests } from '@/lib/meter-requests';
 
 /**
  * Extra a super admin gives one person on a limit that is counted, until a day: more AI replies in each reply window, more money of
@@ -63,6 +63,7 @@ export class ExtraAlreadyRunning extends Error {
  * again, or a second admin gave the same thing. `again` is the admin saying they mean a second one.
  */
 export async function giveExtra(input: { grantKey: string; personId: string; what: ExtraKind; amount: number; endsAt: Date; givenById: string }, now: Date = new Date(), { again = false }: { again?: boolean } = {}): Promise<boolean> {
+  const startedAt = Date.now();
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`limit_extra:${input.personId}`}))`;
     const saved = await tx.limitExtra.findUnique({ where: { grantKey: input.grantKey } });
@@ -74,7 +75,12 @@ export async function giveExtra(input: { grantKey: string; personId: string; wha
     if (same) throw new ExtraAlreadyRunning();
     await tx.limitExtra.create({ data: { ...input, amount: BigInt(input.amount), startsAt: now } });
     // More replies is what an ask for replies asked for: answered in the same save
-    if (input.what === 'replies') await answerRequests(input.personId, input.grantKey, now, now, 'replies', tx);
+    if (input.what === 'replies') {
+      // The time now that asks are held still: one saved while this was on its way is answered too
+      await lockRequests(tx, input.personId, 'replies');
+      const answering = new Date(now.getTime() + (Date.now() - startedAt));
+      await answerRequests(input.personId, input.grantKey, answering, answering, 'replies', tx);
+    }
     return true;
   });
 }

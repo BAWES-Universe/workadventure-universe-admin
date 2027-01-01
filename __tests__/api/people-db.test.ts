@@ -13,6 +13,8 @@ import { recordLimitStop } from '@/lib/limit-stops';
 import { listPeople, personDetail, sayNo } from '@/lib/people-overview';
 import { endPersonExtra, GiveRefused, givePersonExtra, storedAmount } from '@/lib/people-extra';
 import { holdCredit, settleHold } from '@/lib/credit-spend';
+import { lockName, lockOfPerson } from '@/lib/credit-store';
+import { lockRequests } from '@/lib/meter-requests';
 import { createGiftFor, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued } from '@/lib/credit-issue';
 import { budgetOf, getFundingAccount, platformAccount, PLATFORM_ACCOUNT_ID } from '@/lib/credit-funding';
@@ -92,6 +94,42 @@ run('the People page', () => {
     expect(list.people.map((person) => person.id)).toEqual([lina]);
     expect(list.counts).toEqual({ stopped: 1, extra: 0, thisWeek: 0 });
     expect(list.more).toBe(false);
+  });
+
+  it('a voice limit everyone shares is not shown as the person’s own', async () => {
+    const stop = async () => (await personDetail(noor, admin.id, new Date()))?.stop?.kind;
+    await recordLimitStop({ product: 'speech', personId: noor, botId: 'b', reason: 'month' }, new Date(now.getTime() - 60_000));
+    expect(await stop()).toBe('voice_shared');
+    await recordLimitStop({ product: 'speech', personId: noor, botId: 'b', reason: 'person' }, now);
+    expect(await stop()).toBe('voice');
+  });
+
+  it('a gift not in their name yet is said on their page, as the list counts it', async () => {
+    const person = `people-coming-${randomUUID()}`;
+    made.push(person);
+    await prisma.user.create({ data: { id: person, uuid: person, name: 'Coming', email: `${person}@example.test`, isGuest: false } });
+    await createGiftFor({ what: 'gift', audience: { kind: 'people', userIds: [person] }, scope: 'computers', amountMicros: 1_000_000, shared: false, endsAt: new Date(Date.now() + 86_400_000).toISOString(), settlement: 'gift', note: null, grantKey: randomUUID() }, issuerFor(admin, true), new Date());
+    const given = async () => (await personDetail(person, admin.id, new Date()))!.given.map((row) => [row.words, row.endKey]);
+    expect(await given()).toEqual([['$1 for computers', undefined]]);
+    // In their name it is said once, not twice
+    await ensureIssued(person, new Date());
+    expect(await given()).toEqual([['$1 for computers', undefined]]);
+    // Taken away again: the tests after this one count who has extra
+    await prisma.creditLot.deleteMany({ where: { personId: person } });
+    await prisma.grantProgram.deleteMany({ where: { rules: { some: { recipients: { some: { userId: person } } } } } });
+  });
+
+  it('lists someone whose goal is waiting for its share, and no longer once it goes on', async () => {
+    const brick = await prisma.bot.create({ data: { name: 'People goal brick', ownerId: noor } });
+    try {
+      const goal = await prisma.brickItem.create({ data: { ownerId: noor, botId: brick.id, kind: 'goal', words: 'Test', cadence: { type: 'none' }, timeZone: 'UTC', heldSince: new Date(now.getTime() - 9 * 86_400_000) } });
+      expect((await listPeople('stopped', '', new Date())).people.map((person) => [person.id, person.stop?.kind])).toEqual([[noor, 'tasks']]);
+      expect((await personDetail(noor, admin.id, new Date()))?.stop?.kind).toBe('tasks');
+      await prisma.brickItem.update({ where: { id: goal.id }, data: { heldSince: null } });
+      expect((await listPeople('stopped', '', new Date())).people).toEqual([]);
+    } finally {
+      await prisma.bot.delete({ where: { id: brick.id } });
+    }
   });
 
   it('lists someone whose running computer job was paused at their allowance', async () => {
@@ -418,6 +456,41 @@ run('the People page', () => {
     // Ended, so the right figure can be given
     await money(person, '5');
     expect(await lotsOf(person)).toHaveLength(2);
+  });
+
+  it('a step that waited while their extra was taken back takes nothing from it', async () => {
+    const person = await someone('waited');
+    await money(person, '5');
+    const [lot] = await lotsOf(person);
+    let waiting: ReturnType<typeof holdCredit> | undefined;
+    await prisma.$transaction(
+      async (tx) => {
+        await lockName(tx, lockOfPerson(person));
+        // The step asks now, and can only look at the credit once this lets the lock go
+        waiting = holdCredit({ holdKey: `h-${person}`, personId: person, category: 'computers', amountMicros: 1_000_000, chargeClass: 'computer_job', lotFilter: givenOnly }, new Date());
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        await tx.creditLot.update({ where: { id: lot.id }, data: { expiresAt: new Date() } });
+      },
+      { timeout: 10_000 }
+    );
+    expect(await waiting).toMatchObject({ ok: false });
+  });
+
+  it('an ask saved while more replies were being given is answered by them', async () => {
+    const person = await someone('asked-meanwhile');
+    let giving: ReturnType<typeof givePersonExtra> | undefined;
+    await prisma.$transaction(
+      async (tx) => {
+        await lockRequests(tx, person, 'replies');
+        // The gift sets off now, and can only answer once the ask being saved lets the lock go
+        giving = givePersonExtra({ grantKey: randomUUID(), personId: person, what: 'replies', amount: '9', endsAt: soon }, admin, new Date());
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        await tx.meterRequest.create({ data: { personId: person, what: 'replies', createdAt: new Date() } });
+      },
+      { timeout: 10_000 }
+    );
+    await giving;
+    expect(await prisma.meterRequest.count({ where: { personId: person, answeredAt: null } })).toBe(0);
   });
 
   it('gift money all spent is no longer “Has extra”', async () => {
