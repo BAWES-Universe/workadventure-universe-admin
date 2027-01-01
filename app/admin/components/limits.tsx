@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input';
 import { PickCard, Radio } from '@/components/ui/choice';
 import { useToast } from '@/components/ui/toast';
 import { FormSheet } from './form-sheet';
+import { PeopleLimits } from './people-limits';
 import { ComputersAndMoney } from './computers-money';
 import { SpendingLimits, type MeterSettings } from './spending-limits';
 import { LoadError, LoadingRows, SectionHeader, SettingSwitch, Settings } from './ds';
@@ -1966,6 +1967,7 @@ export function UniverseAiLimits() {
         <LoadingRows label="the limits" rows={3} />
       ) : (
         <>
+          <PeopleLimits key={limits.bricks.goalsShare} share={limits.bricks.goalsShare} />
           <LimitGroup
             title="Replies on Universe AI"
             note="People with their own key set these on their key. A Brick’s editors can lower them for one Brick."
