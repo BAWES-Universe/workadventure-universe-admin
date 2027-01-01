@@ -1685,6 +1685,22 @@ run('goals and tasks, in a real database', () => {
       expect(asked).not.toHaveProperty('until');
     });
 
+    it('a check whose hours all fall at night still says in the daytime that there is no usage', async () => {
+      const early = await person('gsearly');
+      await ownNumber(early, null);
+      const watch = await set(early, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 60, from: '06:00', to: '08:30' } });
+      const told = (work: { held: { itemId: string }[] }) => work.held.filter((one) => one.itemId === watch.id);
+      const ask = async (time: string) => told(await claimWork(new Date(`2026-11-16T${time}:00+03:00`), 20, undefined, undefined, NEW_SERVER));
+      // Handed out inside its hours, and never confirmed: the bot server keeps it back at night
+      expect(await ask('06:05')).toHaveLength(1);
+      expect(await ask('08:59')).toEqual([]);
+      expect(await ask('09:05')).toEqual([expect.objectContaining({ noUsage: true })]);
+      // Not at night, and not outside its hours when it is only a used-up share that waits
+      expect(await ask('23:00')).toEqual([]);
+      await prisma.brickItem.update({ where: { id: watch.id }, data: { heldNoUsage: false } });
+      expect(await ask('10:00')).toEqual([]);
+    });
+
     it('holds to the number the person really has, when a super admin gave them more', async () => {
       const gsmore = await person('gsmore');
       await ownNumber(gsmore, 100);
