@@ -286,6 +286,7 @@ model Artifact {
   passes   ArtifactPass[]
   pageJobs AppPageJob[]
   discover DiscoverItem?
+  openReport ArtifactOpenReport?
 
   @@index([ownerId, updatedAt])
   @@index([makerBotId])
@@ -6222,4 +6223,46 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
+}
+
+// Only daily counts and a disclosure-checked answer. No account or opening identifiers.
+model ArtifactOpenReport {
+  artifactId String   @id @map("artifact_id")
+  zone       String
+  untilDay   DateTime @map("until_day") @db.Date
+  report     Json
+  artifact   Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  days       ArtifactOpenDay[]
+
+  @@map("artifact_open_reports")
+}
+
+model ArtifactOpenDay {
+  artifactId String   @map("artifact_id")
+  day        DateTime @db.Date
+  game       Int
+  public     Int
+  capped     Boolean
+  rollup     ArtifactOpenReport @relation(fields: [artifactId], references: [artifactId], onDelete: Cascade)
+
+  @@id([artifactId, day])
+  @@map("artifact_open_days")
+}
+
+/// One pending change per job. Job ids, never titles, results or people. The source's trigger removes it on delete.
+/// Delivery holds only a lease here, never a lock on a running job. A new state keeps the lease and supersedes the old payload.
+model JobNotice {
+  source      String
+  id          String
+  sequence    Int       @default(1)
+  changedAt   DateTime  @map("changed_at")
+  dueAt       DateTime? @map("due_at")
+  claim       String?
+  leaseUntil  DateTime? @map("lease_until")
+  retryOnly   String[]  @default([]) @map("retry_only")
+  acceptedBy  String[]  @default([]) @map("accepted_by")
+
+  @@id([source, id])
+  @@index([dueAt])
+  @@map("job_notices")
 }

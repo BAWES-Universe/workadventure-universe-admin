@@ -2243,5 +2243,12 @@ export async function listOwned(userId: string, offset = 0): Promise<ArtifactPag
 export async function listOwnedBy(person: Person, offset = 0): Promise<ArtifactPage> {
   const who = await resolvePerson(person, false);
   if (!who.userId) return { artifacts: [], total: 0, next: null };
-  return listOwned(who.userId, offset);
+  const page = await listOwned(who.userId, offset);
+  try {
+    const { withOpeningCounts } = await import('./artifact-analytics/open-counts');
+    return await withOpeningCounts(page, who.userId);
+  } catch {
+    // The list stays available during an outage or a rolling migration. Retry on its next refresh.
+    return page;
+  }
 }

@@ -718,6 +718,8 @@ the statements it sends keep working against the new columns, which are all null
 308. `20261231103000_library_follows`
 309. `20261231110000_discover_maker_pages_always_on`
 310. `20261231132000_profile_pin_order`
+311. `20270103090000_artifact_open_totals`
+312. `20270103120000_job_notices`
 <!-- migrations:end -->
 
 **The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
