@@ -30,17 +30,24 @@ beforeEach(() => {
 describe('PUT /api/admin/profile', () => {
   it('saves the bio alone without an empty user update, and still answers with your name', async () => {
     db.user.findUniqueOrThrow.mockResolvedValue({ name: 'Khalid' });
-    const response = await put({ bio: 'Hello' });
+    const response = await put({ bio: 'Hello', loaded: { bio: null } });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ name: 'Khalid', bio: 'Hello', links: [], address: null });
     expect(db.user.update).not.toHaveBeenCalled();
   });
 
   it('updates the name when one is sent', async () => {
+    db.user.findUniqueOrThrow.mockResolvedValue({ name: 'Khalid', visitCard: { bio: 'Hello', links: [] } });
     db.user.update.mockResolvedValue({ name: 'Sara' });
-    const response = await put({ name: 'Sara', bio: 'Hello' });
+    const response = await put({ name: 'Sara', bio: 'Hello', loaded: { name: 'Khalid' } });
     expect((await response.json()).name).toBe('Sara');
     expect(db.user.update).toHaveBeenCalledWith({ where: { id: 'me' }, data: { name: 'Sara' }, select: { name: true } });
-    expect(db.user.findUniqueOrThrow).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing of the fields left out', async () => {
+    db.user.findUniqueOrThrow.mockResolvedValue({ name: 'Khalid', visitCard: { bio: 'Hello', links: [{ url: 'https://example.test/', label: 'Site' }] } });
+    expect((await put({})).status).toBe(200);
+    expect(db.visitCard.upsert.mock.calls[0][0].update).toEqual({ bio: undefined, links: undefined });
+    expect(db.user.update).not.toHaveBeenCalled();
   });
 });
