@@ -62,7 +62,7 @@ describe('the Automatic checks section', () => {
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/checks/community');
     expect(pages.textContent).toContain('Is this page fine to show everyone?');
-    expect(pages.textContent).toContain('38 today. 3 were unsure and passed');
+    expect(pages.textContent).toContain('38 today. 3 were unsure');
     expect(pages.textContent).toContain('Working');
     const voice = screen.getByTestId('decision-job-voice');
     expect(voice.textContent).toContain('Is this meant for the Brick?');
@@ -72,17 +72,12 @@ describe('the Automatic checks section', () => {
     expect(screen.queryByRole('textbox')).toBeNull();
   });
 
-  it('says only that no unsure page passed when the page check counted none, since a page kept off is not in that count', async () => {
-    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 0 } }));
-    render(<ChecksSection />);
-    expect((await screen.findByTestId('decision-job-community')).textContent).toContain('12 today. None was unsure and passed');
-  });
-
-  it('says the same of a zero when the page check has a second model', async () => {
+  it('words the count the same whether or not the page check has a second model now', async () => {
     const both = { live: revision({ id: 'live', fallback: { providerId: 'conn', protocol: 'decisions', model: 'second' } }) };
-    answer(data({ slots: slots({ 'discover-check': both }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 0 } }));
+    answer(data({ slots: slots({ 'discover-check': both }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 2 } }));
     render(<ChecksSection />);
-    expect((await screen.findByTestId('decision-job-community')).textContent).toContain('12 today. None was unsure and passed');
+    expect((await screen.findByTestId('decision-job-community')).textContent).toContain('12 today. 2 were unsure');
+    expect(screen.getByTestId('decision-job-community').textContent).not.toContain('second model');
   });
 
   it('before a model is added, says what waits and offers the one step', async () => {

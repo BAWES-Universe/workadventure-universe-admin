@@ -30,13 +30,11 @@ const en = {
   off: 'Off',
   today: (count: string) => `${count} today.`,
   noneUnsure: 'None unsure',
-  // The page check counts the unsure pages that were listed, so its zero says no more than that
-  nonePassedUnsure: 'None was unsure and passed',
   unsure: {
-    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure and passed`,
+    // Says nothing about what happened next: today's checks may have been listed, kept off, or put to a second model
+    community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure`,
     voice: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so the speaker was asked`,
   } satisfies Record<JobId, unknown>,
-  unsureSecond: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so your second model was asked`,
   oneStep: 'One step, once',
   oneStepText: 'Add a decision model. After that these run by themselves.',
   fixedToday: 'Fixed by itself today',
@@ -197,12 +195,10 @@ const ar: Words = {
   off: 'متوقف',
   today: (count) => `${count} اليوم.`,
   noneUnsure: 'لا شيء منها غير مؤكد',
-  nonePassedUnsure: 'لم تجتز أي صفحة غير مؤكدة',
   unsure: {
-    community: (_n, count) => `${count} غير مؤكدة، واجتازت الفحص`,
+    community: (_n, count) => `${count} غير مؤكدة`,
     voice: (_n, count) => `${count} غير مؤكدة، فسُئل المتحدّث`,
   },
-  unsureSecond: (_n, count) => `${count} غير مؤكدة، فسُئل نموذجك الثاني`,
   oneStep: 'خطوة واحدة، مرة واحدة',
   oneStepText: 'أضف نموذج قرارات. بعدها تعمل الفحوص وحدها.',
   fixedToday: 'أُصلح من تلقاء نفسه اليوم',

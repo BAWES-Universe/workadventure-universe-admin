@@ -17,6 +17,7 @@ import { listingFingerprint } from '@/lib/decisions/content';
 import { backoffMs, createEngine, LEASE_MS, type DecisionEngine } from '@/lib/decisions/engine';
 import { FakeRoutes } from '@/lib/decisions/fake-provider';
 import { consumeFailures } from '@/lib/decisions/runner';
+import { decisionScreen } from '@/lib/decisions/screen';
 import { prismaDecisionStore as store } from '@/lib/decisions/store-prisma';
 import { createDiscoverGate, type CommittedVerdict } from '@/lib/decisions/subject-gate';
 import type { DecisionSlotId, Verdict } from '@/lib/decisions/types';
@@ -179,6 +180,20 @@ run('Discover decision handover in PostgreSQL', () => {
     await prisma.discoverHold.deleteMany({ where: { sourceId: { in: [...sources] } } });
     await prisma.discoverGate.deleteMany({ where: { subjectId: { in: [...sources] } } });
     await prisma.$disconnect();
+  });
+
+  it('counts every unsure answer of today on the Automatic checks page, whatever came of it', async () => {
+    const count = async () => (await decisionScreen()).unsureToday['discover-check']!;
+    const subjectRef = 'mixed-history-' + randomUUID();
+    const before = await count();
+    const row = (verdict: string, reasonCode: string, usedFallback = false) => ({ jobId: randomUUID(), slot: 'discover-check', mode: 'live', subjectRef, verdict, reasonCode, usedFallback });
+    // Listed while unsure, kept off for a doubt, and answered by a second model that found something: then two it was sure of
+    await prisma.decisionLog.createMany({ data: [row('eligible', 'route_unsure'), row('not_listed', 'doubt'), row('not_listed', 'policy_flag', true), row('eligible', 'clean'), row('not_listed', 'policy_flag')] });
+    try {
+      expect(await count()).toBe(before + 3);
+    } finally {
+      await prisma.decisionLog.deleteMany({ where: { subjectRef } });
+    }
   });
 
   it('1, 2, 9: concurrent duplicate deliveries write once, then a higher replay advances the receipt only', async () => {
