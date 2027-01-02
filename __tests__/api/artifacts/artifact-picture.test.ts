@@ -18,6 +18,7 @@ import {
   typeset,
   pictureDocument,
   pictureKeyFor,
+  serviceTrouble,
   takePicture,
 } from '@/lib/artifact-picture';
 import sharp from 'sharp';
@@ -458,6 +459,20 @@ describe('the picture of a page', () => {
   it('rejects an oversized picture service response', async () => {
     service.mockImplementation(async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1)));
     await expect(takePicture('http://pictures', '<p>tea</p>', [])).rejects.toThrow('too much');
+  });
+  it('says what keeps the service from answering, and never its address or password', async () => {
+    service.mockImplementationOnce(async () => new Response('', { status: 200 }));
+    expect(await serviceTrouble('http://pictures')).toBeNull();
+    service.mockImplementationOnce(async () => new Response('', { status: 502 }));
+    expect(await serviceTrouble('http://pictures')).toBe('it answered 502');
+    service.mockImplementationOnce(async () => {
+      throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED', message: 'connect 10.0.0.1' } });
+    });
+    expect(await serviceTrouble('https://orbit:secret@pictures.example.test')).toBe('ECONNREFUSED');
+    service.mockImplementationOnce(async () => {
+      throw new DOMException('too late', 'TimeoutError');
+    });
+    expect(await serviceTrouble('http://pictures')).toBe('TimeoutError');
   });
   it('signs in to a service that asks for it, keeping the password out of the address', async () => {
     await takePicture('https://orbit:secret@pictures.example.test', '<p>x</p>', []);
