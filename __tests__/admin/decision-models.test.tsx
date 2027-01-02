@@ -80,6 +80,21 @@ describe('the Automatic checks section', () => {
     expect(screen.getByTestId('decision-job-community').textContent).not.toContain('second model');
   });
 
+  it.each([
+    ['without', {}],
+    ['with', { fallback: { providerId: 'conn', protocol: 'decisions', model: 'second' } }],
+  ])('says None unsure for a zero on the page check %s a second model, in both languages', async (_name, extra) => {
+    const model = { live: revision({ id: 'live', ...extra }) };
+    for (const [language, words] of [['en', '12 today. None unsure'], ['ar', '12 اليوم. لا شيء منها غير مؤكد']]) {
+      jest.spyOn(window.navigator, 'language', 'get').mockReturnValue(language);
+      answer(data({ slots: slots({ 'discover-check': model }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 0 } }));
+      const shown = render(<ChecksSection />);
+      expect((await screen.findByTestId('decision-job-community')).textContent).toContain(words);
+      shown.unmount();
+    }
+    jest.restoreAllMocks();
+  });
+
   it('before a model is added, says what waits and offers the one step', async () => {
     answer(data({ connections: [] }));
     render(<ChecksSection />);
