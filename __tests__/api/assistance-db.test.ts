@@ -10,6 +10,7 @@ import { prisma } from '@/lib/db';
 import { AlreadyAnswered, MESSAGES_A_DAY, MESSAGE_MOST, OVERDUE_MS, answerAssistance, messageAboutAsk, myRequests, remindUnanswered, requestAssistance, writeBack } from '@/lib/assistance';
 import { listPeople, personDetail, sayNo } from '@/lib/people-overview';
 import { tellingsToSay } from '@/lib/brick-tell';
+import { givePersonExtra } from '@/lib/people-extra';
 import { getSessionUser } from '@/lib/auth-session';
 import { GET as mineGet, POST as assistPost } from '@/app/api/me/usage/request-assistance/route';
 
@@ -287,6 +288,47 @@ run('request assistance', () => {
     expect(await messageAboutAsk(omar, row.id, 'Are you there?', admin, later(2_000))).toBe(true);
     const [help] = (await personDetail(omar, admin, later(3_000)))!.help;
     expect([help.waitingSince, help.messages.map((message) => message.text)]).toEqual([later(1_000).toISOString(), ['What do you need them for?', 'For my week.', 'Are you there?']]);
+  });
+
+  describe('a note written back on an ask for more', () => {
+    const wroteBack = async () => {
+      const row = await prisma.meterRequest.create({ data: { personId: omar, what: 'replies', chatBotId: brick, createdAt: now } });
+      await messageAboutAsk(omar, row.id, 'What do you need them for?', admin, later(1_000));
+      await writeBack(omar, (await prisma.assistanceRequest.findFirstOrThrow()).id, 'For my week.', later(2_000));
+      return row;
+    };
+    const waiting = async () => (await prisma.assistanceRequest.findFirstOrThrow()).waitingSince;
+    const nothingWaits = async () => {
+      expect(await waiting()).toBeNull();
+      const detail = (await personDetail(omar, admin, later(10_000)))!;
+      expect([detail.askedAt, detail.help.filter((help) => help.waitingSince)]).toEqual([null, []]);
+      await remindUnanswered(later(2 * OVERDUE_MS));
+      expect((await told()).filter((telling) => telling.userId === admin)).toEqual([]);
+    };
+    const giveReplies = () => givePersonExtra({ grantKey: randomUUID(), personId: omar, what: 'replies', amount: '20', endsAt: '2026-12-31T00:00:00.000Z' }, { id: admin }, later(5_000));
+
+    afterEach(() => prisma.limitExtra.deleteMany({ where: { personId: omar } }));
+
+    it('no longer waits once the ask is answered with "Give extra"', async () => {
+      await wroteBack();
+      await giveReplies();
+      await nothingWaits();
+    });
+
+    it('no longer waits once the ask is answered with "Say no"', async () => {
+      const row = await wroteBack();
+      expect(await sayNo(omar, row.id, later(5_000))).toBe(1);
+      await nothingWaits();
+    });
+
+    it('still waits when it was written after the answer', async () => {
+      const row = await wroteBack();
+      await sayNo(omar, row.id, later(5_000));
+      await writeBack(omar, (await prisma.assistanceRequest.findFirstOrThrow()).id, 'Please?', later(6_000));
+      // A later gift of the same kind answers nothing here: the note is newer than the answer
+      await giveReplies();
+      expect(await waiting()).toEqual(later(6_000));
+    });
   });
 
   it('"Message" writes to them about an ask for more, which stays waiting', async () => {

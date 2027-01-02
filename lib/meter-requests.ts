@@ -86,6 +86,20 @@ export async function openRequests(): Promise<OpenRequest[]> {
 }
 
 /**
+ * The team answered these people's asks: what they had written back about an answered ask no longer waits. A note written after the
+ * answer still does. (An ask that closes by itself, as when replies return, answers nothing they wrote.)
+ */
+export async function closeAnsweredAskNotes(personIds: readonly string[], within: Pick<Prisma.TransactionClient, '$executeRaw'>): Promise<void> {
+  if (personIds.length === 0) return;
+  await within.$executeRaw(Prisma.sql`
+    UPDATE assistance_requests AS a SET waiting_since = NULL
+    FROM meter_requests AS m
+    WHERE a.person_id = ANY(${[...personIds]}::text[]) AND a.waiting_since IS NOT NULL
+      AND a.ref = 'ask:' || m.id AND m.person_id = a.person_id AND m.answered_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM assistance_messages AS s WHERE s.request_id = a.id AND NOT s.from_team AND s.created_at > m.answered_at)`);
+}
+
+/**
  * Extra usage was given: what the person asked for before it began is answered. Safe to say twice, and a replay of an old grant
  * (`askedUntil` is when that grant began) leaves a newer ask open, since that grant never answered it.
  */
@@ -96,6 +110,7 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   const answer = async (tx: Prisma.TransactionClient) => {
     await lockRequests(tx, personId, what);
     const { count } = await tx.meterRequest.updateMany({ where: { personId, what, answeredAt: null, createdAt: { lte: askedUntil } }, data: { answeredAt: now, grantKey } });
+    await closeAnsweredAskNotes([personId], tx);
     return count;
   };
   // Inside the grant's own transaction the answer is saved with the grant or not at all, so a grant that is saved never leaves an ask it answered open
@@ -108,6 +123,7 @@ export async function answerRequestsOfMany(personIds: readonly string[], grantKe
   // The same lock per person as `answerRequests`, taken in the order given
   await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || person.id || ${`:${what}`}::text)) FROM unnest(${[...personIds]}::text[]) AS person(id)`);
   await within.meterRequest.updateMany({ where: { personId: { in: [...personIds] }, what, answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now, grantKey } });
+  await closeAnsweredAskNotes(personIds, within);
 }
 
 /**

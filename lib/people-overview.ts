@@ -4,7 +4,7 @@ import { personUsage } from '@/lib/meter-person';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { getCodeJobLimits } from '@/lib/workbench/state';
 import { getMeterSettingsStrict } from '@/lib/meter';
-import { everyoneWaiting } from '@/lib/meter-requests';
+import { everyoneWaiting, closeAnsweredAskNotes } from '@/lib/meter-requests';
 import { tellPerson } from '@/lib/brick-tell';
 import { noWords } from '@/lib/say-no';
 import { SHOWN_DAYS, seenOf } from '@/lib/assistance';
@@ -347,7 +347,8 @@ export async function sayNo(personId: string, askId: string, now: Date = new Dat
   const { text, buttons } = await noWords(personId, ask.what, ask.timeZone, now);
   return prisma.$transaction(async (tx) => {
     const { count } = await tx.meterRequest.updateMany({ where: { id: askId, personId, answeredAt: null }, data: { answeredAt: now } });
-    // In the same save: an ask closed with "no" is one the person is told about
+    // In the same save: what they wrote back about it is answered too, and an ask closed with "no" is one the person is told about
+    if (count) await closeAnsweredAskNotes([personId], tx);
     if (count) await tellPerson({ userId: personId, key: `no:${askId}`, text, card: buttons.length ? { buttons } : undefined, botId: ask.chatBotId ?? ask.askedByBrickId ?? undefined }, tx);
     return count;
   });
