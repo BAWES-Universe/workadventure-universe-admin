@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { readCadence } from '@/lib/brick-item-time';
-import { recoverableRunSql, alreadyCountedToday, withinCheckHours, countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, type GoalsHold } from '@/lib/brick-items';
+import { recoverableRunSql, alreadyCountedToday, withinCheckHours, countedDayRuns, countedUsage, holdsOnUniverse, paidByUniverse, placesHeld, dayRunFreeAt, goalsStanding, ownAccountOf, wordFor, type GoalsHold, type WaitsForWord } from '@/lib/brick-items';
 import { getBrickLimits, getUniverseAiReplyLimits } from '@/lib/bot-limits';
 
 /**
@@ -24,7 +24,7 @@ export interface WaitingItem {
   reason: GoalsHold | 'daily_runs' | 'needs_go_on';
   eligibleAt: string | null;
   /** With `needs_go_on`: that account's name, and what "Go on" sends back. */
-  goOn?: { account: string; key: string };
+  goOn?: WaitsForWord;
 }
 
 export interface GoalRun {
@@ -145,7 +145,7 @@ export async function goalUsage(personId: string, now: Date = new Date()): Promi
     if (!(await onUniverse(item.bot))) {
       // It was held on Universe AI and its Brick has since moved to an account of theirs: until "Go on" nothing hands it out
       const own = item.heldSince ? await accountOf(item.bot) : null;
-      if (own && item.heldGoOnRef !== own.key) forWord.push({ ...row, reason: 'needs_go_on', eligibleAt: null, goOn: own });
+      if (own && item.heldGoOnRef !== own.key) forWord.push({ ...row, reason: 'needs_go_on', eligibleAt: null, goOn: wordFor(own, item) });
       continue;
     }
     // The window or the share comes first, as it does when a run is handed out. A held item with room again is about to run: not waiting

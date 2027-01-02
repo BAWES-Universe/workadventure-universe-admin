@@ -23,7 +23,7 @@ import { itemsForScreen } from '@/lib/brick-item-screens';
 import { Prisma } from '@prisma/client';
 import { recheckIfDue } from '@/lib/ai-key-health';
 import { askRefusedModelsIfDue } from '@/lib/ai-key-model-marks';
-import { PAID_BY_UNIVERSE_SQL, paidByUniverse, changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
+import { PAID_BY_UNIVERSE_SQL, paidByUniverse, changeItem, checkRun, claimDueRuns, createItem, deliveredSchema, finishRun, itemSettings, keepWorkweek, listItems, markDelivered, markHeldTold, markTold, wordFor, claimWork, goalsRoom, markAsked, readItem, runReportSchema, wakeWaitingItems, type NewItemInput } from '@/lib/brick-items';
 import { recordGrant } from '@/lib/meter-grants';
 import { checkReplyAllowance, windowStart } from '@/lib/reply-limits';
 
@@ -1805,6 +1805,12 @@ run('goals and tasks, in a real database', () => {
       expect(await shown()).toBeUndefined();
       await ownKey(gsword, { settings: { kind: 'openai' } });
       expect(await shown()).toEqual({ account: 'OpenAI', key: `key-${gsword.id}` });
+      // Only a task that runs one time is marked so: anything else keeps running on the account after their word, a goal included
+      const own = { account: 'OpenAI', key: 'k' };
+      const once = { type: 'once', at: at(HOUR).toISOString() };
+      expect(wordFor(own, { kind: 'schedule', cadence: once })).toEqual({ ...own, once: true });
+      expect(wordFor(own, { kind: 'goal', cadence: once })).toEqual(own);
+      expect(wordFor(own, { kind: 'watch', cadence: { type: 'every', minutes: 60 } })).toEqual(own);
       await ownKey(gsword, {}, `key2-${gsword.id}`);
       // The card still names the first account: nothing is taken for the second
       const goOn = (onKey: string) => changeItem(gsword.brickId, watch.id, { action: 'run', userId: gsword.uuid, key: randomUUID(), onKey });
@@ -2246,7 +2252,7 @@ run('goals and tasks, in a real database', () => {
       }
     });
 
-    it('says once more when the named time passes and it still waits, and after that only asks for the card to change', async () => {
+    it('says nothing more when the named time passes and it still waits, and only asks for the card to change', async () => {
       const gsonemore = await person('gsonemore');
       const watch = await set(gsonemore, { kind: 'watch', words: 'Flight', condition: 'It drops', cadence: { type: 'every', minutes: 60 } });
       // The window starts at NOW and is 5 hours long; each window below is used up again before it is looked at
@@ -2262,14 +2268,14 @@ run('goals and tasks, in a real database', () => {
       expect(await markHeldTold(watch.id, first.waitId, '$first')).toEqual({ ok: true, told: true });
       await full(5 * HOUR);
       const [second] = await notices(5 * HOUR + 2 * MIN);
-      expect(second).toMatchObject({ again: 'message', waitId: first.waitId, resumesAt: at(10 * HOUR).toISOString() });
-      expect(await markHeldTold(watch.id, second.waitId, '$second')).toEqual({ ok: true, told: true });
+      expect(second).toMatchObject({ again: 'card', eventId: '$first', waitId: first.waitId, resumesAt: at(10 * HOUR).toISOString() });
+      expect(await markHeldTold(watch.id, second.waitId)).toEqual({ ok: true, told: true });
       expect(await notices(6 * HOUR)).toEqual([]);
       await full(10 * HOUR);
       const [third] = await notices(10 * HOUR + 2 * MIN);
-      expect(third).toMatchObject({ again: 'card', eventId: '$second' });
+      expect(third).toMatchObject({ again: 'card', eventId: '$first' });
       expect(await markHeldTold(watch.id, third.waitId)).toEqual({ ok: true, told: true });
-      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldTimes: 3, heldEventId: '$second' });
+      expect(await prisma.brickItem.findUniqueOrThrow({ where: { id: watch.id } })).toMatchObject({ heldTimes: 3, heldEventId: '$first' });
     });
 
     it.each([['another person’s', true], ['a server provider', false]] as const)('checks usage for a Brick on %s key, which the server pays for', async (_name, personal) => {
