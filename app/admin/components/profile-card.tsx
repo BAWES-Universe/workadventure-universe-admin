@@ -13,6 +13,7 @@ import { useMyWoka } from '../admin-bootstrap-context';
 import { englishProfileWords, useProfileWords, type ProfileWords } from './profile-words';
 import { KindIcon } from './ds';
 import { nameColour } from '@/lib/name-colour';
+import { PROFILE_FIELDS, sameField } from '@/lib/profile-fields';
 import styles from './profile-card.module.css';
 
 export interface ProfileLink {
@@ -33,6 +34,38 @@ const MAX_NAME_LENGTH = 64;
 
 /** The shape of a page address; the server also keeps some words for itself. */
 const ADDRESS = /^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/;
+
+/** A profile as the server answers it; anything it leaves out is as `otherwise` has it. */
+function asProfile(data: Record<string, unknown>, otherwise: Profile): Profile {
+  return {
+    name: typeof data.name === 'string' ? data.name : otherwise.name,
+    bio: typeof data.bio === 'string' ? data.bio : data.bio === null ? '' : otherwise.bio,
+    links: Array.isArray(data.links) ? data.links : otherwise.links,
+    address: typeof data.address === 'string' ? data.address : otherwise.address,
+  };
+}
+
+/**
+ * Typed words moved onto a newer profile: a field stays as typed only when it was changed here and nowhere else since `base` was loaded.
+ * Everything else reads as the profile does now.
+ */
+function rebase(typed: Profile, base: Profile, now: Profile): Profile {
+  const next = { ...now };
+  for (const field of PROFILE_FIELDS) {
+    if (!sameField(field, typed[field], base[field]) && sameField(field, now[field], base[field])) Object.assign(next, { [field]: typed[field] });
+  }
+  return next;
+}
+
+/** A draft keeps what was loaded beside what was typed over it. */
+type Draft = Profile & { base?: Profile };
+
+const readProfile = async (otherwise: Profile) => {
+  const response = await authenticatedFetch('/api/admin/profile');
+  if (!response.ok) throw new Error('Profile unavailable');
+  const data = await response.json();
+  return { data, profile: asProfile(data, otherwise) };
+};
 
 /** A link other people can open: http(s) only, and with a label. */
 export function profileLinkError(link: ProfileLink, w: ProfileWords = englishProfileWords): string | null {
@@ -111,16 +144,8 @@ export function ProfileCard({
   useEffect(() => {
     let cancelled = false;
     setStatus('loading');
-    authenticatedFetch('/api/admin/profile')
-      .then(async (response) => {
-        if (!response.ok) throw new Error('Profile unavailable');
-        const data = await response.json();
-        const profile: Profile = {
-          name: typeof data.name === 'string' ? data.name : (user.name ?? ''),
-          bio: typeof data.bio === 'string' ? data.bio : '',
-          links: Array.isArray(data.links) ? data.links : [],
-          address: typeof data.address === 'string' ? data.address : '',
-        };
+    readProfile({ ...EMPTY, name: user.name ?? '' })
+      .then(({ data, profile }) => {
         if (cancelled) return;
         setPageName(typeof data.pageName === 'string' ? data.pageName : null);
         setSaved(profile);
@@ -139,8 +164,27 @@ export function ProfileCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt]);
 
-  const draftValue = useMemo(() => form, [form]);
-  const { discard, restored, revert } = useDraft('visit-card', draftValue, setForm, saved, status === 'ready');
+  const draftValue = useMemo<Draft>(() => ({ ...form, base: saved }), [form, saved]);
+  const unchanged = useMemo<Draft>(() => ({ ...saved, base: saved }), [saved]);
+  const { discard, restored, revert } = useDraft<Draft>(
+    'visit-card',
+    draftValue,
+    (value) => {
+      const typed = { ...value };
+      delete typed.base;
+      setForm(typed);
+    },
+    unchanged,
+    status === 'ready',
+    // A draft that does not say what it was typed over could put back words since changed: it is left behind
+    (kept) => {
+      const draft = kept as Draft | null;
+      return draft?.base ? { ...rebase(draft, draft.base, saved), base: saved } : null;
+    },
+  );
+  // A save was refused because the profile changed since this form loaded it
+  const [stale, setStale] = useState(false);
+  const [reloading, setReloading] = useState(false);
   // Something you typed earlier and didn't save: pick up where you left off.
   useEffect(() => {
     if (restored) setEditing(true);
@@ -151,18 +195,44 @@ export function ProfileCard({
     setForm(saved);
     setError(null);
     setAddressError(null);
+    setStale(false);
     stopEditing();
   }, [revert, saved, stopEditing]);
+
+  async function reload() {
+    setReloading(true);
+    setError(null);
+    try {
+      const { data, profile } = await readProfile(saved);
+      setForm((typed) => rebase(typed, saved, profile));
+      setSaved(profile);
+      setPageName(typeof data.pageName === 'string' ? data.pageName : null);
+      setStale(false);
+      onLoadedRef.current?.(Boolean(profile.bio || profile.links.length));
+    } catch {
+      setError(w.loadFailed);
+    } finally {
+      setReloading(false);
+    }
+  }
 
   async function save() {
     const links = form.links
       .map((link) => ({ label: link.label.trim(), url: link.url.trim() }))
       .filter((link) => link.label || link.url);
     const name = form.name.trim();
-    const renamed = name !== saved.name;
+    const renamed = !sameField('name', name, saved.name);
     // Only a changed address is sent: the one you have is not claimed again
     const address = form.address.trim().toLowerCase();
     const moved = saved.address !== '' && address !== saved.address;
+    // Only what was changed here is sent, each with what it was loaded as
+    const changes = {
+      ...(renamed ? { name } : {}),
+      ...(sameField('bio', form.bio, saved.bio) ? {} : { bio: form.bio.trim() || null }),
+      ...(sameField('links', links, saved.links) ? {} : { links }),
+      ...(moved ? { address } : {}),
+    };
+    const loaded = Object.fromEntries(PROFILE_FIELDS.filter((field) => field in changes).map((field) => [field, saved[field]]));
     const nameLimit = Math.min(gameMaxNameLength() ?? MAX_NAME_LENGTH, MAX_NAME_LENGTH);
     const problem = !name
       ? w.addName
@@ -172,17 +242,22 @@ export function ProfileCard({
     const badAddress = moved && !ADDRESS.test(address) ? w.addressLetters : null;
     setError(problem || null);
     setAddressError(badAddress);
+    setStale(false);
     if (problem || badAddress) return;
     setSaving(true);
     try {
       const response = await authenticatedFetch('/api/admin/profile', {
-        method: 'PUT',
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...(renamed ? { name } : {}), bio: form.bio.trim() || null, links, ...(moved ? { address } : {}) }),
+        body: JSON.stringify({ ...changes, loaded }),
       });
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         // Nothing was saved. An address that can't be had is said beside its field.
+        if (data.code === 'profile_changed') {
+          setStale(true);
+          return;
+        }
         if (data.error === 'handle_taken') {
           setAddressError(w.addressTaken);
           return;
@@ -194,7 +269,8 @@ export function ProfileCard({
         // The server's own words are English: another language says its own
         throw new Error(lang === 'en' && typeof data.error === 'string' ? data.error : w.failed);
       }
-      const next = { name, bio: form.bio.trim(), links, address: moved ? address : saved.address };
+      // The answer is the profile as it is kept now, changes made elsewhere included
+      const next = asProfile(await response.json().catch(() => ({})), { name, bio: form.bio.trim(), links, address: moved ? address : saved.address });
       setPageName(null);
       setSaved(next);
       onLoadedRef.current?.(Boolean(next.bio || next.links.length));
@@ -375,6 +451,15 @@ export function ProfileCard({
             <p className={styles.error} role="alert">
               {error}
             </p>
+          )}
+          {stale && (
+            <div className={styles.status} role="alert">
+              <p className={styles.error}>{w.changedElsewhere}</p>
+              <Button type="button" variant="outline" onClick={() => void reload()} disabled={reloading} className="h-10 gap-2">
+                <RefreshCw size={14} aria-hidden="true" />
+                {w.reload}
+              </Button>
+            </div>
           )}
           <p className={styles.explain}>{w.seen}</p>
           <div className={styles.actions}>

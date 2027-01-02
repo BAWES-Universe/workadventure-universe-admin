@@ -154,10 +154,19 @@ async function passCheck(artifactId: string) {
 /** The signed-in person in Orbit: their profile as its form reads and saves it. */
 const signInOnce = (person: Person) => jest.mocked(getSessionUser).mockResolvedValueOnce({ id: person.id, uuid: person.uuid, email: person.email,
   name: person.name, tags: [], isSuperAdmin: false });
-const saveProfile = (person: Person, body: object) => {
+/** A save as an editor holding `loaded` sends it. */
+const sendProfile = (person: Person, body: object) => {
   signInOnce(person);
-  return saveOwnProfile(new NextRequest('https://orbit.example.test/', { method: 'PUT', body: JSON.stringify(body) }));
+  return saveOwnProfile(new NextRequest('https://orbit.example.test/', { method: 'PATCH', body: JSON.stringify(body) }));
 };
+/** What an editor opened now would hold. */
+const loadedProfile = async (person: Person) => {
+  const held = await prisma.user.findUniqueOrThrow({ where: { id: person.id }, select: { name: true, visitCard: { select: { bio: true, links: true } } } });
+  const page = await prisma.discoverMaker.findUnique({ where: { userId: person.id }, select: { handle: true } });
+  return { name: held.name ?? '', bio: held.visitCard?.bio ?? '', links: (held.visitCard?.links ?? []) as object[], address: page?.handle ?? '' };
+};
+/** A save from an editor that has just been opened. */
+const saveProfile = async (person: Person, body: object) => sendProfile(person, { ...body, loaded: await loadedProfile(person) });
 const readProfile = async (person: Person) => {
   const { name } = await prisma.user.findUniqueOrThrow({ where: { id: person.id }, select: { name: true } });
   signInOnce({ ...person, name: name! });
@@ -1312,6 +1321,73 @@ run('Discover collections and makers', () => {
     await nameSwitch(author.id, false);
     expect(await entry()).toMatchObject({ makerName: null, makerHandle: null, brickName: 'Brick' });
     expect(JSON.stringify((await live(id)).entries)).not.toContain('Renamed');
+  });
+
+  describe('two open profile editors', () => {
+    const oldLink = [{ label: 'Old link', url: 'https://example.invalid/old' }];
+    /** A maker with an address, a line, a link and something public, so a visitor can open their page. */
+    async function maker2(account: string) {
+      const { author, id } = await listedAuthor(account);
+      const address = account.toLowerCase() + '-' + tag;
+      await answer(saveProfile(author, { address, bio: 'Old bio', links: oldLink }));
+      return { author, id, address, opened: await loadedProfile(author) };
+    }
+    const visitorSees = async (address: string) => (await answer(maker({ action: 'get', handle: address }, null))).maker;
+    const refused = { code: 'profile_changed', error: expect.stringContaining('Reload') };
+
+    it.each(['the edit', 'the address'])('keeps a removed link removed when %s is saved first', async (first) => {
+      const { author, address, opened } = await maker2(first === 'the edit' ? 'EditFirst' : 'AddressFirst');
+      const edit = () => answer(sendProfile(author, { bio: 'Latest public bio', links: [], loaded: { bio: opened.bio, links: opened.links } }));
+      const move = () => answer(sendProfile(author, { address: 'new-' + address, loaded: { address } }));
+      for (const save of first === 'the edit' ? [edit, move] : [move, edit]) await save();
+      expect(await visitorSees('new-' + address)).toMatchObject({ bio: 'Latest public bio', links: [] });
+    });
+
+    it('refuses whole a tab from before this release that sends words since changed, and takes it after a reload', async () => {
+      const { author, address, opened } = await maker2('Before');
+      await answer(saveProfile(author, { bio: 'Latest public bio', links: [] }));
+      const stale = { bio: opened.bio, links: opened.links, address: 'moved-' + address };
+      expect(await answer(sendProfile(author, stale), 409)).toEqual(refused);
+      expect(await loadedProfile(author)).toMatchObject({ bio: 'Latest public bio', links: [], address });
+      // Sending what the profile already says loses nothing
+      await answer(sendProfile(author, { bio: 'Latest public bio', links: [] }));
+      await answer(saveProfile(author, { address: 'moved-' + address }));
+      expect(await visitorSees('moved-' + address)).toMatchObject({ bio: 'Latest public bio', links: [] });
+    });
+
+    it('refuses a change typed over words since changed, with nothing else of that save', async () => {
+      const { author, address, opened } = await maker2('Typed');
+      await answer(saveProfile(author, { name: 'Newer name', bio: 'Newer bio' }));
+      for (const change of [
+        { name: 'Stale name', loaded: { name: opened.name } },
+        { bio: 'Stale bio', loaded: { bio: opened.bio } },
+        { bio: 'Stale bio', address: 'stale-' + address, loaded: { bio: opened.bio, address } },
+      ]) {
+        expect(await answer(sendProfile(author, change), 409)).toEqual(refused);
+      }
+      expect(await loadedProfile(author)).toMatchObject({ name: 'Newer name', bio: 'Newer bio', links: oldLink, address });
+      // The links were not changed elsewhere: an older tab's change to them stands, beside the newer words
+      await answer(sendProfile(author, { links: [], loaded: { links: opened.links } }));
+      expect(await loadedProfile(author)).toMatchObject({ name: 'Newer name', bio: 'Newer bio', links: [] });
+    });
+
+    it('clears what is cleared on purpose, keeps what is left out, and takes the same save twice', async () => {
+      const { author, address, opened } = await maker2('Clearer');
+      const clear = { bio: null, links: [], loaded: { bio: opened.bio, links: opened.links } };
+      await answer(sendProfile(author, clear));
+      // The answer was lost and the editor sends it again
+      await answer(sendProfile(author, clear));
+      expect(await loadedProfile(author)).toMatchObject({ name: 'Clearer', bio: '', links: [], address });
+    });
+
+    it('saves nothing of a change whose address someone else holds', async () => {
+      const { author: holder } = await maker2('Holder2');
+      const { author, address, opened } = await maker2('Wanting2');
+      const theirs = (await loadedProfile(holder)).address;
+      const body = { bio: 'Not saved', links: [], address: theirs, loaded: { bio: opened.bio, links: opened.links, address } };
+      expect(await answer(sendProfile(author, body), 409)).toEqual({ error: 'handle_taken', field: 'address' });
+      expect(await loadedProfile(author)).toMatchObject({ bio: 'Old bio', links: oldLink, address });
+    });
   });
 
   /** A page as Orbit 0.5.11 saved it. */
