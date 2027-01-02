@@ -497,19 +497,63 @@ run('Discover decision handover in PostgreSQL', () => {
   });
 
   it.each([
-    ['a clean answer about a page that loads a code library, so only partly read', '<p>Coral</p><script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>', 'partly_read_code'],
-    ['a page that shows another page inside it', '<p>Coral</p><iframe src="https://example.invalid/"></iframe>', 'partly_read_embed'],
-    ['a page that may hold a key', '<p>password: Zx9qLm4TvB7n</p>', 'secret_found'],
-    ['a model that could not say', '<p>Coral [[stand-in:unsure]]</p>', 'coverage_missing'],
-  ])('a doubt is "cannot verify", never a broken rule: %s', async (_case, body, reason) => {
+    ['a page that loads a code library, so only partly read', '<p>Coral</p><script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>'],
+    ['a page that shows another page inside it', '<p>Coral</p><iframe src="https://example.invalid/"></iframe>'],
+    ['a page with sound', '<p>Coral</p><audio src="ding.mp3"></audio>'],
+    ['a model that could not say', '<p>Coral [[stand-in:unsure]]</p>'],
+  ])('the check is not strict, so a doubt lists: %s', async (_case, body) => {
     const w = world();
     await w.live();
     const p = await page(body);
     await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible' } });
+    expect(await p.read()).toMatchObject({ state: 'on_discover', reasonCode: null, heldReason: null });
+  });
+
+  it('a page that may hold a key stays off, and is never told it broke a rule', async () => {
+    const w = world();
+    await w.live();
+    const p = await page('<p>password: Zx9qLm4TvB7n</p>');
+    await w.enqueue(p.subject);
     expect(await w.engine.runNext(discover)).toMatchObject({ kind: 'committed', verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
-    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: reason, heldReason: null, listedAt: null, checkQueuedAt: null });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'secret_found', heldReason: null, listedAt: null, checkQueuedAt: null });
     // Never the key itself, anywhere it is kept
     expect(JSON.stringify([await p.read(), await prisma.discoverEvent.findMany(), await prisma.decisionLog.findMany()])).not.toContain('Zx9qLm4TvB7n');
+  });
+
+  it.each([
+    ['in the words', '<p>' + 'coral '.repeat(20_000) + 'password: Zx9qLm4TvB7n</p>'],
+    ['in the code', '<script>/*' + ' '.repeat(250_000) + '*/const apiKey = "Zx9qLm4TvB7nQ2"</script>'],
+    ['in a comment far longer than one piece', '<script>/*' + 'coral '.repeat(40_000) + 'password: ExampleOnlySecret */</script>'],
+    ['in a long text in backticks', '<script>const note = `' + 'coral '.repeat(40_000) + 'password: ExampleOnlySecret`</script>'],
+    ['with blank space between the name and the value', '<p>password:' + ' '.repeat(250_000) + 'Zx9qLm4TvB7n</p>'],
+  ])('a key past what the model reads still keeps the page off, %s', async (_case, body) => {
+    const w = world();
+    await w.live();
+    const p = await page(body);
+    await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await p.read()).toMatchObject({ state: 'cant_verify', reasonCode: 'secret_found' });
+  });
+
+  it('a long program that only works out its token still lists', async () => {
+    const w = world();
+    await w.live();
+    const p = await page('<script>/* a game */' + 'move(); '.repeat(30_000) + 'const token = this.nextToken();</script>');
+    await w.enqueue(p.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'eligible' } });
+  });
+
+  it('a long page with no key lists, and one too big to search does not', async () => {
+    const w = world();
+    await w.live();
+    const long = await page('<p>' + 'coral '.repeat(40_000) + '</p>');
+    await w.enqueue(long.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'eligible' } });
+    const huge = await page('<p>' + 'coral '.repeat(1_000_000) + '</p>');
+    await w.enqueue(huge.subject);
+    expect(await w.engine.runNext(discover)).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await huge.read()).toMatchObject({ state: 'cant_verify', heldReason: null });
   });
 
   it('a new shelf for a listed page keeps the time it went on Discover', async () => {

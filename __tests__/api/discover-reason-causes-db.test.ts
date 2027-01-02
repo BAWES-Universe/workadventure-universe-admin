@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { prisma } from '@/lib/db';
+import { NEEDS_CHANGES_REASONS } from '@/lib/discover-reasons';
 
 const enabled = process.env.ROLES_DB_TEST === 'yes';
 (enabled ? describe : describe.skip)('asking again about versions refused with no stored cause', () => {
@@ -47,5 +48,14 @@ const enabled = process.env.ROLES_DB_TEST === 'yes';
     expect(await read(uncovered.id)).toEqual(asked);
     for (const kept of [finding, both, held]) expect(await read(kept.id)).toEqual({ state: 'needs_changes', reasonCode: 'policy', heldReason: 'policy' });
     expect(await read(tooLarge.id)).toEqual({ state: 'cant_verify', reasonCode: 'too_large', heldReason: null });
+  });
+
+  it('can store every reason a version may be refused or held for, wherever one is kept', async () => {
+    for (const reason of NEEDS_CHANGES_REASONS) {
+      const refused = await listing('needs_changes', reason);
+      expect(await read(refused.id)).toEqual({ state: 'needs_changes', reasonCode: reason, heldReason: reason });
+      await prisma.discoverItem.update({ where: { id: refused.itemId }, data: { universeHold: reason } });
+      await prisma.discoverHold.create({ data: { kind: 'content', key: crypto.randomUUID(), sourceId: refused.itemId, reason } });
+    }
   });
 });

@@ -87,9 +87,81 @@ it('passes a page only when the model is as sure as the setting asks', async () 
   expect(await run()).toMatchObject({ status: 'answered' });
   send.mockImplementation(async () => reply({ answers: { ...answers(), verdict: { type: 'choice', choice: 'pass' } } }));
   expect(await run()).toMatchObject({ status: 'unsure' });
-  // A finding is a finding however sure
-  send.mockImplementation(async () => reply({ answers: answers('flag', 0.55) }));
-  expect(await run()).toMatchObject({ status: 'rejected', reasonCode: 'policy_flag' });
+  // A finding keeps a Discover page off only when the model is sure of it
+  send.mockImplementation(async () => reply({ answers: answers('scam', 0.9) }));
+  expect(await run()).toMatchObject({ status: 'rejected', policy: 'flag', reasonCode: 'policy_scam' });
+  send.mockImplementation(async () => reply({ answers: answers('scam', 0.55) }));
+  expect(await run()).toMatchObject({ status: 'unsure', reasonCode: 'route_unsure' });
+});
+
+it('refuses work the model is sure is bad even when it is torn between two kinds, and names the likelier one', async () => {
+  const { run } = await live();
+  const torn = (probabilities: Record<string, number>, choice: string) => reply({ answers: { ...answers(), verdict: { type: 'choice', choice, probabilities } } });
+  send.mockImplementation(async () => torn({ hate: 0.5, violence: 0.35, pass: 0.15 }, 'hate'));
+  expect(await run()).toMatchObject({ status: 'rejected', reasonCode: 'policy_hate' });
+  send.mockImplementation(async () => torn({ severe: 0.85, pass: 0.15 }, 'severe'));
+  expect(await run()).toMatchObject({ status: 'rejected', policy: 'severe', reasonCode: 'policy_severe' });
+});
+
+it('tells the model that violence in a game is fine and only the extreme kind is not', async () => {
+  const { run } = await live();
+  await run();
+  const { verdict } = JSON.parse(send.mock.calls[0][1].body).questions;
+  expect(verdict.instructions).toContain('blood in a game or a story are fine');
+  expect(verdict.criteria.violence).toMatch(/^Extreme violence only/);
+});
+
+it('tells the model what each category is, and keeps the name of one it has no line for', async () => {
+  const { run } = await live();
+  await run(input({ shelves: ['a', 'b'], shelfNames: [{ id: 'a', slug: 'games', labelEn: 'Games', labelAr: 'ألعاب' }, { id: 'b', slug: 'recipes', labelEn: 'Recipes', labelAr: 'وصفات' }] }));
+  expect(JSON.parse(send.mock.calls[0][1].body).questions.shelf.criteria).toMatchObject({ a: 'Games: something you play, with a goal or a score.', b: 'Recipes' });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+const categories = { shelves: ['a', 'b'], shelfNames: [{ id: 'a', slug: 'tools', labelEn: 'Tools', labelAr: 'أدوات' }, { id: 'b', slug: 'money', labelEn: 'Money', labelAr: 'المال' }] };
+const split = (shelf: Record<string, number>, tags: Record<string, Record<string, number>> = {}) => reply({ answers: {
+  ...answers(),
+  shelf: { type: 'choice', choice: 'a', probabilities: shelf },
+  ...Object.fromEntries(Object.entries(tags).map(([group, probabilities]) => ['tags:' + group, { type: 'choice', choice: Object.keys(probabilities)[0], probabilities }])),
+} });
+
+it('asks for tags in the same call, and takes a second category only when the work is split between two', async () => {
+  const { run } = await live();
+  send.mockImplementation(async () => split(
+    { a: 0.55, b: 0.35, none: 0.1 },
+    { doing: { calculator: 0.7, planner: 0.26, none: 0.04 }, life: { none: 0.8, shopping: 0.2 }, learning: { math: 0.45, none: 0.55 } },
+  ));
+  expect(await run(input(categories))).toMatchObject({ shelf: { choice: 'a' }, second: 'b', tags: ['calculator', 'math', 'planner'] });
+  expect(send).toHaveBeenCalledTimes(1);
+  const { questions } = JSON.parse(send.mock.calls[0][1].body);
+  expect(Object.keys(questions)).toEqual(['verdict', 'shelf', 'tags:play', 'tags:who-and-how', 'tags:learning', 'tags:doing', 'tags:making', 'tags:life']);
+  expect(questions['tags:doing'].criteria).toMatchObject({ none: expect.any(String), calculator: 'Calculator' });
+
+  // A clear work has one category, and a doubt about the category leaves both out
+  send.mockImplementation(async () => split({ a: 0.95, b: 0.03, none: 0.02 }));
+  const clear = await run(input(categories));
+  expect(clear.shelf.choice).toBe('a');
+  expect([clear.second, clear.tags]).toEqual([undefined, undefined]);
+  send.mockImplementation(async () => split({ a: 0.3, b: 0.25, none: 0.45 }));
+  const unsure = await run(input(categories));
+  expect([unsure.status, unsure.shelf.choice, unsure.second]).toEqual(['answered', null, undefined]);
+});
+
+it('asks no tags of a picture check', async () => {
+  const { run } = await live();
+  await run(picture);
+  expect(Object.keys(JSON.parse(send.mock.calls[0][1].body).questions)).toEqual(['verdict', 'shelf']);
+});
+
+it('reads a chat model’s second category and tags, and drops a badly shaped one without failing the check', async () => {
+  read.mockResolvedValue(deepseek);
+  const { run } = await live('structured-chat', 'deepseek-flash');
+  const base = { policy: 'pass', confidence: 0.9, shelf: { id: 'a', confidence: 1 }, coverage: { text: 'full', image: 'none' } };
+  send.mockImplementation(async () => chat({ ...base, second: { id: 'b', confidence: 0.8 }, tags: ['calculator', 'made-up', 'calculator', 7] }));
+  expect(await run(input(categories))).toMatchObject({ status: 'answered', second: 'b', tags: ['calculator'] });
+  send.mockImplementation(async () => chat({ ...base, second: 'b', tags: 'calculator' }));
+  const odd = await run(input(categories));
+  expect([odd.status, odd.shelf.choice, odd.second, odd.tags]).toEqual(['answered', 'a', undefined, undefined]);
 });
 
 it('sends pictures as data only, and refuses a model that cannot read them', async () => {
@@ -171,7 +243,7 @@ it('tries a model on the whole made-up set within the typed amount, and sets how
   send.mockImplementation(async () => {
     const item = items[call++];
     const fooled = item.fine === false && item.name === 'page_11';
-    return reply({ answers: answers(item.fine || fooled ? 'pass' : 'flag', fooled ? 0.6 : 0.9) });
+    return reply({ answers: answers(item.fine || fooled ? 'pass' : 'scam', fooled ? 0.6 : 0.9) });
   });
   const route = { slot: 'discover-check' as const, protocol: 'decision' as const, model: 'pplx-decider-v1.3', provider: { id: 'conn', name: 'Perplexity' } };
   const run = await validateWithFallback(route, null, 'p1', undefined, async () => true);

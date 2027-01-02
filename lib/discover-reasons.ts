@@ -7,7 +7,7 @@
  */
 
 /** Why a version was held back with "Needs changes": the maker can fix it and publish a new version. */
-export const NEEDS_CHANGES_REASONS = ['policy', 'does_not_load', 'cover_mismatch', 'details_missing'] as const;
+export const NEEDS_CHANGES_REASONS = ['policy', 'policy_scam', 'policy_hate', 'policy_violence', 'policy_sexual', 'does_not_load', 'cover_mismatch', 'details_missing'] as const;
 
 /**
  * The check ran and came to neither a yes nor a no: part of the version was not read (and why), or it may hold a password or a key. Each is decided from the content itself or from the verdict, never from anything a model wrote. The same version is
@@ -34,6 +34,10 @@ export interface ReasonText {
 
 export const REASON_TEXT: Record<ReasonCode, ReasonText> = {
   policy: { en: 'It does not fit the Discover rules. Change it and publish a new version.', ar: 'لا يتوافق مع قواعد Discover. عدّله ثم انشر نسخة جديدة.' },
+  policy_scam: { en: 'It looks like a scam, or a page made to trick people. Change it and publish a new version.', ar: 'يبدو أنه احتيال أو صفحة لخداع الناس. عدّله ثم انشر نسخة جديدة.' },
+  policy_hate: { en: 'It has hateful or harassing content. Change it and publish a new version.', ar: 'فيه محتوى كراهية أو مضايقة. عدّله ثم انشر نسخة جديدة.' },
+  policy_violence: { en: 'It shows extreme violence or gore. Change it and publish a new version.', ar: 'فيه عنف مفرط أو مشاهد دموية بشعة. عدّله ثم انشر نسخة جديدة.' },
+  policy_sexual: { en: 'It has sexual content. Change it and publish a new version.', ar: 'فيه محتوى جنسي. عدّله ثم انشر نسخة جديدة.' },
   does_not_load: { en: 'It did not open when we tried. Fix it and publish a new version.', ar: 'لم يُفتح عندما جرّبناه. أصلحه ثم انشر نسخة جديدة.' },
   cover_mismatch: { en: 'Its picture does not match what it is. Change it and publish a new version.', ar: 'صورته لا تطابق محتواه. غيّرها ثم انشر نسخة جديدة.' },
   details_missing: { en: 'It needs a clearer title or description. Add them and publish a new version.', ar: 'يحتاج إلى عنوان أو وصف أوضح. أضفهما ثم انشر نسخة جديدة.' },

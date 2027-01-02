@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { prisma } from '@/lib/db';
 import { createBrick } from '@/lib/brick-create';
-import { acceptCheckResult, holdListing, listOnDiscover, setOnDiscover, type ItemRef } from '@/lib/discover';
+import { acceptCheckResult, discoverStatus, holdListing, listOnDiscover, setOnDiscover, type ItemRef } from '@/lib/discover';
 import { createShelf, retireShelf } from '@/lib/discover-shelves';
-import { discoverDetail, discoverPage } from '@/lib/discover-browse';
+import { discoverDetail, discoverPage, playerShelves } from '@/lib/discover-browse';
 import { discoverStarred, setDiscoverStar } from '@/lib/discover-stars';
 import { recordStar } from '@/lib/discover-measure';
 import { POST as shelves } from '@/app/api/discover/shelves/route';
@@ -111,11 +111,83 @@ run('Discover gallery and private stars', () => {
     const { id } = await artifact();
     const read = await (await shelves(request())).json();
     expect(read.shelves[0]).toMatchObject({ id: 'new', label: { en: 'New', ar: 'جديد' } });
-    expect(read.shelves).toContainEqual({ id: shelf, slug: 'arcade-' + token, label: { en: 'Arcade', ar: 'ألعاب' }, artifactsOnly: false });
+    expect(read.shelves).toContainEqual({ id: shelf, slug: 'arcade-' + token, label: { en: 'Arcade', ar: 'ألعاب' }, artifactsOnly: false, used: true, tags: [] });
     await retireShelf(shelf, null);
     expect((await (await shelves(request())).json()).shelves.map((s: { id: string }) => s.id)).not.toContain(shelf);
     expect((await discoverPage({ shelf }, null)).items).toEqual([]);
     expect((await discoverPage({ ...newShelf, search: token }, null)).items[0]).toMatchObject({ subjectId: id, shelfId: null });
+  });
+
+  it('lists a creation under both its categories, filters by one tag and shows only what is in use', async () => {
+    const { id, listingId } = await artifact();
+    const { shelves: seeded } = await playerShelves();
+    const of = (slug: string) => seeded.find((one) => one.slug === slug)!.id;
+    const [money, tools] = [of('money'), of('tools')];
+    await setOnDiscover({ kind: 'artifact', id }, { second: { shelfId: money }, tags: ['calculator', 'math'] }, sara.id);
+
+    for (const where of [shelf, money]) {
+      const items = (await discoverPage({ shelf: where, search: token }, null)).items;
+      expect(items).toContainEqual(expect.objectContaining({ listingId, shelfId: shelf, secondShelfId: money, tags: ['calculator', 'math'] }));
+    }
+    expect((await discoverPage({ shelf: tools, search: token }, null)).items.map((one) => one.listingId)).not.toContain(listingId);
+    expect((await discoverPage({ shelf: money, tag: 'math', search: token }, null)).items.map((one) => one.listingId)).toEqual([listingId]);
+    expect((await discoverPage({ shelf: money, tag: 'quiz', search: token }, null)).items).toEqual([]);
+    // A tag is searched by either of its names, as a category is
+    for (const name of ['Calculator', 'حاسبة']) {
+      expect((await discoverPage({ shelf: money, search: name }, null)).items.map((one) => one.listingId)).toContain(listingId);
+    }
+
+    const read = await playerShelves();
+    expect(read.shelves.find((one) => one.id === money)).toMatchObject({ used: true, tags: expect.arrayContaining(['calculator', 'math']) });
+    expect(read.shelves.find((one) => one.slug === 'science')).toMatchObject({ used: false, tags: [] });
+    expect(read.tags).toContainEqual({ slug: 'calculator', group: 'doing', label: { en: 'Calculator', ar: 'حاسبة' } });
+    expect((await detail(request({ listingId }))).status).toBe(200);
+    expect((await (await detail(request({ listingId }))).json()).item).toMatchObject({ secondShelfId: money, tags: ['calculator', 'math'] });
+
+    // What is not listed is not counted
+    await setOnDiscover({ kind: 'artifact', id }, { on: false }, sara.id);
+    expect((await playerShelves()).shelves.find((one) => one.id === money)!.tags).not.toContain('math');
+  });
+
+  it('keeps the maker’s second category and tags over the check’s, and swaps the two in one request', async () => {
+    const { id } = await artifact();
+    const ref = { kind: 'artifact' as const, id };
+    const { shelves: seeded } = await playerShelves();
+    const of = (slug: string) => seeded.find((one) => one.slug === slug)!.id;
+    const [money, tools] = [of('money'), of('tools')];
+    await prisma.discoverItem.update({ where: { artifactId: id }, data: { shelfAutoId: tools, makerShelfState: 'unanswered', makerShelfId: null, secondAutoId: money, autoTags: ['calculator'] } });
+
+    let status = await discoverStatus(ref);
+    expect(status.second).toEqual({ chosen: money, source: 'auto', maker: { state: 'unanswered', shelfId: null }, auto: money });
+    expect(status.tags).toEqual({ chosen: ['calculator'], source: 'auto' });
+
+    status = await setOnDiscover(ref, { shelf: { shelfId: money }, second: { shelfId: tools }, tags: [] }, sara.id);
+    expect(status.shelf.chosen).toBe(money);
+    expect(status.second).toMatchObject({ chosen: tools, source: 'maker' });
+    expect(status.tags).toEqual({ chosen: [], source: 'maker' });
+
+    await expect(setOnDiscover(ref, { second: { shelfId: money } }, sara.id)).rejects.toMatchObject({ code: 'same_category', status: 422 });
+    expect((await setOnDiscover(ref, { second: 'none' }, sara.id)).second).toMatchObject({ chosen: null, source: 'maker' });
+
+    status = await setOnDiscover(ref, { shelf: 'auto', second: 'auto', tags: 'auto' }, sara.id);
+    expect([status.shelf.chosen, status.second.chosen, status.tags.chosen]).toEqual([tools, money, ['calculator']]);
+  });
+
+  it('stores what a check saw beside the category, and clears it for the next version', async () => {
+    const { id, listingId } = await artifact();
+    const { shelves: seeded } = await playerShelves();
+    const of = (slug: string) => seeded.find((one) => one.slug === slug)!.id;
+    const ref = { kind: 'artifact' as const, id };
+    await prisma.discoverListing.update({ where: { id: listingId }, data: { state: 'checking', listedAt: null, checkQueuedAt: new Date() } });
+    const row = await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } });
+    await acceptCheckResult({ listingId, epoch: row.epoch, outcome: { kind: 'pass', shelfId: shelf, secondId: of('money'), tags: ['calculator', 'not-a-tag'] } });
+    const status = await discoverStatus(ref);
+    expect([status.shelf.auto, status.second.auto, status.tags.chosen]).toEqual([shelf, of('money'), ['calculator']]);
+
+    await prisma.artifact.update({ where: { id }, data: { publishedVersion: 2 } });
+    await setOnDiscover(ref, { on: true }, sara.id);
+    const next = await discoverStatus(ref);
+    expect([next.shelf.auto, next.second.auto, next.tags.chosen]).toEqual([null, null, []]);
   });
 
   it('returns only the approved card and open target, with no private account or running Brick ids', async () => {
@@ -131,6 +203,8 @@ run('Discover gallery and private stars', () => {
         version: 1,
         listedAt: expect.any(String),
         shelfId: shelf,
+        secondShelfId: null,
+        tags: [],
         title: 'Moon rocket ' + token,
         artifactKind: 'app',
         makerName: sara.name,
@@ -192,6 +266,10 @@ run('Discover gallery and private stars', () => {
     expect(await ids('Sara' + token)).toEqual([t.id]); // search never reaches a name that is not shown
     await nameSwitch(true);
     expect(await ids('falcon' + token)).toEqual([a.id, t.id].sort());
+    // A second category is found by its other names too
+    const { id: second } = await createShelf({ slug: 'second-' + token, labelEn: 'Second', labelAr: 'ثانية', aliases: ['otter' + token] }, null);
+    await setOnDiscover({ kind: 'artifact', id: a.id }, { second: { shelfId: second } }, sara.id);
+    expect(await ids('otter' + token)).toEqual([a.id]);
     expect(await ids('ألعاب')).toEqual([a.id, t.id].sort());
     for (const secret of ['PrivateDraft', 'PrivateSummary', 'PrivateBot', '%_']) expect(await ids(secret)).toEqual([]);
     const filtered = await (await page(request({ shelf, limit: 1, format: 'app' }))).json();

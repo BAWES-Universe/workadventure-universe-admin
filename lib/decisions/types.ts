@@ -48,7 +48,7 @@ export interface DecisionInput {
   policyVersion: string;
   /** The shelves a choice may name, by their stable ids. */
   shelves: string[];
-  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
+  shelfNames?: Array<{ id: string; slug?: string; labelEn: string; labelAr: string }>;
 }
 
 /** What a gate hands the engine for one version: the content, and everything the verdict rules need to know about it. */
@@ -61,10 +61,12 @@ export interface DecisionSubject {
   media: DecisionInput['media'];
   /** Why part of the version was not read, told to its maker when no verdict is reached. Never sent to a model. */
   unread?: Unread;
+  /** The page was too big to open, so it was never searched for a password or a key. */
+  unscanned?: boolean;
   /** What the version contains, so a format with images, audio or video is never approved on text alone. */
   contains: Modality[];
   shelves: string[];
-  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
+  shelfNames?: Array<{ id: string; slug?: string; labelEn: string; labelAr: string }>;
   /** The version is under a hold: no model answer can ever clear it. */
   held: boolean;
 }
@@ -85,6 +87,9 @@ export interface NormalizedResult {
   policy: PolicyAnswer;
   /** The shelf the route chose, only when it is a known shelf and it said how sure it was; otherwise null (unknown). */
   shelf: { choice: string | null; confidence: number | null };
+  /** A second category and the tags, when the check saw some. Absent means none. */
+  second?: string;
+  tags?: string[];
   coverage: Partial<Record<Modality, Coverage>>;
   /** 0 (sure) to 1 (unsure) as the route reported it; null = unknown. A self-reported number, never a calibrated probability. */
   uncertainty: number | null;
@@ -242,6 +247,8 @@ export interface Verdict {
   severity: 'flag' | 'severe' | null;
   /** The shelf to suggest, only for an eligible verdict. */
   shelf: string | null;
+  second?: string;
+  tags?: string[];
   /** The route should be tried again later (a failure, never an unsure or a rejection). */
   retry: boolean;
 }

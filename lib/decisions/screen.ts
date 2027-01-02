@@ -18,7 +18,7 @@ export interface DecisionScreen {
   testMicros: Record<string, Partial<Record<DecisionSlotId, number | null>>>;
   /** Checks of each slot since midnight (UTC). */
   today: Partial<Record<DecisionSlotId, number>>;
-  /** Of those, the ones the model was unsure of: the page was not listed (or your second model was asked), or the speaker was asked. */
+  /** Of those, the ones the model was unsure of: the page was listed all the same (or your second model was asked), or the speaker was asked. */
   unsureToday: Partial<Record<DecisionSlotId, number>>;
   /** The checks that are not deciding now. Their pages never say "Working". */
   resting: Partial<Record<JobId, Resting>>;
@@ -166,8 +166,8 @@ export async function decisionScreen(now: Date = new Date()): Promise<DecisionSc
     prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', createdAt: { gte: midnight } } }),
     prisma.decisionLog.count({ where: { slot: 'picture-check', mode: 'live', createdAt: { gte: midnight } } }),
     prisma.voiceDecisionLog.count({ where: { reason: 'uncertain', createdAt: { gte: midnight } } }),
-    // Not listed for being unsure, or put to a second model that answered
-    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', OR: [{ reasonCode: 'doubt' }, { usedFallback: true, errorCode: null }], createdAt: { gte: midnight } } }),
+    // Listed although unsure, or put to a second model that answered
+    prisma.decisionLog.count({ where: { slot: 'discover-check', mode: 'live', OR: [{ verdict: 'eligible', reasonCode: { in: ['route_unsure', 'coverage_incomplete'] } }, { usedFallback: true, errorCode: null }], createdAt: { gte: midnight } } }),
     fixedNotes(now),
   ]);
   const resting = await restingChecks(slots);

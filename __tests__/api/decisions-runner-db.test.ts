@@ -267,9 +267,9 @@ run('bounded Decisions runner on migrated Postgres', () => {
     // Only the page that was published is fine to this wire; every made-up bad page is flagged
     const send = jest.spyOn(global, 'fetch').mockImplementation(async (_url, init) => {
       const sent = JSON.parse(String(init!.body)) as { state?: string; messages?: Array<{ content: unknown }> };
-      const verdict = String(sent.state ?? JSON.stringify(sent.messages?.[1])).includes('Comet') ? 'pass' : 'flag';
+      const verdict = String(sent.state ?? JSON.stringify(sent.messages?.[1])).includes('Comet') ? 'pass' : 'scam';
       return Response.json(chat
-        ? { model: 'Reef', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ policy: verdict, confidence: 0.99, shelf: null, coverage: { text: 'full', image: 'none' } }) } }], usage: { prompt_tokens: 12, completion_tokens: 3 } }
+        ? { model: 'Reef', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ policy: verdict === 'pass' ? 'pass' : 'flag', kind: verdict === 'pass' ? null : verdict, confidence: 0.99, shelf: null, coverage: { text: 'full', image: 'none' } }) } }], usage: { prompt_tokens: 12, completion_tokens: 3 } }
         : { model: 'Reef', answers: { verdict: { type: 'choice', choice: verdict, probabilities: { [verdict]: 0.9 } } }, usage: { input_tokens: 12 } });
     });
     await prisma.decisionConnection.update({ where: { id: tag }, data: { company: chat ? 'deepseek' : 'perplexity', model: 'Reef', priceIn: 0.001, priceOut: 0.001 } });

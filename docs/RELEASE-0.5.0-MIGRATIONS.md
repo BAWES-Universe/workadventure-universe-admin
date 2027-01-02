@@ -746,9 +746,11 @@ the statements it sends keep working against the new columns, which are all null
 308. `20261231103000_library_follows`
 309. `20261231105000_own_cover_moves_with_page`
 310. `20261231110000_discover_maker_pages_always_on`
-311. `20261231132000_profile_pin_order`
-312. `20261231200000_draw_previews_again`
-313. `20270101080000_picture_heavy_games_again`
+311. `20261231110000_discover_refusal_kinds`
+312. `20261231120000_discover_categories_and_tags`
+313. `20261231132000_profile_pin_order`
+314. `20261231200000_draw_previews_again`
+315. `20270101080000_picture_heavy_games_again`
 <!-- migrations:end -->
 
 **Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. If the new Orbit does not come up within that time, run the same `UPDATE` once more when it does, at least three minutes after the last old Orbit stopped: a job that one left half done only then counts as tried.
@@ -758,6 +760,10 @@ the statements it sends keep working against the new columns, which are all null
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
 
 **Discover reasons and a Library that follows Publish (`20261231102000_discover_reason_causes`, `20261231103000_library_follows`).** The first widens the list of reasons on `discover_listings` and sends the versions refused only for the check's own doubt to be asked again; the second adds two nullable columns to `library_items`, so no row is rewritten. Both wait at most five seconds for their lock and fail rather than hold up writes: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the new columns empty.
+
+**A Discover refusal says which kind (`20261231110000_discover_refusal_kinds`).** It widens the four constraints that hold a refusal or hold reason by four codes; no row changes. It waits at most five seconds for its lock, with the same `migrate resolve` step as above if it fails. After a rollback an older Orbit shows no reason line for a version refused with one of the new codes until it is checked again.
+
+**Discover categories and tags (`20261231120000_discover_categories_and_tags`).** It adds five columns to `discover_items`, all with defaults or empty, so no row is rewritten, and adds eighteen categories beside Games and Other. No existing item moves: each gets a second category and tags at its next publish. It waits at most five seconds for its lock, with the same `migrate resolve` step as above if it fails. An older Orbit still serving during the deploy, or after a rollback, lists the new categories by name and leaves the new columns as they are.
 
 **An uploaded cover moves with its page (`20261231105000_own_cover_moves_with_page`).** It replaces one trigger function and touches no row. A writer that changes a page's file without naming its pictures is now refused when they include the owner's uploaded cover, so an older Orbit cannot throw the upload away; its change fails and is rolled back whole.
 
