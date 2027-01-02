@@ -280,7 +280,7 @@ describe('Your Woka on the profile card', () => {
     ['nothing of a draft from before drafts said what they were typed over', {}, null],
   ])('restores %s', async (_, draft: { base?: string }, restored) => {
     const kept = { name: 'Rana', bio: 'Typed words', links: [], address: '' };
-    window.sessionStorage.setItem('orbit.draft.visit-card', JSON.stringify(draft.base ? { ...kept, base: { ...kept, bio: draft.base } } : kept));
+    window.sessionStorage.setItem('orbit.draft.visit-card-v2', JSON.stringify(draft.base ? { ...kept, base: { ...kept, bio: draft.base } } : kept));
     fetchMock.mockImplementation(() => json({ name: 'Rana', bio: 'Old bio', links: [] }));
     render(<ProfileCard user={me} />);
     if (restored) expect(await screen.findByDisplayValue(restored)).toBeTruthy();
@@ -288,5 +288,18 @@ describe('Your Woka on the profile card', () => {
       expect(await screen.findByText('Old bio')).toBeTruthy();
       expect(screen.queryByDisplayValue('Typed words')).toBeNull();
     }
+  });
+
+  // The card of the Orbit before reads `visit-card` and puts the whole draft back
+  it('keeps nothing where the older card would read it', async () => {
+    const older = { name: 'Rana', bio: 'Old bio', links: [{ label: 'Old link', url: 'https://example.invalid/old' }] };
+    window.sessionStorage.setItem('orbit.draft.visit-card', JSON.stringify(older));
+    fetchMock.mockImplementation(() => json({ name: 'Rana', bio: 'Old bio', links: [], address: 'rana' }));
+    render(<ProfileCard user={me} />);
+    fireEvent.click(await screen.findByRole('button', { name: /edit profile/i }));
+    expect(window.sessionStorage.getItem('orbit.draft.visit-card')).toBeNull();
+    fireEvent.change(screen.getByDisplayValue('rana'), { target: { value: 'wanted-new' } });
+    await waitFor(() => expect(window.sessionStorage.getItem('orbit.draft.visit-card-v2')).toContain('wanted-new'));
+    expect(window.sessionStorage.getItem('orbit.draft.visit-card')).toBeNull();
   });
 });

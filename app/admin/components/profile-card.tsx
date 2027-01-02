@@ -8,6 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { authenticatedFetch } from '@/lib/client-auth';
 import { DraftNotice } from './draft-notice';
 import { useDraft } from '../hooks/use-draft';
+import { clearDraft } from '@/lib/drafts';
 import { announceProfileName, gameMaxNameLength, openLinkInGame, useLinksOpeningInGame } from './orbit-bridge';
 import { useMyWoka } from '../admin-bootstrap-context';
 import { englishProfileWords, useProfileWords, type ProfileWords } from './profile-words';
@@ -31,6 +32,11 @@ interface Profile {
 const EMPTY: Profile = { name: '', bio: '', links: [], address: '' };
 /** The server's limit; inside the game, the game's own (usually shorter) limit applies. */
 const MAX_NAME_LENGTH = 64;
+
+// Where this tab keeps what was typed and not saved. The card before this one would put the whole of such a draft back,
+// so that going back to that Orbit cannot undo a later save, this one writes under its own key and removes the other
+const DRAFT_KEY = 'visit-card-v2';
+const OLD_DRAFT_KEY = 'visit-card';
 
 /** The shape of a page address; the server also keeps some words for itself. */
 const ADDRESS = /^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/;
@@ -167,7 +173,7 @@ export function ProfileCard({
   const draftValue = useMemo<Draft>(() => ({ ...form, base: saved }), [form, saved]);
   const unchanged = useMemo<Draft>(() => ({ ...saved, base: saved }), [saved]);
   const { discard, restored, revert } = useDraft<Draft>(
-    'visit-card',
+    DRAFT_KEY,
     draftValue,
     (value) => {
       const typed = { ...value };
@@ -182,6 +188,8 @@ export function ProfileCard({
       return draft?.base ? { ...rebase(draft, draft.base, saved), base: saved } : null;
     },
   );
+  // Nothing of an older card's draft is restored here: it does not say what it was typed over
+  useEffect(() => clearDraft(OLD_DRAFT_KEY), []);
   // A save was refused because the profile changed since this form loaded it
   const [stale, setStale] = useState(false);
   const [reloading, setReloading] = useState(false);
