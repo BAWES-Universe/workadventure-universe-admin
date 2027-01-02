@@ -42,12 +42,16 @@ export async function claimDiscoverNotice(now: Date = new Date()): Promise<Disco
       JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover" AND i."universe_hold" IS NULL
       JOIN "artifacts" a ON a."id" = i."artifact_id" AND a."published_version" = l."version_number"
         AND a."open_scope" IN ('link', 'public') AND (a."expires_at" IS NULL OR a."expires_at" > ${now})
+        -- The answer is about this publication and its title (an older Orbit can change either before Discover catches up)
+        AND l."shown_title" = COALESCE(a."published_title", a."title")
+        AND l."gate_gen" = COALESCE((SELECT g."gen" FROM "discover_gates" g WHERE g."kind" = 'artifact' AND g."subject_id" = a."id"), 0)
       JOIN "users" u ON u."id" = a."owner_id" AND u."matrix_chat_id" IS NOT NULL
       JOIN "bots" b ON b."id" = a."maker_bot_id" AND b."deleted_at" IS NULL AND b."gone_at" IS NULL
       WHERE e."kind" = 'notice'
         AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
-        -- A person already looked at it and kept it off: the maker has their answer
-        AND NOT EXISTS (SELECT 1 FROM "discover_events" r WHERE r."item_id" = l."item_id" AND r."listing_id" = l."id" AND r."kind" = 'review')
+        -- A person already looked at this finding and kept it off: the maker has their answer (as lib/discover keptOff)
+        AND NOT EXISTS (SELECT 1 FROM "discover_events" r WHERE r."item_id" = l."item_id" AND r."listing_id" = l."id" AND r."kind" = 'review'
+          AND r."data"->>'reason' = l."reason_code")
         -- The maker already asked a person about this answer (same words as lib/discover refusalForms)
         AND NOT EXISTS (SELECT 1 FROM "discover_cases" c WHERE c."item_id" = l."item_id" AND c."closed_at" IS NULL
           AND c."review_at" IS NOT NULL AND c."held_rev" IN ('check:' || l."id" || ':' || l."epoch" || ':' || l."reason_code", 'check:' || l."id" || ':' || l."epoch"))

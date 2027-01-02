@@ -105,6 +105,25 @@ db('the Brick message about a page a check said no to', () => {
     expect(await mine(new Date(Date.now() + 200 * NOTICE_LEASE_MS))).toEqual([]);
   });
 
+  it('says nothing about a title or a publication that has moved on before Discover caught up', async () => {
+    const renamed = await page(scam);
+    // As an older Orbit does it: the artifact changes and nothing tells Discover
+    await prisma.artifact.update({ where: { id: renamed.artifactId }, data: { publishedTitle: 'Harbor Two' } });
+    const ended = await page(scam);
+    await prisma.discoverListing.update({ where: { id: ended.listingId }, data: { gateGen: { increment: 1 } } });
+    expect(await mine(new Date(Date.now() + 300 * NOTICE_LEASE_MS))).toEqual([]);
+  });
+
+  it('is quiet about a finding a person kept off, and not about another finding on the same page', async () => {
+    const kept = await page(scam);
+    const { versionNumber } = await prisma.discoverListing.findUniqueOrThrow({ where: { id: kept.listingId } });
+    await prisma.discoverEvent.create({ data: { itemId: kept.itemId, listingId: kept.listingId, kind: 'review', data: { version: versionNumber, reason: 'policy_scam' } } });
+    const later = new Date(Date.now() + 400 * NOTICE_LEASE_MS);
+    expect(await mine(later)).toEqual([]);
+    await prisma.discoverListing.update({ where: { id: kept.listingId }, data: { reasonCode: 'policy_hate', heldReason: 'policy_hate' } });
+    expect((await mine(later)).map((notice) => [notice.artifactId, notice.reason])).toEqual([[kept.artifactId, 'policy_hate']]);
+  });
+
   it('offers a new one before one that was offered and could not be said', async () => {
     const stuck = await page(scam);
     expect((await mine()).map((notice) => notice.artifactId)).toEqual([stuck.artifactId]);
