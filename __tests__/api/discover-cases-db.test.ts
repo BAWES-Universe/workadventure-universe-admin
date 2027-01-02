@@ -597,6 +597,30 @@ db('Pages on Discover private cases', () => {
     expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'open' } });
   });
 
+  it('keeps an appeal that was asked before the finding was part of what a case stores, and answers it either way', async () => {
+    const waiting = async () => {
+      const made = await page(true);
+      expect((await review(game({ itemId: made.itemId }, sara))).status).toBe(200);
+      const { number, heldRev } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: made.itemId } });
+      // As it was written until now: the listing and the question, not the finding
+      await prisma.discoverCase.update({ where: { number }, data: { heldRev: heldRev!.split(':', 3).join(':') } });
+      // Brought in line again, which closes a request whose answer has gone
+      await setOnDiscover(made.ref, { on: true }, sara.id);
+      expect(await discoverStatus(made.ref)).toMatchObject({ review: { state: 'asked' } });
+      // A second tap is the same request
+      expect((await review(game({ itemId: made.itemId }, sara))).status).toBe(200);
+      expect(await prisma.discoverCase.count({ where: { itemId: made.itemId } })).toBe(1);
+      expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toMatchObject({ refused: 'policy' });
+      return { ...made, number };
+    };
+    const yes = await waiting();
+    expect((await change(yes.number, 'release')).status).toBe(200);
+    expect(await discoverStatus(yes.ref)).toMatchObject({ state: 'on_discover' });
+    const no = await waiting();
+    expect((await change(no.number, 'close')).status).toBe(200);
+    expect(await discoverStatus(no.ref)).toMatchObject({ review: { state: 'kept_off' } });
+  });
+
   it('remembers a person kept it off: the maker is told, and that finding on that version is not asked about again', async () => {
     const { itemId, listingId, ref } = await page(true);
     expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'open' } });

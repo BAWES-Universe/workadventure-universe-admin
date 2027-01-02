@@ -505,7 +505,7 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsCh
 async function closeSupersededReviews(tx: Db, itemId: string, now: Date): Promise<void> {
   const open = await tx.discoverCase.findMany({ where: { itemId, closedAt: null, heldRev: { startsWith: 'check:' } }, select: { number: true, heldRev: true } });
   if (!open.length) return;
-  const refused = (await tx.discoverListing.findMany({ where: { itemId } })).filter(isRefused).map(refusalRevision);
+  const refused = (await tx.discoverListing.findMany({ where: { itemId } })).filter(isRefused).flatMap((listing) => refusalForms(refusalRevision(listing)));
   const over = open.filter((found) => !refused.includes(found.heldRev as string)).map((found) => found.number);
   if (over.length) await tx.discoverCase.updateMany({ where: { number: { in: over }, closedAt: null }, data: { closedAt: now, nextAlertAt: null } });
 }
@@ -1268,7 +1268,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
-    if (!listing || !isRefused(listing) || refusalRevision(listing) !== revision) return false;
+    if (!listing || !isRefused(listing) || !refusalForms(refusalRevision(listing)).includes(revision)) return false;
     const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
       SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
       LEFT JOIN artifacts a ON a.id = i.artifact_id
@@ -1406,6 +1406,11 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
  */
 export const refusalRevision = (listing: { id: string; epoch: number; reasonCode: string | null }): string => `check:${listing.id}:${listing.epoch}:${listing.reasonCode ?? ''}`;
 export const isRefusalRevision = (revision: string | null): revision is string => !!revision?.startsWith('check:');
+/**
+ * How a case about this "no" may be written: as now, or as one still open was written before the finding was part of it (check:listing:question).
+ * Without the second, an appeal that was waiting at the release would close unanswered.
+ */
+export const refusalForms = (revision: string): string[] => (isRefusalRevision(revision) ? [revision, revision.split(':', 3).join(':')] : [revision]);
 
 type Answered = Pick<DiscoverListing, 'state' | 'reasonCode' | 'heldReason'>;
 
@@ -1436,7 +1441,7 @@ async function reviewOf(listing: DiscoverListing): Promise<ReviewState> {
   const kept = await keptOff(prisma, listing);
   if (kept) return { state: 'kept_off', at: kept.toISOString() };
   const asked = await prisma.discoverCase.findFirst({
-    where: { itemId: listing.itemId, closedAt: null, reviewAt: { not: null }, heldRev: refusalRevision(listing) },
+    where: { itemId: listing.itemId, closedAt: null, reviewAt: { not: null }, heldRev: { in: refusalForms(refusalRevision(listing)) } },
     select: { reviewAt: true },
   });
   return asked?.reviewAt ? { state: 'asked', at: asked.reviewAt.toISOString() } : { state: 'open' };
@@ -1452,7 +1457,7 @@ export async function keepRefused(listingId: string, revision: string, adminId: 
     if (found) {
       await lockSubject(tx, refOf(found.item));
       const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
-      if (listing && isRefused(listing) && refusalRevision(listing) === revision) {
+      if (listing && isRefused(listing) && refusalForms(refusalRevision(listing)).includes(revision)) {
         await tx.discoverEvent.create({ data: { itemId: listing.itemId, listingId, kind: 'review', actorId: adminId, data: { version: listing.versionNumber, reason: listing.reasonCode } } });
       }
     }
