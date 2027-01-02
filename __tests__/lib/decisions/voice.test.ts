@@ -25,7 +25,7 @@ function setup(askVoice: AskVoice = probes, allow = true) {
   store.addProvider('server', 'Synthetic');
   const engine = { repinAfterChange: jest.fn() };
   // A paid call is counted before it is sent (lib/voice-spend.ts); here it is a stand-in that says yes or no
-  const settle = jest.fn(async (_actual: number | null) => {});
+  const settle = jest.fn(async (_actual: number | null, _unsent?: boolean) => {});
   const spend = jest.fn<Promise<typeof settle | SpendStop | null>, [unknown]>().mockResolvedValue(allow ? settle : null);
   const config = createConfigService({ store, engine, askVoice, samples: PROBE_SAMPLES });
   const log = jest.fn<Promise<void>, [unknown]>().mockResolvedValue(undefined);
@@ -86,13 +86,19 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
       expect(sent).not.toHaveBeenCalled();
     });
 
-    it('asks the speaker when the model\'s own test result cannot be read', async () => {
-      const { promote, decide, store } = setup();
+    it('costs nothing when the route cannot be read again after the call was booked', async () => {
+      const { promote, decide, spend, store } = setup();
       await promote();
-      jest.spyOn(store, 'lastSelfTest').mockRejectedValueOnce(new Error('database down'));
-      const ask = jest.fn<ReturnType<AskVoice>, Parameters<AskVoice>>(async () => .95);
+      const settle = jest.fn(async (_actual: number | null, _unsent?: boolean) => {});
+      spend.mockImplementation(async () => {
+        jest.spyOn(store, 'getSlot').mockRejectedValue(new Error('database down'));
+        return settle;
+      });
+      const sent = jest.fn();
+      const ask: AskVoice = async (_r, _i, _s, beforeSend) => ((await beforeSend(5)) ?? (sent(), .95));
       expect(await decide(ask)).toMatchObject({ outcome: 'review', reason: 'unavailable' });
-      expect(ask).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+      expect(settle.mock.calls).toEqual([[0, true]]);
     });
 
     it('settles each sent call to what the company charged', async () => {
@@ -317,6 +323,22 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
 
 describe('fake transport only', () => {
   const allowSend = async () => null;
+
+  it('settles a booked call at zero, once, when the setting changes before it can be sent', async () => {
+    const { promote, config, decide, spend } = setup();
+    await promote();
+    const settle = jest.fn(async (_actual: number | null, _unsent?: boolean) => {});
+    spend.mockImplementation(async () => {
+      await promote('pplx-decider-flash-v1.3');
+      await config.rollback(slot, null, 'admin');
+      return settle;
+    });
+    const request = jest.fn(async () => new Response(null, { status: 503 }));
+    const result = await decide(createVoiceAdapter(connected, request));
+    expect(result).toEqual({ outcome: 'review', reason: 'route_changed', score: null, addressed: null });
+    expect(request).not.toHaveBeenCalled();
+    expect(settle.mock.calls).toEqual([[0, true]]);
+  });
 
   it.each([1, 2])('stops before POST if Live changes during credential lookup on attempt %i', async (attempt) => {
     const { promote, config, decide, log } = setup();

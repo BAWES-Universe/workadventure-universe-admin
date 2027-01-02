@@ -1,3 +1,5 @@
+import type { Unread } from '@/lib/discover-reasons';
+
 /**
  * Universe AI "Decisions": the shared route lifecycle. Voice has its own synchronous shape in voice.ts.
  * The asynchronous jobs are for the Discover and Picture checks
@@ -57,6 +59,8 @@ export interface DecisionSubject {
   text: string;
   textTruncated: boolean;
   media: DecisionInput['media'];
+  /** Why part of the version was not read, told to its maker when no verdict is reached. Never sent to a model. */
+  unread?: Unread;
   /** What the version contains, so a format with images, audio or video is never approved on text alone. */
   contains: Modality[];
   shelves: string[];

@@ -17,7 +17,7 @@ import {
   type CantVerifyReason,
   type NeedsChangesReason,
   type OffReason,
-  type ReasonCode,
+  type ReasonCode, isUndecidedReason,
 } from '@/lib/discover-reasons';
 
 /**
@@ -52,7 +52,7 @@ export type ItemRef = { kind: 'artifact'; id: string } | { kind: 'brick_template
 export const LISTING_STATES = ['checking', 'on_discover', 'needs_changes', 'cant_verify', 'off'] as const;
 export type ListingState = (typeof LISTING_STATES)[number];
 
-const SCOPES_OPEN_BY_LINK = ['link', 'public'];
+export const SCOPES_OPEN_BY_LINK = ['link', 'public'];
 
 const itemWhere = (ref: ItemRef): Prisma.DiscoverItemWhereUniqueInput => (ref.kind === 'artifact' ? { artifactId: ref.id } : { brickTemplateId: ref.id });
 
@@ -487,7 +487,7 @@ export function recheckDelayMs(epoch: number): number {
  *      · otherwise (checking, on Discover, needs changes, cannot be verified) it is left as it is.
  *  - A listing entering Checking clears the automatic shelf (it is worked out again); the maker's and Universe's choices stay.
  */
-export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: Date; actorId?: string | null } = {}): Promise<void> {
+export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null } = {}): Promise<void> {
   const actorId = options.actorId ?? null;
   await lockSubject(tx, ref);
   // The moment is taken when this step has the lock, not before waiting for it: every time it writes (a check asked for, an approval) is then
@@ -509,12 +509,18 @@ export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { now?: D
     await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'off', reasonCode: leaving, checkQueuedAt: null, askedGen: null, listedAt: null } });
     await logListing(tx, item, listing, listing.state, 'off', leaving, actorId);
   }
+  // The answer about the old line is no answer about this one, also while nothing of this version is on Discover: turning it on asks again
+  if (options.wordsChanged !== undefined && options.wordsChanged !== desired) {
+    await tx.discoverListing.updateMany({ where: { itemId: item.id, versionNumber: options.wordsChanged, heldReason: { not: null } }, data: { heldReason: null } });
+  }
   if (desired === null) return;
   const found = item.listings.find((listing) => listing.versionNumber === desired);
   // A listing whose counter differs from the subject's went through an end of its publication that nothing here saw (an older Orbit, see readGate):
   // it is treated as an Off listing (held back, or asked again with a new epoch) and carries this counter from now on
   const interrupted = !!found && found.state !== 'off' && found.gateGen !== gate;
-  const current = found && interrupted ? { ...found, state: 'off' } : found;
+  // An edited public line follows exactly the same path as a changed published title.
+  const previous = found && options.wordsChanged === desired ? { ...found, shownTitle: '' } : found;
+  const current = previous && interrupted ? { ...previous, state: 'off' } : previous;
   let started: DiscoverListing | null = null;
   const reaching = ownHold ? null : await reachingHolds(tx, ref);
   // What this step asks is stamped with the clock it read, or with a release it can see that is newer (it committed between the two reads)
@@ -803,6 +809,8 @@ export interface DiscoverStatus {
   held?: true;
   /** The Discover item (null until the setting or the shelf was first set): what an admin lock names. */
   itemId: string | null;
+  /** When the listed version went on Discover. */
+  listedAt?: string;
   /** The maker's setting. */
   on: boolean;
   /**
@@ -902,7 +910,9 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
   // An approval or a question asked before a hold that reached this item was released (the release is in this snapshot, its fan-out to this item has not run yet) is not the one the queue will answer: it is asked again
   // by the next step, and until then it is not listed (a question asked after the release says "Checking" as before)
   if (releasedAfter(listing, released) !== null) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
-  return { itemId: item.id, on: true, state: listing.state as ListingState, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
+  // "On Discover since": told only while it is listed
+  const since = listing.state === 'on_discover' && listing.listedAt ? { listedAt: listing.listedAt.toISOString() } : {};
+  return { itemId: item.id, on: true, state: listing.state as ListingState, ...since, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
 }
 
 // ---- The check engine's side --------------------------------------------------------------------------------------
@@ -1094,7 +1104,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
     if (!listing || listing.epoch !== input.epoch) return stale;
     const replacement = handover?.replace;
     if (replacement) {
-      if (listing.state !== 'on_discover' && !(listing.state === 'needs_changes' && listing.heldReason)) return stale;
+      const answered = listing.state === 'on_discover' || (listing.state === 'needs_changes' && !!listing.heldReason)
+        || (listing.state === 'cant_verify' && isUndecidedReason(listing.reasonCode));
+      if (!answered) return stale;
       const prior = await tx.decisionReceipt.findUnique({ where: { jobId: replacement.jobId } });
       if (!prior?.applied || prior.subjectRef !== 'l:' + listing.id || prior.fingerprint !== replacement.fingerprint || prior.claim >= replacement.claim) return stale;
     } else if (listing.state !== 'checking' || !listing.checkQueuedAt || listing.checkQueuedAt > now) return stale;
@@ -1134,7 +1146,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
         assertShelfFits(asked, ref.kind);
         if (asked.retiredAt) autoShelf = null;
       }
-      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt: now } });
+      // A later answer that keeps it listed (another shelf, say) keeps the time it went on Discover
+      const listedAt = listing.state === 'on_discover' ? listing.listedAt ?? now : now;
+      await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt } });
       if (outcome.shelfId !== undefined) {
         const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);
@@ -1193,7 +1207,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
  * is too large (asking again would end the same way; a smaller version is a new version); a listing that needs changes waits for a new
  * version, as the maker is told. The wait grows each time (recheckDelayMs).
  */
-export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: 'check_unavailable' | 'coverage_missing' }): Promise<boolean> {
+export async function recheckListing(listingId: string, askedNow?: Date, expected?: { epoch: number; reason: CantVerifyReason }): Promise<boolean> {
   const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return false;
   const ref = refOf(found.item);
@@ -1593,6 +1607,7 @@ export function discoverListingSql(now: Date): Prisma.Sql {
     FROM "discover_listings" l
     JOIN "discover_items" i ON i."id" = l."item_id" AND i."on_discover"
     LEFT JOIN "artifacts" a ON a."id" = i."artifact_id"
+    LEFT JOIN "artifact_versions" pv ON pv.artifact_id=a.id AND pv.number=l.version_number
     LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
     LEFT JOIN "bots" b ON b."id" = t."bot_id"
     LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL

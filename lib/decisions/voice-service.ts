@@ -7,8 +7,8 @@ export function usableVoiceRevision(revision: RevisionRecord) {
   return revision.slot === 'voice-check' && !revision.fallback && VOICE_CALIBRATION.safeParse(revision.calibration).success;
 }
 
-/** Told what a sent call cost. */
-export type Settle = (actualMicros: number | null) => Promise<void>;
+/** Told what a sent call cost; `unsent` says the booked call never left. */
+export type Settle = (actualMicros: number | null, unsent?: boolean) => Promise<void>;
 /** Why a call was not booked, so that it is not sent. */
 export type SpendStop = Extract<VoiceCause, 'model_stopped' | 'minute_limit' | 'books_busy'>;
 /** The call's settle, or why it is held back (null: held back, with no cause to name). */
@@ -59,9 +59,20 @@ async function run({ ask, revision, input, started, caller, current, spend, why 
       why(typeof reserved === 'string' ? reserved : 'limit');
       return 'limit' as const;
     }
-    // Reserving took time: a model removed or replaced meanwhile is not sent the words. The reservation stays counted
-    if (current && !(await current())) return 'route_changed' as const;
-    return expired() ? 'timeout' as const : null;
+    // Reserving took time: a model removed or replaced meanwhile is not sent the words, and nothing sent costs nothing
+    if (current) {
+      const same = await current().catch((error: unknown) => { throw nothingSent(error); });
+      if (!same) return nothingSent('route_changed');
+    }
+    return expired() ? nothingSent('timeout') : null;
+  }
+
+  // The reservation was made and the call never leaves: it is settled once, at zero. An unknown outcome of a sent call
+  // is left counted at its most
+  function nothingSent<T>(stop: T): T {
+    void settle?.(0, true);
+    settle = null;
+    return stop;
   }
 
   async function decide(): Promise<VoiceResult> {
@@ -98,7 +109,7 @@ async function run({ ask, revision, input, started, caller, current, spend, why 
 type LogRow = Pick<VoiceResult, 'outcome' | 'score'> & { reason: VoiceResult['reason'] | VoiceCause | 'limit'; revisionId: string | null; latencyMs: number };
 
 export function createVoiceService(deps: {
-  store: Pick<DecisionStore, 'getSlot' | 'getRevision' | 'lastSelfTest'>;
+  store: Pick<DecisionStore, 'getSlot' | 'getRevision'>;
   ask: AskVoice;
   log: (row: LogRow) => Promise<unknown>;
   /** Reserves and records one paid call before it is sent; null stops it. Absent: no call is ever sent (nothing is assumed). */
@@ -114,11 +125,6 @@ export function createVoiceService(deps: {
       const revision = await deps.store.getRevision(revisionId);
       if (!revision || revision.slot !== 'voice-check' || revision.state !== 'live') return review('route_changed');
       if (!revision.validation?.passed) return review('unavailable');
-      // It got its made-up test lines wrong since: the speaker is asked until it passes again, and nothing is sent to it
-      if ((await deps.store.lastSelfTest('voice-check', revision.id))?.passed === false) {
-        cause = 'model_stopped';
-        return review('unavailable');
-      }
       return run({
         revision, input, started, caller, ask: deps.ask,
         spend: async (maximumMicros) => (deps.spend ? deps.spend({ revisionId, source: 'live', maximumMicros }) : null),

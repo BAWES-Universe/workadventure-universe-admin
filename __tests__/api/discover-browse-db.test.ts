@@ -145,7 +145,7 @@ run('Discover gallery and private stars', () => {
     expect((await detail(request({ listingId, ...art(id) }))).status).toBe(400);
   });
 
-  it('uses the opted-in maker and only the viewer’s collections as soon as those tables exist', async () => {
+  it('uses the maker page’s own name and only the viewer’s collections as soon as those tables exist', async () => {
     const a = await artifact();
     // Keep O1 independently deployable. These transaction-local O2 projections shadow
     // any live relations for this connection only, then disappear at commit.
@@ -163,7 +163,7 @@ run('Discover gallery and private stars', () => {
       await tx.$executeRaw`UPDATE discover_makers SET enabled = false`;
       const guestView = await discoverDetail(a.listingId, null, tx);
       expect(guestView.collections).toEqual([]);
-      expect(guestView.item).toMatchObject({ makerName: sara.name, makerHandle: null });
+      expect(guestView.item).toMatchObject({ makerName: sara.name, makerHandle: 'lina' });
     });
   });
 
@@ -338,7 +338,7 @@ run('Discover gallery and private stars', () => {
     await prisma.user.delete({ where: { id: omar.id } });
     expect(await prisma.artifactStar.findMany({ where: { artifactId: id } })).toEqual([expect.objectContaining({ userId: sara.id })]);
   });
-  it('names and searches a maker by their maker page name while it is on, else by the name they go by', async () => {
+  it('names and searches a maker by the name written for their page, else by the name they go by', async () => {
     const a = await artifact();
     const t = await template();
     await setDiscoverStar(art(a.id), omar.id, true);
@@ -364,8 +364,8 @@ run('Discover gallery and private stars', () => {
       for (const card of await shown()) expect(card).toMatchObject({ makerName: 'Lina' + token, makerHandle: 'lina' + token });
       expect(await ids('Lina' + token)).toEqual([a.id, t.id].sort());
       expect(await ids('Sara' + token)).toEqual([]);
-      await prisma.$executeRaw`UPDATE discover_makers SET enabled = FALSE WHERE user_id = ${sara.id}`;
-      for (const card of await shown()) expect(card).toMatchObject({ makerName: sara.name, makerHandle: null });
+      await prisma.$executeRaw`UPDATE discover_makers SET enabled = false WHERE user_id = ${sara.id}`;
+      for (const card of await shown()) expect(card).toMatchObject({ makerName: sara.name, makerHandle: 'lina' + token });
       expect(await ids('Lina' + token)).toEqual([]);
     } finally {
       await prisma.$executeRaw`DELETE FROM discover_makers WHERE user_id = ${sara.id}`;

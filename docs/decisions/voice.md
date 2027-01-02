@@ -18,6 +18,10 @@ deploys no service. The address is held to the rules for any address a person ty
 addresses, the connection going to the address that was checked, never a private network or a company in the list. No redirects, personal keys,
 content logging, second route or cross-route retries.
 
+**Orbit's side only, so far.** No released game reads `sideTalkCheck` or calls `POST /api/voice/addressed`, so a model added here judges no live
+speech yet. Leave Candidate and Live empty until a game release does, and before turning it on try an addressed line, talk to someone else
+and an unavailable model end to end, counting the paid calls. The rest of this section says what a game that reads it does.
+
 There is no per-Brick setting: while a model is in use, a line spoken to any Brick in a group is checked for being
 meant for it. The bot server reads that as `sideTalkCheck` from `GET /api/bots/:id/voice/active` and only then calls `POST /api/voice/addressed`.
 A lookup that fails reads true, so a line is asked about and never posted unchecked for that reason. Without a model it reads false and voice works as it did before. `GET /api/bots/:id/voice` names the company the words go to.
