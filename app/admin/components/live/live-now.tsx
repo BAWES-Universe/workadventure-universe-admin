@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useContext, useMemo, useState } from 'react';
+import { useContext, useMemo, useState, useSyncExternalStore } from 'react';
 import { ArrowUpRight, EyeOff } from 'lucide-react';
 import type { LiveStatus, LivePlace, LiveView } from '@/lib/live-presence';
 import { cn } from '@/lib/utils';
@@ -19,6 +19,11 @@ import styles from './live.module.css';
  */
 
 const STATUS_LABEL: Record<LiveStatus, string> = { online: 'Online', busy: 'Busy', away: 'Away' };
+const STATUS_AR: Record<LiveStatus, string> = { online: 'متصل', busy: 'مشغول', away: 'بعيد' };
+const listen = (notify: () => void) => {
+  window.addEventListener('languagechange', notify);
+  return () => window.removeEventListener('languagechange', notify);
+};
 const FACES = 4;
 const EVERYWHERE = 'everywhere';
 const FRIENDS = 'friends';
@@ -46,8 +51,8 @@ function useVisit() {
   };
 }
 
-function Dot({ status }: { status: LiveStatus }) {
-  return <i className={styles.dot} data-status={status} title={STATUS_LABEL[status]} aria-hidden="true" />;
+function Dot({ status, arabic = false }: { status: LiveStatus; arabic?: boolean }) {
+  return <i className={styles.dot} data-status={status} title={(arabic ? STATUS_AR : STATUS_LABEL)[status]} aria-hidden="true" />;
 }
 
 function VisitButton({
@@ -127,7 +132,7 @@ function PlaceCard({ place, friendsOnly = false }: { place: LivePlace; friendsOn
   );
 }
 
-function PersonRow({ person, hereRoomId, onOpen }: { person: Person; hereRoomId: string | null; onOpen: () => void }) {
+function PersonRow({ person, hereRoomId, onOpen, arabic }: { person: Person; hereRoomId: string | null; onOpen: () => void; arabic: boolean }) {
   const { place } = person;
   return (
     <li className={styles.person} data-testid="live-person">
@@ -137,8 +142,9 @@ function PersonRow({ person, hereRoomId, onOpen }: { person: Person; hereRoomId:
         <span className={styles.who}>
           <strong>
             <span>{person.name}</span>
-            <Dot status={person.status} />
-            <span className="sr-only">{STATUS_LABEL[person.status]}</span>
+            {person.you && <span className={styles.youTag}>{arabic ? 'أنت' : 'You'}</span>}
+            <Dot status={person.status} arabic={arabic} />
+            <span className="sr-only">{(arabic ? STATUS_AR : STATUS_LABEL)[person.status]}</span>
           </strong>
           <span className={styles.where}>
             <Place kind="room" label={place.name} /> · <Place kind="universe" label={place.universe.name} /> › <Place kind="world" label={place.world.name} />
@@ -146,9 +152,9 @@ function PersonRow({ person, hereRoomId, onOpen }: { person: Person; hereRoomId:
         </span>
       </button>
       {place.roomId === hereRoomId ? (
-        <span className={styles.sameRoom}>Here</span>
+        <span className={styles.sameRoom}>{arabic ? 'هنا' : 'Here'}</span>
       ) : (
-        <VisitButton place={place} label="Go" className={styles.go} />
+        <VisitButton place={place} label={arabic ? 'اذهب' : 'Go'} className={styles.go} />
       )}
     </li>
   );
@@ -186,13 +192,13 @@ function Chips({
   );
 }
 
-function Note() {
+function Note({ arabic }: { arabic: boolean }) {
   return (
     <p className={styles.note}>
       <EyeOff size={13} aria-hidden="true" />
       <span>
-        Only people who share where they are, in rooms you can enter.{' '}
-        <Link href="/admin/sharing">Sharing</Link>
+        {arabic ? 'فقط من يشاركون موقعهم في الغرف التي يمكنك دخولها.' : 'Only people who share where they are, in rooms you can enter.'}{' '}
+        <Link href="/admin/sharing">{arabic ? 'المشاركة' : 'Sharing'}</Link>
       </span>
     </p>
   );
@@ -249,6 +255,11 @@ export function LiveNow({ layout }: { layout: Layout }) {
 
 /** The view itself, for a snapshot already in hand. */
 export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }) {
+  const arabic = useSyncExternalStore(
+    listen,
+    () => navigator.language.startsWith('ar') || document.documentElement.lang.startsWith('ar'),
+    () => false,
+  );
   const here = view.places.find((place) => place.here) ?? null;
   const universes = useMemo(() => {
     const seen = new Map<string, { id: string; name: string }>();
@@ -314,23 +325,23 @@ export function LiveNowView({ view, layout }: { view: LiveView; layout: Layout }
 
   // Nothing to list under Friends when none are online: the empty message above says so.
   const peopleSection = empty || (active === FRIENDS && people.length === 0) ? null : (
-    <section className={styles.section} aria-labelledby={`people-${layout}-heading`} data-testid="people-online">
+    <section className={styles.section} aria-labelledby={`people-${layout}-heading`} data-testid="people-online" dir={arabic ? 'rtl' : 'ltr'} lang={arabic ? 'ar' : 'en'}>
       <SectionHeader
         id={`people-${layout}-heading`}
-        title="People online"
+        title={arabic ? 'المتصلون الآن' : 'People online'}
         count={people.length}
-        action={layout === 'all' ? null : { href: '/admin/live#people', label: 'See all' }}
+        action={layout === 'all' ? null : { href: '/admin/live#people', label: arabic ? 'عرض الكل' : 'See all' }}
       />
       {people.length === 0 ? (
-        <p className={styles.empty}>Only guests and Bricks here right now.</p>
+        <p className={styles.empty}>{arabic ? 'لا يوجد هنا الآن سوى ضيوف وBricks.' : 'Only guests and Bricks here right now.'}</p>
       ) : (
         <ul className={styles.people} id={layout === 'all' ? 'people' : undefined}>
           {people.slice(0, peopleLimit).map((person) => (
-            <PersonRow key={person.uuid} person={person} hereRoomId={hereRoomId} onOpen={() => setOpened(person)} />
+            <PersonRow key={person.uuid} person={person} arabic={arabic} hereRoomId={hereRoomId} onOpen={() => setOpened(person)} />
           ))}
         </ul>
       )}
-      <Note />
+      <Note arabic={arabic} />
     </section>
   );
 

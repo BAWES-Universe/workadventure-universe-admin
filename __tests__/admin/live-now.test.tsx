@@ -291,3 +291,32 @@ describe('Sharing', () => {
     expect(within(pick).getByText('Everyone')).toBeTruthy();
   });
 });
+
+it('tags your own row, so you can see which account you are on', () => {
+  const room = place('lobby', 'Lobby', BAWES, [person('Me', { you: true }), person('Sara')], { here: true });
+  const at = { roomId: room.roomId, name: room.name, world: room.world, universe: room.universe, playPath: room.playPath };
+  render(<LiveNowView view={{ available: true, generatedAt: 1, places: [room], botRooms: [], people: room.people.map((one) => ({ ...one, place: at })) }} layout="space" />);
+  const [mine, other] = screen.getAllByTestId('live-person');
+  expect(within(mine).getByText('You')).toBeTruthy();
+  expect(within(other).queryByText('You')).toBeNull();
+});
+
+it('labels only your own row in Arabic and keeps it out of the Friends filter', () => {
+  const lang = document.documentElement.lang;
+  document.documentElement.lang = 'ar-SA';
+  try {
+    const room = place('lobby', 'البهو', BAWES, [person('ريم', { you: true }), person('سارة', { friend: true })], { here: true });
+    render(<LiveNowView view={{ available: true, generatedAt: 1, places: [room], botRooms: [], people: room.people.map((one) => ({ ...one, place: at(room) })) }} layout="space" />);
+    const panel = screen.getByTestId('people-online');
+    expect(panel.dir).toBe('rtl');
+    const [mine, other] = within(panel).getAllByTestId('live-person');
+    expect(within(mine).getByText('أنت')).toBeTruthy();
+    expect(within(mine).getByText('هنا')).toBeTruthy();
+    expect(within(other).queryByText('أنت')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Friends' }));
+    expect(within(panel).queryByText('أنت')).toBeNull();
+    expect(within(panel).getByText('سارة')).toBeTruthy();
+  } finally {
+    document.documentElement.lang = lang;
+  }
+});
