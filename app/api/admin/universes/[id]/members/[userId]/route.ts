@@ -97,10 +97,16 @@ export async function GET(request: NextRequest, { params }: Params) {
     });
     const can = memberCan({ access, viewerId: user.id, userId, ownerId: universe.ownerId, member: joined, roles });
 
+    // A deleted world stays listed in old scopes (lib/role-access.ts). The screens are not told of it, or they would count it
+    // as a world the viewer can't see.
+    const standing = new Set((await prisma.world.findMany({ where: { universeId: id }, select: { id: true } })).map((world) => world.id));
+    const stillThere = (scope: { worldIds: string[] }) => scope.worldIds.filter((worldId) => standing.has(worldId));
+    const shown = { ...joined, worldIds: stillThere(joined), roles: joined.roles.map((given) => ({ ...given, worldIds: stillThere(given) })) };
+
     // Who came when is visitor detail: only for people who manage members, and for yourself
     const seesVisits = managesPeople(access) || userId === user.id;
     const [[withWoka], lastVisitedAt, ownership] = await Promise.all([
-      withWokas([memberForJson(joined, universe.ownerId, managesPeople(access) || userId === user.id, seesHiddenRoles(access) || userId === user.id)]),
+      withWokas([memberForJson(shown, universe.ownerId, managesPeople(access) || userId === user.id, seesHiddenRoles(access) || userId === user.id)]),
       seesVisits ? lastVisitIn(id, userId) : Promise.resolve(undefined),
       ownershipFor(universe, user, userId, !!member),
     ]);

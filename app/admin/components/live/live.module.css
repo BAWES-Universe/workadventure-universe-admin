@@ -59,6 +59,8 @@
 .where { display: block; font-size: 12px; color: hsl(var(--muted-foreground)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .go { flex: none; height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid hsl(var(--foreground) / 0.18); font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px; transition: border-color 120ms ease, background-color 120ms ease; }
 .go:hover { border-color: hsl(var(--foreground) / 0.35); background: hsl(var(--foreground) / 0.05); }
+.youTag { flex: none; font-size: 11px; font-weight: 700; color: #6d28d9; border: 1px solid currentColor; border-radius: 999px; padding: 0 7px; }
+:global(.dark) .youTag { color: #c4b5fd; }
 .sameRoom { flex: none; font-size: 12px; font-weight: 600; color: hsl(var(--muted-foreground)); padding: 0 6px; }
 .note { font-size: 12px; color: hsl(var(--muted-foreground)); margin-top: 10px; display: flex; gap: 6px; align-items: flex-start; }
 .note svg { flex: none; margin-top: 2px; }

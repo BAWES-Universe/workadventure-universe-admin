@@ -13,6 +13,7 @@ jest.mock('@/lib/db', () => ({
     universe: { findUnique: jest.fn() },
     role: { findMany: jest.fn(), findFirst: jest.fn() },
     roomAccess: { aggregate: jest.fn(), findMany: jest.fn(), groupBy: jest.fn() },
+    world: { findMany: jest.fn() },
     membershipInvitation: { findMany: jest.fn(), findFirst: jest.fn(), update: jest.fn(), count: jest.fn() },
     ownershipOffer: { findUnique: jest.fn() },
   },
@@ -76,6 +77,7 @@ beforeEach(() => {
   db.user.findMany.mockResolvedValue([]);
   db.universe.findUnique.mockResolvedValue({ createdAt: new Date('2026-10-01T00:00:00Z') });
   db.role.findMany.mockResolvedValue([]);
+  db.world.findMany.mockResolvedValue([]);
   db.roomAccess.aggregate.mockResolvedValue({ _max: { accessedAt: null } });
   db.roomAccess.findMany.mockResolvedValue([]);
   db.roomAccess.groupBy.mockResolvedValue([]);
@@ -157,6 +159,20 @@ describe('GET members/[userId]', () => {
     db.universeMember.findUnique.mockResolvedValue(row('sara'));
     const body = await (await getMember(request('/api/admin/universes/u1/members/sara'), params({ userId: 'sara' }))).json();
     expect(body.member.lastVisitedAt).toBeNull();
+  });
+
+  it('leaves deleted worlds out of the scopes it sends', async () => {
+    asViewer('owner');
+    db.world.findMany.mockResolvedValue([{ id: 'hq' }]);
+    db.universeMember.findUnique.mockResolvedValue({
+      ...row('sara'),
+      allWorlds: false,
+      worldIds: ['hq', 'gone'],
+      roles: [{ roleId: 'host', allWorlds: false, worldIds: ['gone', 'hq'], role: { position: 1, showBadge: true } }],
+    });
+    const body = await (await getMember(request('/api/admin/universes/u1/members/sara'), params({ userId: 'sara' }))).json();
+    expect(body.member.worlds).toEqual({ allWorlds: false, worldIds: ['hq'] });
+    expect(body.member.roles).toEqual([{ roleId: 'host', allWorlds: false, worldIds: ['hq'] }]);
   });
 
   it('opens the owner’s page even though they never joined, with nothing to give and nothing to remove', async () => {

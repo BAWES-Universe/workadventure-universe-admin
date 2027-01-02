@@ -65,7 +65,10 @@ export interface LiveView {
   places: LivePlace[];
   /** Rooms with only bots in them: the room, world and universe pages count them, Live now leaves them out. */
   botRooms: LivePlace[];
-  /** Each person once, at the place they went to last; you are left out. */
+  /**
+   * Each person once, at the place they went to last (you: the room marked Here); you first, then by name. Room counts
+   * can add up to more: they include guests, who aren't listed, and someone in two rooms counts in both.
+   */
   people: (LivePerson & { place: Pick<LivePlace, 'roomId' | 'name' | 'world' | 'universe' | 'playPath'> })[];
 }
 
@@ -287,14 +290,17 @@ export async function buildLiveView(snapshot: PresenceSnapshot, viewer: SessionU
   }
   places.sort((a, b) => Number(b.here) - Number(a.here) || b.count - a.count || a.name.localeCompare(b.name));
 
+  // With you in two rooms, your row is the one the view calls Here, so it never offers Go to a room you're already in.
+  const mine = places.find((place) => place.here);
+  if (mine) latest.set(viewer.uuid, { since: Infinity, place: mine });
+
   const peopleOnline: LiveView['people'] = [];
   for (const [uuid, { place }] of latest) {
     const person = shown.get(uuid)!;
-    if (person.you) continue;
     const { roomId, name, world, universe, playPath } = place;
     peopleOnline.push({ ...person, place: { roomId, name, world, universe, playPath } });
   }
-  peopleOnline.sort((a, b) => a.name.localeCompare(b.name));
+  peopleOnline.sort((a, b) => Number(b.you) - Number(a.you) || a.name.localeCompare(b.name));
 
   return { available: true, generatedAt: snapshot.generatedAt, places, botRooms, people: peopleOnline };
 }

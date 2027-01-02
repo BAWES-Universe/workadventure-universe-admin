@@ -83,12 +83,22 @@ describe('buildLiveView', () => {
   it('shows only rooms you could enter, and leaves a private world out entirely, counts too', async () => {
     const view = await buildLiveView(snapshot(), viewer);
     expect(view.places.map((place) => place.name)).toEqual(['Lobby']);
-    expect(view.people.map((person) => person.name)).toEqual(['Sara']);
+    expect(view.people.map((person) => person.name)).toEqual(['Me', 'Sara']);
   });
 
   it('carries each person\'s account id, so their row can open their profile card', async () => {
     const view = await buildLiveView(snapshot(), viewer);
-    expect(view.people.map((person) => person.userId)).toEqual(['u-sara']);
+    // You are listed too, first. (The room's count also has its guests, who aren't listed.)
+    expect(view.people.map((person) => [person.userId, person.you])).toEqual([['u-me', true], ['u-sara', false]]);
+  });
+
+  it('lists you in the room marked Here when you are in two, whichever you went to last', async () => {
+    const twice = snapshot();
+    twice.users[0].sessions.push({ playUri: BOTS_ONLY, since: 50 });
+    const view = await buildLiveView(twice, viewer);
+    // Both rooms have you; the view takes the first, the fuller one.
+    expect(view.places.map((place) => [place.name, place.here])).toEqual([['Lobby', true], ['Workshop', true]]);
+    expect(view.people.filter((person) => person.you).map((person) => person.place.name)).toEqual(['Lobby']);
   });
 
   it('counts people and guests, the bots apart, but not someone who hides where they are', async () => {
@@ -112,7 +122,7 @@ describe('buildLiveView', () => {
       { id: 'u-hidden', uuid: 'hidden', name: 'Hidden', preferences: [] },
     ]);
     const view = await buildLiveView(snapshot(), viewer);
-    expect(view.people.map((person) => person.name)).toEqual(['Hidden']);
+    expect(view.people.map((person) => person.name)).toEqual(['Me', 'Hidden']);
   });
 
   it('shows someone who shares with friends only to their friends', async () => {
@@ -123,7 +133,7 @@ describe('buildLiveView', () => {
     ]);
     db.friendship.findMany.mockResolvedValue([{ user1Id: 'u-me', user2Id: 'u-sara' }]);
     const view = await buildLiveView(snapshot(), viewer);
-    expect(view.people.map((person) => person.name)).toEqual(['Sara']);
+    expect(view.people.map((person) => person.name)).toEqual(['Me', 'Sara']);
     const [lobby] = view.places;
     // Me, Sara and 2 guests; the friends-only stranger is in neither the faces nor the count.
     expect(lobby.count).toBe(4);
@@ -132,7 +142,7 @@ describe('buildLiveView', () => {
   it('marks the people who are your friends, whoever they share with', async () => {
     db.friendship.findMany.mockResolvedValue([{ user1Id: 'u-sara', user2Id: 'u-me' }]);
     const view = await buildLiveView(snapshot(), viewer);
-    expect(view.people.map((person) => [person.name, person.friend])).toEqual([['Sara', true]]);
+    expect(view.people.map((person) => [person.name, person.friend])).toEqual([['Me', false], ['Sara', true]]);
     const [lobby] = view.places;
     expect(lobby.people.map((person) => [person.uuid, person.friend])).toEqual([
       ['sara', true],
@@ -189,7 +199,7 @@ describe('buildLiveView', () => {
 
   it('makes Woka layers absolute against the game and keeps the status', async () => {
     const view = await buildLiveView(snapshot(), viewer);
-    expect(view.people[0]).toMatchObject({ status: 'busy', woka: [`${PLAY}/woka/sara.png`] });
+    expect(view.people.find((person) => person.name === 'Sara')).toMatchObject({ status: 'busy', woka: [`${PLAY}/woka/sara.png`] });
   });
 });
 

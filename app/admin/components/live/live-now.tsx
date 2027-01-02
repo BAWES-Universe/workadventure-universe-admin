@@ -137,6 +137,7 @@ function PersonRow({ person, hereRoomId, onOpen }: { person: Person; hereRoomId:
         <span className={styles.who}>
           <strong>
             <span>{person.name}</span>
+            {person.you && <span className={styles.youTag}>You</span>}
             <Dot status={person.status} />
             <span className="sr-only">{STATUS_LABEL[person.status]}</span>
           </strong>

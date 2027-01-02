@@ -7,7 +7,9 @@ import { accessFor } from '@/lib/role-access';
 jest.mock('@/lib/db', () => ({ prisma: {
   room: { findUnique: jest.fn() },
   user: { findUnique: jest.fn() },
-  worldMember: { findUnique: jest.fn() },
+  worldMember: { findMany: jest.fn() },
+  roomAccess: { findFirst: jest.fn() },
+  role: { findMany: jest.fn() },
   universeMember: { findUnique: jest.fn() },
   membershipInvitation: { findFirst: jest.fn() },
 } }));
@@ -42,9 +44,11 @@ beforeEach(() => {
   (getViewer as jest.Mock).mockResolvedValue({ kind: 'user', user: { id: 'manager' } });
   (accessDetailFor as jest.Mock).mockResolvedValue('manager');
   (accessFor as jest.Mock).mockResolvedValue(holding('owner'));
-  db.room.findUnique.mockResolvedValue({ world: { id: 'w1', name: 'HQ', universeId: 'u1', universe: { ownerId: 'owner' } } });
+  db.room.findUnique.mockResolvedValue({ world: { id: 'w1', name: 'HQ', universeId: 'u1', universe: { ownerId: 'owner', isPublic: true } } });
   db.user.findUnique.mockResolvedValue({ isGuest: false });
-  db.worldMember.findUnique.mockResolvedValue(null);
+  db.worldMember.findMany.mockResolvedValue([]);
+  db.roomAccess.findFirst.mockResolvedValue({ id: 'visit' });
+  db.role.findMany.mockResolvedValue([]);
   db.universeMember.findUnique.mockResolvedValue(null);
   db.membershipInvitation.findFirst.mockResolvedValue(null);
 });
@@ -56,7 +60,7 @@ it('requires authentication and visitor-detail permission before querying member
   (accessDetailFor as jest.Mock).mockResolvedValue('minimal');
   expect((await call()).status).toBe(403);
   expect(db.room.findUnique).not.toHaveBeenCalled();
-  expect(db.worldMember.findUnique).not.toHaveBeenCalled();
+  expect(db.worldMember.findMany).not.toHaveBeenCalled();
 });
 
 it('looks up current membership and pending invites in the room’s world, without exposing user details', async () => {
@@ -64,7 +68,7 @@ it('looks up current membership and pending invites in the room’s world, witho
   expect(response.headers.get('Cache-Control')).toBe('no-store');
   expect(await response.json()).toEqual({ world: { id: 'w1', name: 'HQ' }, universeId: 'u1', status: 'none', inUniverse: false, tags: [], canInvite: true });
   expect(accessDetailFor).toHaveBeenCalledWith(expect.anything(), { roomId: 'r1' });
-  expect(db.worldMember.findUnique).toHaveBeenCalledWith({ where: { userId_worldId: { userId: 'person', worldId: 'w1' } }, select: { tags: true } });
+  expect(db.worldMember.findMany).toHaveBeenCalledWith({ where: { userId: 'person', worldId: 'w1' }, select: { tags: true, worldId: true, world: { select: { isPublic: true } } } });
   expect(db.membershipInvitation.findFirst).toHaveBeenCalledWith({
     where: { OR: [{ worldId: 'w1' }, { universeId: 'u1' }, { world: { universeId: 'u1' } }], invitedUserId: 'person', status: 'pending' },
     select: { id: true },
@@ -78,7 +82,7 @@ it('says someone in the universe through other worlds is in it, and may still be
 });
 
 it('shows current roles, giving membership precedence over an old pending invite', async () => {
-  db.worldMember.findUnique.mockResolvedValue({ tags: ['editor'] });
+  db.worldMember.findMany.mockResolvedValue([{ tags: ['editor'], worldId: 'w1', world: { isPublic: true } }]);
   db.membershipInvitation.findFirst.mockResolvedValue({ id: 'invite' });
   expect(await (await call()).json()).toMatchObject({ status: 'member', tags: ['editor'], canInvite: false });
 });
@@ -89,7 +93,7 @@ it('does not invite a pending invitee, guest account, or universe owner', async 
   db.user.findUnique.mockResolvedValue({ isGuest: true });
   expect(await (await call()).json()).toMatchObject({ status: 'guest', canInvite: false });
   db.user.findUnique.mockResolvedValue({ isGuest: false });
-  db.room.findUnique.mockResolvedValue({ world: { id: 'w1', name: 'HQ', universeId: 'u1', universe: { ownerId: 'person' } } });
+  db.room.findUnique.mockResolvedValue({ world: { id: 'w1', name: 'HQ', universeId: 'u1', universe: { ownerId: 'person', isPublic: true } } });
   expect(await (await call()).json()).toMatchObject({ status: 'owner', canInvite: false });
 });
 
@@ -124,7 +128,7 @@ it('returns 404 for a missing room or user', async () => {
   expect((await call()).status).toBe(404);
   db.room.findUnique.mockResolvedValue(null);
   expect((await call()).status).toBe(404);
-  expect(db.worldMember.findUnique).not.toHaveBeenCalled();
+  expect(db.worldMember.findMany).not.toHaveBeenCalled();
 });
 
 it('handles a database failure', async () => {

@@ -291,3 +291,13 @@ describe('Sharing', () => {
     expect(within(pick).getByText('Everyone')).toBeTruthy();
   });
 });
+
+it('tags your own row, so you can see which account you are on', () => {
+  const room = place('lobby', 'Lobby', BAWES, [person('Me', { you: true }), person('Sara')], { here: true });
+  const at = { roomId: room.roomId, name: room.name, world: room.world, universe: room.universe, playPath: room.playPath };
+  render(<LiveNowView view={{ available: true, generatedAt: 1, places: [room], botRooms: [], people: room.people.map((one) => ({ ...one, place: at })) }} layout="space" />);
+  const [mine, other] = screen.getAllByTestId('live-person');
+  expect(within(mine).getByText('You')).toBeTruthy();
+  expect(within(other).queryByText('You')).toBeNull();
+});
+
