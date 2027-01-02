@@ -398,23 +398,56 @@ run('the team Library (real database)', () => {
       expect(await versions(item.id)).toEqual([1, 3]);
     });
 
-    test('a second “Keep it updated” waits for the first, and never says yes for a mark that is then taken back', async () => {
+    // Nothing is held in the process between two of these, so they meet here as they would on two servers
+    const yes = (itemId: string) => followTeamCopy(itemId, personOf('maker'), undefined, ctx());
+    const notFollowing = async () => {
       const source = await makeArtifact('maker', { versions: 2, openScope: 'link' });
       const item = await add('maker', source.id, 1, false);
       await published(source.id, 2);
-      let second: Promise<unknown> = Promise.resolve();
-      // The first one's upload fails, after a second yes has had time to look at the item
+      return item;
+    };
+    const followsNow = async (itemId: string) => (await prisma.libraryItem.findUniqueOrThrow({ where: { id: itemId } })).followsSince !== null;
+
+    test('a second “Keep it updated” does the work itself, and its yes stays true when the first then fails', async () => {
+      const item = await notFollowing();
+      // The first one's upload fails only after a second yes, that read its mark, has answered
       const failing = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async () => {
-        second = followTeamCopy(item.id, personOf('maker'), undefined, ctx());
-        await new Promise((done) => setTimeout(done, 300));
+        expect(await yes(item.id)).toEqual({ follows: true });
         throw new Error('the bucket is away');
       });
-      await expect(followTeamCopy(item.id, personOf('maker'), undefined, ctx())).rejects.toThrow('the bucket is away');
-      expect(await second).toEqual({ follows: true });
+      expect(await yes(item.id)).toEqual({ follows: true });
       failing.mockRestore();
-      // It did the work itself: what it said is so
       expect(await versions(item.id)).toEqual([1, 2]);
-      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).followsSince).not.toBeNull();
+      expect(await followsNow(item.id)).toBe(true);
+    });
+
+    test('a second “Keep it updated” says no when the first is refused before it has brought anything in', async () => {
+      const item = await notFollowing();
+      const put = fakeFiles.put.bind(fakeFiles);
+      let second: Promise<string> = Promise.resolve('');
+      let uploading = () => {};
+      let firstFailed = () => {};
+      const secondUploading = new Promise<void>((done) => (uploading = done));
+      const firstAnswered = new Promise<void>((done) => (firstFailed = done));
+      const held = jest
+        .spyOn(fakeFiles, 'put')
+        .mockImplementationOnce(async () => {
+          second = yes(item.id).then(() => 'followed', () => 'refused');
+          await secondUploading;
+          throw new Error('the bucket is away');
+        })
+        // The second one's upload lands only once the first has taken its mark back
+        .mockImplementationOnce(async (...args: Parameters<typeof put>) => {
+          uploading();
+          await firstAnswered;
+          await put(...args);
+        });
+      await expect(yes(item.id)).rejects.toThrow('the bucket is away');
+      firstFailed();
+      expect(await second).toBe('refused');
+      held.mockRestore();
+      expect(await versions(item.id)).toEqual([1]);
+      expect(await followsNow(item.id)).toBe(false);
     });
 
     test('“Keep it updated” never takes the Library back from a newer version it was given by hand', async () => {
