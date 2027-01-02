@@ -2,8 +2,7 @@
 -- in the next migration, so that no save falls between the two.
 SET lock_timeout = '5s';
 
--- A write of discover_makers.bio is the person's latest word, and the page now reads the profile. The older Orbit writes only that column;
--- this one writes the profile first, so what the trigger does then changes nothing. A page
+-- Only the older Orbit writes discover_makers.bio, so a write of it is the person's latest word, and the page now reads the profile. A page
 -- that was never named, or shows the account's own name, reads as off there whether or not its owner meant it: its words still fill a
 -- profile that says nothing, and a new name typed on it stands as a pen name. Other words of a page that is off stay off the profile.
 CREATE FUNCTION "carry_older_maker_words"() RETURNS trigger LANGUAGE plpgsql AS $$

@@ -833,7 +833,7 @@ run('Discover collections and makers', () => {
 
   it('reserves a handle an account gave up for that account: a rename or a deletion cannot hand a shared address to someone else', async () => {
     const owner = await makePerson('Reserve1'), other = await makePerson('Reserve2');
-    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    const save = (name: string, person: Person) => maker({ action: 'save', enabled: true, handle: name + '-' + tag }, person);
     await answer(save('old', owner));
     await answer(save('new', owner));
     // The old address shows nobody, and another account cannot claim it (a different account's own handle is still refused as before)
@@ -858,7 +858,7 @@ run('Discover collections and makers', () => {
 
   it('keeps only the latest few handles an account gave up, so renaming over and over cannot hold unlimited names', async () => {
     const owner = await makePerson('Reserve3'), other = await makePerson('Reserve4');
-    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    const save = (name: string, person: Person) => maker({ action: 'save', enabled: true, handle: name + '-' + tag }, person);
     const names = Array.from({ length: MAX_RESERVED_HANDLES + 2 }, (_, i) => 'cap' + i);
     for (const name of names) await answer(save(name, owner));
     // The last one is in use; of the others the latest MAX_RESERVED_HANDLES are kept, so the oldest is free again
@@ -877,7 +877,7 @@ run('Discover collections and makers', () => {
 
   it('puts the handle given up last as the newest, even when an earlier save was stamped later by the clock', async () => {
     const owner = await makePerson('Reserve5');
-    const save = (name: string) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, owner);
+    const save = (name: string) => maker({ action: 'save', enabled: true, handle: name + '-' + tag }, owner);
     // Kept handles that look newer than the clock (as the effect of a save that began earlier and finished later would be)
     const far = new Date(Date.now() + 86_400_000);
     await answer(save('ord0'));
@@ -1010,14 +1010,14 @@ run('Discover collections and makers', () => {
 
   it('lets an account that holds a reserved handle keep it, and leaves the reservation to the account it belongs to', async () => {
     const first = await makePerson('Reserve6'), holder = await makePerson('Reserve7');
-    const save = (name: string, person: Person) => maker({ action: 'save', name: 'Artist ' + name, enabled: true, handle: name + '-' + tag }, person);
+    const save = (name: string, person: Person) => maker({ action: 'save', enabled: true, handle: name + '-' + tag }, person);
     await answer(save('shared', first));
     await answer(save('moved', first));
     expect(await prisma.discoverHandleReservation.findUnique({ where: { handle: 'shared-' + tag } })).toMatchObject({ userId: first.id });
     // An Orbit from before reservations let another account claim it: the row is written with no check, the reservation is still there
     await prisma.discoverMaker.create({ data: { userId: holder.id, handle: 'shared-' + tag, name: 'Holder', enabled: true } });
     // The account that holds it can still edit its page, and cannot be refused its own address
-    expect((await answer(save('shared', holder))).profile).toMatchObject({ handle: 'shared-' + tag, name: 'Artist shared' });
+    expect((await answer(save('shared', holder))).profile).toMatchObject({ handle: 'shared-' + tag, name: 'Holder' });
     // The account it was kept for cannot take a handle another account serves
     await answer(save('shared', first), 409);
     // When the holder gives it up, the reservation stays the first account's (it does not pass to the holder), so the first account takes it back
@@ -1038,7 +1038,7 @@ run('Discover collections and makers', () => {
 
   it('counts a handle from the moment it is given up again, also when an older Orbit let the account hold it again without removing its reservation', async () => {
     const owner = await makePerson('Reserve10'), other = await makePerson('Reserve11');
-    const save = (name: string, person: Person = owner) => maker({ action: 'save', name: 'Artist', enabled: true, handle: name + '-' + tag }, person);
+    const save = (name: string, person: Person = owner) => maker({ action: 'save', enabled: true, handle: name + '-' + tag }, person);
     for (let i = 0; i <= MAX_RESERVED_HANDLES; i++) await answer(save('own' + i));
     // An older Orbit changes the handle back to the first one without touching the reservation (which stays)
     await prisma.discoverMaker.update({ where: { userId: owner.id }, data: { handle: 'own0-' + tag } });
@@ -1073,15 +1073,13 @@ run('Discover collections and makers', () => {
 
   it('serializes mixed-case claims of one handle', async () => {
     const one = await makePerson('Ali'), two = await makePerson('Huda');
-    const save = { action: 'save', name: 'Artist', bio: 'Games', handle: 'Artist-' + tag };
+    const save = { action: 'save', handle: 'Artist-' + tag };
     const results = await Promise.all([maker(save, one), maker({ ...save, handle: save.handle.toLowerCase() }, two)]);
     expect(results.map(r => r.status).sort()).toEqual([200, 409]);
     const [owner, other] = results[0].ok ? [one, two] : [two, one];
     await answer(maker(save, other), 409);
-    expect((await answer(maker({ action: 'me' }, owner))).profile).toEqual({ handle: save.handle.toLowerCase(), name: 'Artist', bio: 'Games', enabled: true });
-    expect((await answer(maker({ action: 'preview' }, owner))).maker.name).toBe('Artist');
-    // The claim that lost saved neither the name nor the line
-    expect(await prisma.visitCard.findUnique({ where: { userId: other.id } })).toBeNull();
+    expect((await answer(maker({ action: 'me' }, owner))).profile).toEqual({ handle: save.handle.toLowerCase(), name: owner.name, bio: '', enabled: true });
+    expect((await answer(maker({ action: 'preview' }, owner))).maker.name).toBe(owner.name);
     await answer(maker({ ...save, handle: 'admin' }, owner), 400);
   });
 
@@ -1376,53 +1374,48 @@ run('Discover collections and makers', () => {
     expect((await live(id)).entries[0]).toMatchObject({ makerName: null, makerHandle: null });
   });
 
-  it('writes what the form of an older game saves, and only what was changed there', async () => {
-    const { author, id } = await listedAuthor('Form Owner');
+  /** The whole form of a game from before one profile, as it sends it on every save. */
+  const formSave = (person: Person, handle: string, name: string, bio: string, expected = 200) =>
+    answer(maker({ action: 'save', handle, name, bio, enabled: true }, person), expected);
+  const words = async (person: Person) => (await answer(maker({ action: 'me' }, person))).profile;
+
+  it('takes only the address from the form of an older game, and refuses whole a save that carries other words', async () => {
+    const author = await makePerson('Form Owner');
     const address = 'form-' + tag;
     await answer(saveProfile(author, { address, bio: 'First line\nSecond line' }));
-    const save = (name: string, bio: string, handle = address) => maker({ action: 'save', handle, name, bio, enabled: true }, author);
-    const card = () => prisma.visitCard.findUniqueOrThrow({ where: { userId: author.id } });
-    const row = () => prisma.discoverMaker.findUniqueOrThrow({ where: { userId: author.id } });
-    const untouched = await card();
-    await answer(save('Form Owner', 'First line\nSecond line'));
-    expect(await card()).toEqual(untouched);
-    expect(await row()).toMatchObject({ name: '', enabled: false });
-    // A name typed there names the page and the credits; the account keeps its own. The line is the profile's, and may be as long as one
-    expect((await answer(save('Typed Name', 'a'.repeat(400)))).profile).toEqual({ handle: address, name: 'Typed Name', bio: 'a'.repeat(400), enabled: true });
-    await namedAs(author, id, address, 'Typed Name');
-    expect((await prisma.user.findUniqueOrThrow({ where: { id: author.id } })).name).toBe('Form Owner');
-    expect((await card()).bio).toBe('a'.repeat(400));
-    expect((await answer(maker({ action: 'get', handle: address }, null))).maker.bio).toBe('a'.repeat(400));
-    // The account's own name typed back is no pen name, and an emptied line is cleared
-    await answer(save('Form Owner', ''));
-    await namedAs(author, id, address, 'Form Owner');
-    expect(await row()).toMatchObject({ enabled: false });
-    expect((await card()).bio).toBeNull();
-    // A form an older Orbit filled: one that says the page is off is refused whole, and a line kept on the page is not written over the profile
-    await answer(maker({ action: 'save', handle: 'other-' + tag, name: 'Stale', bio: 'Stale', enabled: false }, author), 410);
-    expect(await row()).toMatchObject({ handle: address, name: 'Form Owner' });
-    await answer(saveProfile(author, { bio: 'Newer' }));
-    await prisma.discoverMaker.update({ where: { userId: author.id }, data: { bio: 'Kept on the page' } });
-    await answer(saveProfile(author, { bio: 'Newest' }));
-    await answer(save('Form Owner', 'Kept on the page'));
-    expect((await card()).bio).toBe('Newest');
-    // A line changed and then changed back in the form is written both times, and kept on the page where it fits
-    for (const line of ['First', 'Second', 'First']) {
-      await answer(save('Form Owner', line));
-      expect([(await card()).bio, (await row()).bio]).toEqual([line, line]);
+    const before = await prisma.visitCard.findUniqueOrThrow({ where: { userId: author.id } });
+    await formSave(author, 'form-moved-' + tag, 'Form Owner', 'First line\nSecond line');
+    for (const [name, bio] of [['Typed Name', 'First line\nSecond line'], ['Form Owner', 'Typed line'], ['Form Owner', '']]) {
+      expect(await formSave(author, 'form-other-' + tag, name, bio, 410)).toEqual({ error: 'edit_in_profile' });
     }
-    await answer(save('Form Owner', 'x'.repeat(281)));
-    expect([(await card()).bio, (await row()).bio]).toEqual(['x'.repeat(281), '']);
-    // Over a profile that says nothing, the line kept on the page is written
-    await prisma.discoverMaker.update({ where: { userId: author.id }, data: { bio: 'Kept on the page' } });
-    await prisma.visitCard.update({ where: { userId: author.id }, data: { bio: null } });
-    await answer(save('Form Owner', 'Kept on the page'));
-    expect((await card()).bio).toBe('Kept on the page');
-    await answer(save('Form Owner', ''));
-    // A name it cannot take saves nothing, the address included
-    await answer(save('n'.repeat(101), 'Kept out', 'other-' + tag), 400);
-    expect(await row()).toMatchObject({ handle: address });
-    expect((await card()).bio).toBeNull();
+    await answer(maker({ action: 'save', handle: 'form-other-' + tag, name: 'Form Owner', bio: 'First line\nSecond line', enabled: false }, author), 410);
+    expect(await words(author)).toMatchObject({ handle: 'form-moved-' + tag, name: 'Form Owner', bio: 'First line\nSecond line' });
+    expect(await prisma.visitCard.findUniqueOrThrow({ where: { userId: author.id } })).toEqual(before);
+    expect(await prisma.discoverMaker.findUniqueOrThrow({ where: { userId: author.id } })).toMatchObject({ name: '', bio: '', enabled: false });
+  });
+
+  it('keeps a retired pen name retired when a form filled before the rename changes the line', async () => {
+    const { author, id } = await listedAuthor('Retired');
+    const address = 'retired-' + tag;
+    await olderPage(author.id, address, 'Star', 'My line', true);
+    await prisma.visitCard.update({ where: { userId: author.id }, data: { bio: 'My line' } });
+    expect(await words(author)).toMatchObject({ name: 'Star', bio: 'My line' });
+    await answer(saveProfile(author, { name: 'Retired2', bio: 'My line' }));
+    await formSave(author, address, 'Star', 'Edited in the old tab', 410);
+    await namedAs(author, id, address, 'Retired2');
+    expect(await words(author)).toMatchObject({ bio: 'My line' });
+  });
+
+  it('keeps a newer line when a form filled before it changes the name', async () => {
+    const author = await makePerson('Line Keeper');
+    const address = 'keeper-' + tag;
+    await prisma.discoverMaker.create({ data: { userId: author.id, handle: address, name: '' } });
+    await prisma.discoverMaker.update({ where: { userId: author.id }, data: { bio: 'Q before copy' } });
+    await answer(saveProfile(author, { bio: 'fresh bio A' }));
+    expect(await words(author)).toMatchObject({ bio: 'fresh bio A' });
+    await answer(saveProfile(author, { bio: 'fresh bio B' }));
+    await formSave(author, address, 'New author', 'fresh bio A', 410);
+    expect(await words(author)).toMatchObject({ name: 'Line Keeper', bio: 'fresh bio B' });
   });
 
   /** A save as the Orbit being replaced writes it: the maker row, and nothing of the profile. */
@@ -1524,8 +1517,8 @@ run('Discover collections and makers', () => {
 
   it('moves the line of a page that was on into a profile with none, and leaves every other word where it is', async () => {
     const sql = readFileSync('prisma/migrations/20261231110000_discover_maker_pages_always_on/migration.sql', 'utf8').replace(/--[^\n]*/g, '').trim();
-    expect(sql).toMatch(/^SET lock_timeout = '5s';/);
-    expect(sql).toMatch(/RESET lock_timeout;$/);
+    expect(sql).toMatch(/^SET lock_timeout = '5s';\s+BEGIN;\s+LOCK TABLE "discover_makers" IN SHARE ROW EXCLUSIVE MODE;/);
+    expect(sql).toMatch(/COMMIT;\s+RESET lock_timeout;$/);
     const bare = await makePerson('MoveBare'), empty = await makePerson('MoveEmpty'), written = await makePerson('MoveWritten'), off = await makePerson('MoveOff');
     await prisma.visitCard.create({ data: { userId: empty.id, bio: '  ', links: [{ label: 'Kept', url: 'https://example.test/' }] } });
     await prisma.visitCard.create({ data: { userId: written.id, bio: 'In the profile', links: [] } });
@@ -1536,7 +1529,8 @@ run('Discover collections and makers', () => {
       for (const [person, name, enabled] of [[bare, bare.name, true], [empty, 'Nightowl', true], [written, written.name, true], [off, off.name, false]] as const) {
         await tx.$executeRaw`INSERT INTO discover_makers (user_id, handle, name, bio, enabled) VALUES (${person.id}, ${person.name.toLowerCase() + tag}, ${name}, ${'Line of ' + person.name}, ${enabled})`;
       }
-      for (const statement of sql.split(';').filter(part => part.trim())) await tx.$executeRawUnsafe(statement);
+      // This test's own transaction stands for the migration's
+      for (const statement of sql.split(';').filter(part => part.trim() && !/^(BEGIN|COMMIT)$/.test(part.trim()))) await tx.$executeRawUnsafe(statement);
       const after = async (person: Person) => ({
         card: await tx.visitCard.findUnique({ where: { userId: person.id }, select: { bio: true, links: true } }),
         pen: (await tx.discoverMaker.findUniqueOrThrow({ where: { userId: person.id } })).enabled,

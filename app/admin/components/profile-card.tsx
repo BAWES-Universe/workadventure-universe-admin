@@ -10,6 +10,7 @@ import { DraftNotice } from './draft-notice';
 import { useDraft } from '../hooks/use-draft';
 import { announceProfileName, gameMaxNameLength, openLinkInGame, useLinksOpeningInGame } from './orbit-bridge';
 import { useMyWoka } from '../admin-bootstrap-context';
+import { englishProfileWords, useProfileWords, type ProfileWords } from './profile-words';
 import { KindIcon } from './ds';
 import { nameColour } from '@/lib/name-colour';
 import styles from './profile-card.module.css';
@@ -34,13 +35,13 @@ const MAX_NAME_LENGTH = 64;
 const ADDRESS = /^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/;
 
 /** A link other people can open: http(s) only, and with a label. */
-export function profileLinkError(link: ProfileLink): string | null {
-  if (!link.label.trim()) return 'Give every link a label.';
+export function profileLinkError(link: ProfileLink, w: ProfileWords = englishProfileWords): string | null {
+  if (!link.label.trim()) return w.giveLabel;
   try {
     const url = new URL(link.url.trim());
     if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('protocol');
   } catch {
-    return `“${link.url || link.label}” isn’t a web address. Start it with https://`;
+    return w.notAddress(link.url || link.label);
   }
   return null;
 }
@@ -66,6 +67,7 @@ export function ProfileCard({
   /** Editing ended (saved or cancelled): lets the page drop an `?edit=profile` intent. */
   onEditEnd?: () => void;
 }) {
+  const { w, lang, dir } = useProfileWords();
   const [status, setStatus] = useState<'loading' | 'error' | 'ready'>('loading');
   const [saved, setSaved] = useState<Profile>(EMPTY);
   const [form, setForm] = useState<Profile>(EMPTY);
@@ -163,11 +165,11 @@ export function ProfileCard({
     const moved = saved.address !== '' && address !== saved.address;
     const nameLimit = Math.min(gameMaxNameLength() ?? MAX_NAME_LENGTH, MAX_NAME_LENGTH);
     const problem = !name
-      ? 'Add your name, so people know what to call you.'
+      ? w.addName
       : renamed && name.length > nameLimit
-        ? `Names can be up to ${nameLimit} characters.`
-        : links.map(profileLinkError).find(Boolean);
-    const badAddress = moved && !ADDRESS.test(address) ? 'Use letters from A to Z, numbers and single hyphens between them.' : null;
+        ? w.nameLimit(nameLimit)
+        : links.map((link) => profileLinkError(link, w)).find(Boolean);
+    const badAddress = moved && !ADDRESS.test(address) ? w.addressLetters : null;
     setError(problem || null);
     setAddressError(badAddress);
     if (problem || badAddress) return;
@@ -182,14 +184,15 @@ export function ProfileCard({
         const data = await response.json().catch(() => ({}));
         // Nothing was saved. An address that can't be had is said beside its field.
         if (data.error === 'handle_taken') {
-          setAddressError('That address is taken. Try another.');
+          setAddressError(w.addressTaken);
           return;
         }
         if (Array.isArray(data.details) && data.details.some((issue: { path?: unknown[] }) => issue.path?.[0] === 'address')) {
-          setAddressError('That address isn’t available. Try another.');
+          setAddressError(w.addressUnavailable);
           return;
         }
-        throw new Error(typeof data.error === 'string' ? data.error : 'Couldn’t save your profile. Try again.');
+        // The server's own words are English: another language says its own
+        throw new Error(lang === 'en' && typeof data.error === 'string' ? data.error : w.failed);
       }
       const next = { name, bio: form.bio.trim(), links, address: moved ? address : saved.address };
       setPageName(null);
@@ -199,16 +202,10 @@ export function ProfileCard({
       discard();
       stopEditing();
       // Inside the game, the game shows a new name once Orbit closes; otherwise the next time it loads.
-      setJustSaved(
-        !renamed
-          ? 'Saved. This is what people see now.'
-          : announceProfileName(name)
-            ? 'Saved. Close Orbit and everyone in the room sees your new name.'
-            : 'Saved. Your new name shows in the game the next time it loads.',
-      );
+      setJustSaved(!renamed ? w.saved : announceProfileName(name) ? w.savedInRoom : w.savedNextTime);
       window.setTimeout(() => setJustSaved(null), 6000);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Couldn’t save your profile. Try again.');
+      setError(lang === 'en' && cause instanceof Error ? cause.message : w.failed);
     } finally {
       setSaving(false);
     }
@@ -231,23 +228,25 @@ export function ProfileCard({
         status === 'ready' && !editing && !empty ? (
           <Button variant="outline" onClick={() => setEditing(true)} className="h-10 shrink-0 gap-2">
             <Pencil size={15} aria-hidden="true" />
-            Edit profile
+            <span dir={dir} lang={lang}>{w.edit}</span>
           </Button>
         ) : undefined
       }
       testId="profile-card"
     >
+      {/* The card's words and form read in their own direction; the name and what is above them stay as the page has them */}
+      <div className="contents" dir={dir} lang={lang}>
       {status === 'loading' && (
         <p className={styles.status} role="status">
-          Loading your profile…
+          {w.loading}
         </p>
       )}
       {status === 'error' && (
         <div className={styles.status} role="alert">
-          <p>We couldn’t load your profile.</p>
+          <p>{w.loadFailed}</p>
           <Button variant="outline" onClick={() => setAttempt((value) => value + 1)} className="h-10 gap-2">
             <RefreshCw size={14} aria-hidden="true" />
-            Try again
+            {w.retry}
           </Button>
         </div>
       )}
@@ -257,12 +256,11 @@ export function ProfileCard({
           {empty ? (
             <div className={styles.emptyState} data-testid="profile-empty">
               <p>
-                <strong>People don’t know much about you yet.</strong> Add a few words and your links, so people know who
-                you are when they meet you.
+                <strong>{w.unknownLead}</strong> {w.unknownText}
               </p>
               <Button onClick={() => setEditing(true)} className="h-11 gap-2 self-start px-5">
                 <Plus size={16} aria-hidden="true" />
-                Set up your profile
+                {w.setUp}
               </Button>
             </div>
           ) : (
@@ -275,7 +273,7 @@ export function ProfileCard({
             {justSaved ? (
               <span role="status">{justSaved}</span>
             ) : (
-              'This is what people see when they click you, and on your page.'
+              w.seenNow
             )}
           </p>
         </>
@@ -289,46 +287,46 @@ export function ProfileCard({
             void save();
           }}
         >
-          {restored && <DraftNotice onDiscard={cancel} />}
+          {restored && <DraftNotice onDiscard={cancel} restored={w.restored} discard={w.discard} />}
           <div className={styles.field}>
             <label className={styles.field}>
-              <span>Name</span>
+              <span>{w.name}</span>
               <Input
                 value={form.name}
                 maxLength={MAX_NAME_LENGTH}
                 autoComplete="nickname"
                 aria-describedby={pageName ? penId : undefined}
                 onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
-                placeholder="What people call you"
+                placeholder={w.namePlaceholder}
                 ref={nameRef}
               />
             </label>
             {pageName && (
               <p id={penId} className={styles.hint}>
-                Your page still says <bdi>{pageName}</bdi>. Saving shows this name there too.
+                {w.pageStillSays} <bdi>{pageName}</bdi>. {w.savingShows}
               </p>
             )}
           </div>
           <label className={styles.field}>
-            <span>About you</span>
+            <span>{w.about}</span>
             <Textarea
               rows={4}
               value={form.bio}
               onChange={(event) => setForm((current) => ({ ...current, bio: event.target.value }))}
-              placeholder="What you do, what you’re into, what people can talk to you about."
+              placeholder={w.aboutPlaceholder}
             />
           </label>
           <fieldset className={styles.field}>
-            <legend>Links</legend>
-            {form.links.length === 0 && <p className={styles.hint}>Your site, LinkedIn, GitHub, anything people can follow.</p>}
+            <legend>{w.links}</legend>
+            {form.links.length === 0 && <p className={styles.hint}>{w.linksHint}</p>}
             {form.links.map((link, index) => (
               <div key={index} className={styles.linkRow}>
-                <Input aria-label={`Link ${index + 1} label`} placeholder="Label, e.g. LinkedIn" value={link.label} onChange={(event) => updateLink(index, 'label', event.target.value)} />
-                <Input aria-label={`Link ${index + 1} address`} type="url" inputMode="url" placeholder="https://" value={link.url} onChange={(event) => updateLink(index, 'url', event.target.value)} />
+                <Input aria-label={w.linkLabel(index + 1)} placeholder={w.labelPlaceholder} value={link.label} onChange={(event) => updateLink(index, 'label', event.target.value)} />
+                <Input aria-label={w.linkAddress(index + 1)} dir="ltr" type="url" inputMode="url" placeholder="https://" value={link.url} onChange={(event) => updateLink(index, 'url', event.target.value)} />
                 <button
                   type="button"
                   className={styles.remove}
-                  aria-label={`Remove link ${index + 1}`}
+                  aria-label={w.removeLink(index + 1)}
                   onClick={() => setForm((current) => ({ ...current, links: current.links.filter((_, i) => i !== index) }))}
                 >
                   <Trash2 size={16} aria-hidden="true" />
@@ -342,13 +340,13 @@ export function ProfileCard({
               onClick={() => setForm((current) => ({ ...current, links: [...current.links, { label: '', url: '' }] }))}
             >
               <Plus size={15} aria-hidden="true" />
-              Add a link
+              {w.addLink}
             </Button>
           </fieldset>
           {saved.address && (
             <div className={styles.field}>
               <label className={styles.field}>
-                <span>Page address</span>
+                <span>{w.pageAddress}</span>
                 <span className={styles.address} dir="ltr">
                   <span aria-hidden="true">…/makers/</span>
                   <input
@@ -378,17 +376,18 @@ export function ProfileCard({
               {error}
             </p>
           )}
-          <p className={styles.explain}>People see this when they click you, and on your page.</p>
+          <p className={styles.explain}>{w.seen}</p>
           <div className={styles.actions}>
             <Button type="submit" disabled={saving} className="h-11 px-6">
-              {saving ? 'Saving…' : 'Save profile'}
+              {saving ? w.saving : w.save}
             </Button>
             <Button type="button" variant="outline" onClick={cancel} disabled={saving} className="h-11 px-5">
-              Cancel
+              {w.cancel}
             </Button>
           </div>
         </form>
       )}
+      </div>
     </ProfileFrame>
   );
 }
