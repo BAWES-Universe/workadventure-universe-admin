@@ -23,9 +23,14 @@ No server has to stop first and there is no new server setting. Deploy Orbit fir
 Going back to the Orbit before this one, after this one has served:
 
 - `20261231110000_discover_maker_pages_always_on` turns off a saved maker name that is the account's own. The older Orbit reads that as "page off", so those maker pages do not show until this Orbit serves again. Nothing is deleted.
+- A maker page that is off still holds the name and bio last typed on it, also where the profile has since changed or removed them, and turning it on there would publish them. As soon as this Orbit has stopped, bring those pages up to the profile (production data: the owner approves it first):
+  `UPDATE discover_makers m SET name='', bio=COALESCE((SELECT left(v.bio,280) FROM visit_cards v WHERE v.user_id=m.user_id),'') WHERE NOT m.enabled;`
+  A page that is off loses the name typed on it, so its maker types one to turn it on. Reload any game tab that was open before going back: a maker form left open saves what it loaded then.
 - It does not fill the new Library and pin columns; they stay empty for what it writes.
-- It does not know that a maker took their own item out of a Library, so a team manager can bring it back there. Once this Orbit serves again, go through these with their makers: `SELECT "id", "source_artifact_id" FROM "library_items" WHERE "withdrawn_at" IS NULL AND "maker_removed_at" IS NOT NULL;`
-- A hidden maker page that showed the account's own name, and was given a new name by an older Orbit, is on in that Orbit.
+- It does not know that a maker took their own item out of a Library, so a team manager can bring it back there, and it then takes the maker's publishes again once this Orbit serves. Once this Orbit serves again, go through these with their makers: `SELECT "id", "source_artifact_id" FROM "library_items" WHERE "withdrawn_at" IS NULL AND "maker_removed_at" IS NOT NULL;`
+- An item its maker takes out there is not marked as their own removal. Once this Orbit serves again, and before anyone restores it, mark the ones that were following, so that only the maker can (production data: the owner approves it first):
+  `UPDATE library_items SET follows_since=NULL, maker_removed_at=withdrawn_at WHERE withdrawn_at IS NOT NULL AND withdrawn_by_id=added_by_id AND maker_removed_at IS NULL AND follows_since IS NOT NULL AND platform_removed_at IS NULL;`
+- A maker page that is off and is given a new name by an older Orbit is on in that Orbit, by Save as well as by turning it on.
 
 ## Cutover for 0.5.14: in this order
 
