@@ -199,14 +199,12 @@ describe('L5: what was not handed to a route was not read', () => {
     expect(await world.engine.runNext('picture-check')).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
   });
 
-  it('audio or video the version has, with none handed over, is not covered either', async () => {
+  it('sound and video are not checked: a page with sound is decided on its text', async () => {
     const world = makeWorld();
-    // A route that can hear audio, so the only thing missing is the audio itself: nothing was handed over
-    world.routes.set('fake-a', 'model-a', { capabilities: { text: true, audio: true } });
     await world.goLive('discover-check', 'prov-a', 'model-a');
     world.gate.put(subjectOf('v2', TEXT, { contains: ['text', 'audio'], media: [] }));
     await world.engine.enqueue('discover-check', 'v2', 'fp-v2-1');
-    expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'eligible' } });
   });
 
   it('media past what is read at once counts as partly read', () => {
@@ -302,7 +300,7 @@ describe('I2: what is read of a version is bounded', () => {
     const world = await live();
     world.gate.put(subjectOf('big', 'x'.repeat(MAX_TEXT_CHARS + 500)));
     await world.engine.enqueue('discover-check', 'big', 'fp-big-1');
-    expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'eligible', reasonCode: 'coverage_incomplete' } });
     expect(world.routes.seen[0].input.text).toHaveLength(MAX_TEXT_CHARS);
     expect(world.routes.seen[0].input.textTruncated).toBe(true);
     const many = Array.from({ length: MAX_MEDIA_ITEMS + 3 }, (_, i) => ({ kind: 'image' as const, ref: `m${i}` }));

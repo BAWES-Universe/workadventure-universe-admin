@@ -19,8 +19,13 @@ replaced). There is nothing that turns the engine off or on.
 
 Nothing on the page needs doing once a model is in use.
 
-- **Unsure.** A community page the model is unsure of is not listed, unless a second model was chosen for it and passes it. No other AI is
-  asked.
+- **Unsure.** A community page the model is unsure of is listed (decided 31 Dec 2026: the check is not strict, people's reports find the
+  rest). So is a finding the model is less than 80% sure of (`REFUSE_AT` in `lib/decisions/ask.ts`, not yet tried on a real model), and a page
+  that could not all be read. The exception is a page that may hold a password or a key: it stays off. All of a
+  page's words are searched for one, not only what the model reads, and a page too big to open (over about 5 MB) stays off too. Sound and video are not checked. A
+  second model, where one was chosen, is still asked and can refuse.
+- **Refused.** The maker is told which kind it is: a scam, hateful or harassing, extreme violence or sexual content. Ordinary violence in games and stories is fine (31 Dec 2026). The kinds are asked in
+  the same one question, and how sure the model is that a page is bad at all is their sum, so doubt about which kind does not let it through.
 - **Slow or down.** A page waits and is tried again. A Brick asks the speaker.
 - **No repeated tests.** A model is tried on made-up items when it is added. It is not tested again by itself; wrong answers are found by
   people's reports (decided 31 Dec 2026).

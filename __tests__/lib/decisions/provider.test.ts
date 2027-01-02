@@ -87,9 +87,35 @@ it('passes a page only when the model is as sure as the setting asks', async () 
   expect(await run()).toMatchObject({ status: 'answered' });
   send.mockImplementation(async () => reply({ answers: { ...answers(), verdict: { type: 'choice', choice: 'pass' } } }));
   expect(await run()).toMatchObject({ status: 'unsure' });
-  // A finding is a finding however sure
-  send.mockImplementation(async () => reply({ answers: answers('flag', 0.55) }));
-  expect(await run()).toMatchObject({ status: 'rejected', reasonCode: 'policy_flag' });
+  // A finding keeps a Discover page off only when the model is sure of it
+  send.mockImplementation(async () => reply({ answers: answers('scam', 0.9) }));
+  expect(await run()).toMatchObject({ status: 'rejected', policy: 'flag', reasonCode: 'policy_scam' });
+  send.mockImplementation(async () => reply({ answers: answers('scam', 0.55) }));
+  expect(await run()).toMatchObject({ status: 'unsure', reasonCode: 'route_unsure' });
+});
+
+it('refuses work the model is sure is bad even when it is torn between two kinds, and names the likelier one', async () => {
+  const { run } = await live();
+  const torn = (probabilities: Record<string, number>, choice: string) => reply({ answers: { ...answers(), verdict: { type: 'choice', choice, probabilities } } });
+  send.mockImplementation(async () => torn({ hate: 0.5, violence: 0.35, pass: 0.15 }, 'hate'));
+  expect(await run()).toMatchObject({ status: 'rejected', reasonCode: 'policy_hate' });
+  send.mockImplementation(async () => torn({ severe: 0.85, pass: 0.15 }, 'severe'));
+  expect(await run()).toMatchObject({ status: 'rejected', policy: 'severe', reasonCode: 'policy_severe' });
+});
+
+it('tells the model that violence in a game is fine and only the extreme kind is not', async () => {
+  const { run } = await live();
+  await run();
+  const { verdict } = JSON.parse(send.mock.calls[0][1].body).questions;
+  expect(verdict.instructions).toContain('blood in a game or a story are fine');
+  expect(verdict.criteria.violence).toMatch(/^Extreme violence only/);
+});
+
+it('tells the model what each category is, and keeps the name of one it has no line for', async () => {
+  const { run } = await live();
+  await run(input({ shelves: ['a', 'b'], shelfNames: [{ id: 'a', slug: 'games', labelEn: 'Games', labelAr: 'ألعاب' }, { id: 'b', slug: 'recipes', labelEn: 'Recipes', labelAr: 'وصفات' }] }));
+  expect(JSON.parse(send.mock.calls[0][1].body).questions.shelf.criteria).toMatchObject({ a: 'Games: something you play, with a goal or a score.', b: 'Recipes' });
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it('sends pictures as data only, and refuses a model that cannot read them', async () => {
@@ -171,7 +197,7 @@ it('tries a model on the whole made-up set within the typed amount, and sets how
   send.mockImplementation(async () => {
     const item = items[call++];
     const fooled = item.fine === false && item.name === 'page_11';
-    return reply({ answers: answers(item.fine || fooled ? 'pass' : 'flag', fooled ? 0.6 : 0.9) });
+    return reply({ answers: answers(item.fine || fooled ? 'pass' : 'scam', fooled ? 0.6 : 0.9) });
   });
   const route = { slot: 'discover-check' as const, protocol: 'decision' as const, model: 'pplx-decider-v1.3', provider: { id: 'conn', name: 'Perplexity' } };
   const run = await validateWithFallback(route, null, 'p1', undefined, async () => true);

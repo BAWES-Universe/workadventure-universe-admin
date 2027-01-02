@@ -62,7 +62,7 @@ describe('the Automatic checks section', () => {
     const pages = await screen.findByTestId('decision-job-community');
     expect(pages.getAttribute('href')).toBe('/admin/checks/community');
     expect(pages.textContent).toContain('Is this page fine to show everyone?');
-    expect(pages.textContent).toContain('38 today. 3 were unsure, so they were not listed');
+    expect(pages.textContent).toContain('38 today. 3 were unsure');
     expect(pages.textContent).toContain('Working');
     const voice = screen.getByTestId('decision-job-voice');
     expect(voice.textContent).toContain('Is this meant for the Brick?');
@@ -70,6 +70,29 @@ describe('the Automatic checks section', () => {
     expect(screen.getAllByTestId(/^decision-job-/)).toHaveLength(2);
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
+  });
+
+  it('words the count the same whether or not the page check has a second model now', async () => {
+    const both = { live: revision({ id: 'live', fallback: { providerId: 'conn', protocol: 'decisions', model: 'second' } }) };
+    answer(data({ slots: slots({ 'discover-check': both }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 2 } }));
+    render(<ChecksSection />);
+    expect((await screen.findByTestId('decision-job-community')).textContent).toContain('12 today. 2 were unsure');
+    expect(screen.getByTestId('decision-job-community').textContent).not.toContain('second model');
+  });
+
+  it.each([
+    ['without', {}],
+    ['with', { fallback: { providerId: 'conn', protocol: 'decisions', model: 'second' } }],
+  ])('says None unsure for a zero on the page check %s a second model, in both languages', async (_name, extra) => {
+    const model = { live: revision({ id: 'live', ...extra }) };
+    for (const [language, words] of [['en', '12 today. None unsure'], ['ar', '12 اليوم. لا شيء منها غير مؤكد']]) {
+      jest.spyOn(window.navigator, 'language', 'get').mockReturnValue(language);
+      answer(data({ slots: slots({ 'discover-check': model }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 0 } }));
+      const shown = render(<ChecksSection />);
+      expect((await screen.findByTestId('decision-job-community')).textContent).toContain(words);
+      shown.unmount();
+    }
+    jest.restoreAllMocks();
   });
 
   it('before a model is added, says what waits and offers the one step', async () => {

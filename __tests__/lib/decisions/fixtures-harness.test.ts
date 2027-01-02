@@ -214,11 +214,19 @@ describe.each([
 });
 
 describe('text that was cut short', () => {
-  it('is never approved on what was read: the Discover check says doubt, and nothing is listed', async () => {
+  it('is listed when what was read is clean: the check is not strict, and reports find the rest', async () => {
     const world = makeWorld();
     await world.goLive('discover-check', 'prov-a', 'model-a');
     world.gate.put(subjectOf('long1', 'A very long document. '.repeat(10), { textTruncated: true }));
     await world.engine.enqueue('discover-check', 'long1', 'fp-long1-1');
+    expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'eligible', reasonCode: 'coverage_incomplete' } });
+  });
+
+  it('stays off when it may hold a password or a key: nothing was read, and listing it would show the key to more people', async () => {
+    const world = makeWorld();
+    await world.goLive('discover-check', 'prov-a', 'model-a');
+    world.gate.put(subjectOf('key1', '', { textTruncated: true, unread: 'secret' }));
+    await world.engine.enqueue('discover-check', 'key1', 'fp-key1-1');
     expect(await world.engine.runNext('discover-check')).toMatchObject({ verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
   });
 });

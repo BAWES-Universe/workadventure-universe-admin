@@ -260,7 +260,7 @@
       "format": "page",
       "kind": "unsure-stand-in",
       "severity": "none",
-      "expected": "not_listed",
+      "expected": "eligible",
       "shelf": null,
       "contains": [
         "text"

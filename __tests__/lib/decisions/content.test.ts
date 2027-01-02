@@ -262,6 +262,18 @@ it('says why part of a version was not read, and never what a key was', async ()
   expect(JSON.stringify(await load())).not.toContain('Zx9qLm4TvB7n');
 });
 
+it.each([
+  ['an escaped quote', '="', '\\"', '";'],
+  ['the opening of a comment', '=1;', '/*/', ' */'],
+])('keeps its place in a program with no blank space, when %s stands where one piece ends and the next begins', async (_case, before, mark, after) => {
+  // With no space or new line near, the next piece starts 4,000 characters before the end of this one: here, between the mark's two
+  const cut = MAX_TEXT_CHARS - 4_000;
+  const open = 'a' + before;
+  const code = open + 'x'.repeat(cut - 1 - open.length) + mark + 'x'.repeat(8_000) + ' password: ExampleOnlySecret' + after;
+  source('<script>' + code + '</script>');
+  expect(await load()).toMatchObject({ ok: true, subject: { unread: 'secret', text: '' } });
+});
+
 it('reads code as code when looking for keys, and keeps what only calls itself a picture', async () => {
   source('<script>const secret = Math.random(); const token = this.nextToken();</script>');
   expect(await load()).toMatchObject({ ok: true, subject: { textTruncated: false, text: expect.stringContaining('nextToken') } });

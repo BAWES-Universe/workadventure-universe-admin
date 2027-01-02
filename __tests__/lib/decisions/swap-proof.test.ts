@@ -60,7 +60,7 @@ describe('swapping the route by settings alone', () => {
     expect(await world.store.getJob(job?.id as string)).toMatchObject({ status: 'queued', revisionId: routeA });
     world.clock.now = new Date(world.clock.now.getTime() + BACKOFF_BASE_MS * 4);
     const last = await world.engine.runNext('discover-check');
-    expect(last).toMatchObject({ kind: 'committed', verdict: { kind: 'not_listed', reasonCode: 'doubt' } });
+    expect(last).toMatchObject({ kind: 'committed', verdict: { kind: 'eligible', reasonCode: 'route_unsure' } });
     expect(world.store.logs.at(-1)).toMatchObject({ revisionId: routeA, model: 'model-a' });
 
     // The whole sequence is in the change log, with who and when
