@@ -1,8 +1,8 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import LogoutButton from '@/app/admin/logout-button';
 import { RememberSeenPage, TakenBackOr } from '@/components/public-artifact-gone';
-import { rememberSeenPage, seenProofOf } from '@/lib/seen-pages';
+import { forgetSeenPages, rememberSeenPage, seenProofOf } from '@/lib/seen-pages';
 
 const usual = <p>This link is not available</p>;
 const answers = (takenBack: boolean) => jest.fn().mockResolvedValue({ json: async () => ({ takenBack }) });
@@ -35,6 +35,29 @@ describe('a shared link that no longer opens', () => {
     render(<TakenBackOr artifactId="a1">{usual}</TakenBackOr>);
     await waitFor(() => expect(global.fetch).toHaveBeenCalled());
     expect(screen.getByText('This link is not available')).toBeInTheDocument();
+    expect(screen.queryByTestId('publicArtifactTakenBack')).toBeNull();
+  });
+
+  it('checks each page on its own', async () => {
+    rememberSeenPage('a1', 'p1');
+    rememberSeenPage('a2', 'p2');
+    global.fetch = answers(true);
+    const view = render(<TakenBackOr artifactId="a1">{usual}</TakenBackOr>);
+    await screen.findByTestId('publicArtifactTakenBack');
+    global.fetch = answers(false);
+    view.rerender(<TakenBackOr artifactId="a2">{usual}</TakenBackOr>);
+    await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+    expect(screen.queryByTestId('publicArtifactTakenBack')).toBeNull();
+    expect(screen.getByText('This link is not available')).toBeInTheDocument();
+  });
+
+  it('goes by the proof held when the answer arrives', async () => {
+    rememberSeenPage('a1', 'p1');
+    let reply: (value: unknown) => void = () => {};
+    global.fetch = jest.fn().mockReturnValue(new Promise((resolve) => (reply = resolve)));
+    render(<TakenBackOr artifactId="a1">{usual}</TakenBackOr>);
+    forgetSeenPages();
+    await act(async () => reply({ json: async () => ({ takenBack: true }) }));
     expect(screen.queryByTestId('publicArtifactTakenBack')).toBeNull();
   });
 

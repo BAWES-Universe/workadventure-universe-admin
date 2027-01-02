@@ -11,7 +11,7 @@ import {
   getStoredSessionUser,
   storeClientSession,
 } from '@/lib/client-auth';
-import { rememberSeenPage, seenProofOf } from '@/lib/seen-pages';
+import { claimSeenPages, forgetSeenPages, rememberSeenPage, seenProofOf } from '@/lib/seen-pages';
 
 const SESSION_A = `orb_sess_v2_${'a'.repeat(64)}`;
 const SESSION_B = `orb_sess_v2_${'b'.repeat(64)}`;
@@ -51,6 +51,73 @@ describe('same-tab account switch', () => {
     window.sessionStorage.clear();
     signIn(after);
     expect(seenProofOf('page')).toBe(kept);
+  });
+
+  describe('with storage that only partly works', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+      // A completed sign-out resets the store
+      forgetSeenPages();
+    });
+    const failing = (method: 'getItem' | 'setItem' | 'removeItem', keys: string[]) => {
+      const real = Storage.prototype[method] as (this: Storage, key: string, value?: string) => string | null;
+      return jest.spyOn(Storage.prototype, method).mockImplementation(function (this: Storage, key: string, value?: string) {
+        if (this === window.localStorage && keys.includes(key)) throw new Error('storage unavailable');
+        return real.call(this, key, value) as never;
+      });
+    };
+
+    it('a change of person, list not removable', () => {
+      signIn('uuid-a');
+      rememberSeenPage('page', 'proof');
+      failing('removeItem', ['universe.seenPages']);
+      failing('setItem', ['universe.seenPages']);
+      signIn('uuid-b');
+      expect(seenProofOf('page')).toBeUndefined();
+      jest.restoreAllMocks();
+      signIn('uuid-b');
+      expect(seenProofOf('page')).toBeUndefined();
+    });
+
+    it('a sign-out, list not removable', () => {
+      rememberSeenPage('page', 'proof');
+      failing('removeItem', ['universe.seenPages']);
+      failing('setItem', ['universe.seenPages']);
+      forgetSeenPages();
+      expect(seenProofOf('page')).toBeUndefined();
+      jest.restoreAllMocks();
+      signIn('uuid-b');
+      expect(seenProofOf('page')).toBeUndefined();
+    });
+
+    it('a sign-in, owner not writable', () => {
+      rememberSeenPage('page', 'proof');
+      failing('setItem', ['universe.seenPagesOwner']);
+      signIn('uuid-a');
+      expect(seenProofOf('page')).toBeUndefined();
+      rememberSeenPage('later', 'proof');
+      jest.restoreAllMocks();
+      expect(seenProofOf('later')).toBeUndefined();
+      signIn('uuid-b');
+      expect(seenProofOf('page')).toBeUndefined();
+      expect(seenProofOf('later')).toBeUndefined();
+    });
+
+    it('the same person, nothing writable', () => {
+      signIn('uuid-a');
+      rememberSeenPage('page', 'proof');
+      failing('setItem', ['universe.seenPages', 'universe.seenPagesOwner']);
+      claimSeenPages('uuid-a');
+      expect(seenProofOf('page')).toBe('proof');
+    });
+
+    it('a sign-in, owner not readable', () => {
+      signIn('uuid-a');
+      rememberSeenPage('page', 'proof');
+      failing('getItem', ['universe.seenPagesOwner']);
+      signIn('uuid-a');
+      expect(seenProofOf('page')).toBeUndefined();
+    });
   });
 
   it('only keeps account state for a known, identical user', () => {
