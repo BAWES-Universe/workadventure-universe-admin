@@ -333,6 +333,8 @@ export async function PATCH(
     });
     let endedOffer: { id: string; toUserId: string } | null = null;
     const universe = updateData.slug === undefined && !passedOn ? await save(prisma) : await prisma.$transaction(async tx => {
+      // A waiting offer's row is held before anything takes the universe's, as accepting one does: the two then take turns
+      if (passedOn) await tx.$queryRaw`SELECT "id" FROM "ownership_offers" WHERE "universe_id" = ${id} FOR UPDATE`;
       const leave = updateData.slug === undefined ? null : await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
         (await tx.room.findMany({
           where: { world: { universeId: id } },

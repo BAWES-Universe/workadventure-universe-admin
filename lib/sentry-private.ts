@@ -112,15 +112,9 @@ function dropRequestAttributes(data: Record<string, unknown> | undefined) {
   if (data) for (const key of Object.keys(data)) if (REQUEST_ATTRIBUTE.test(key)) delete data[key];
 }
 
-/**
- * Opening a shared page, and asking whether it was taken back, send the proof that this browser was shown it
- * (lib/artifact-seen) in the body.
- */
-const SEEN_PROOF_ROUTE = /\/api\/artifacts\/[^/?#]+\/(?:open|taken-back)(?:[/?#]|$)/;
-
 export function scrubKeyRequest<E extends object>(event: E): E {
   const request = (event as { request?: { url?: string; data?: unknown; cookies?: unknown; headers?: unknown; query_string?: unknown } }).request;
-  const sensitiveRoute = (value: unknown) => isUntraced(value) || isDecisionRequest(value) || (typeof value === 'string' && (KEY_ROUTE.test(value) || SEEN_PROOF_ROUTE.test(value)));
+  const sensitiveRoute = (value: unknown) => isUntraced(value) || isDecisionRequest(value) || (typeof value === 'string' && KEY_ROUTE.test(value));
   const contexts = (event as { contexts?: { nextjs?: { request_path?: unknown }; trace?: { data?: Record<string, unknown> } } }).contexts;
   // A trace (beforeSendTransaction) also names its route, and keeps a copy of the request on its spans
   const traced = contexts?.trace?.data;

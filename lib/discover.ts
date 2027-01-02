@@ -1,7 +1,6 @@
 import { Prisma, type DiscoverItem, type DiscoverListing } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { MAX_TAGS, cleanTags, isTag } from '@/lib/discover-tags';
 import {
   CHOSEN_SHELF_SQL,
   DiscoverError,
@@ -10,9 +9,6 @@ import {
   resolveShelf,
   type ChoiceState,
   type ShelfSource,
-  CHOSEN_SECOND_SQL,
-  CHOSEN_TAGS_SQL,
-  resolveSecond,
 } from '@/lib/discover-shelves';
 import {
   isCantVerifyReason,
@@ -491,26 +487,7 @@ export function recheckDelayMs(epoch: number): number {
  *      · otherwise (checking, on Discover, needs changes, cannot be verified) it is left as it is.
  *  - A listing entering Checking clears the automatic shelf (it is worked out again); the maker's and Universe's choices stay.
  */
-export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null; keepReviews?: boolean } = {}): Promise<void> {
-  await bringInLine(tx, ref, options);
-  if (options.keepReviews) return;
-  const item = await tx.discoverItem.findUnique({ where: itemWhere(ref), select: { id: true } });
-  if (item) await closeSupersededReviews(tx, item.id, options.now ?? new Date());
-}
-
-/**
- * A request to look at a check's "no" is over once that "no" is not the answer there is any more (see refusalRevision): the page was taken off
- * Discover or unpublished, it is being checked again (a new version or title), or it was decided. Nobody has to answer it.
- */
-async function closeSupersededReviews(tx: Db, itemId: string, now: Date): Promise<void> {
-  const open = await tx.discoverCase.findMany({ where: { itemId, closedAt: null, heldRev: { startsWith: 'check:' } }, select: { number: true, heldRev: true } });
-  if (!open.length) return;
-  const refused = (await tx.discoverListing.findMany({ where: { itemId } })).filter(isRefused).flatMap((listing) => refusalForms(refusalRevision(listing)));
-  const over = open.filter((found) => !refused.includes(found.heldRev as string)).map((found) => found.number);
-  if (over.length) await tx.discoverCase.updateMany({ where: { number: { in: over }, closedAt: null }, data: { closedAt: now, nextAlertAt: null } });
-}
-
-async function bringInLine(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null }): Promise<void> {
+export async function reconcileDiscover(tx: Db, ref: ItemRef, options: { wordsChanged?: number; now?: Date; actorId?: string | null } = {}): Promise<void> {
   const actorId = options.actorId ?? null;
   await lockSubject(tx, ref);
   // The moment is taken when this step has the lock, not before waiting for it: every time it writes (a check asked for, an approval) is then
@@ -646,7 +623,7 @@ async function bringInLine(tx: Db, ref: ItemRef, options: { wordsChanged?: numbe
       await logListing(tx, item, started, found!.state, 'checking', null, actorId);
     }
   }
-  if (started) await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null, secondAutoId: null, autoTags: [] } });
+  if (started) await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
 }
 
 /**
@@ -717,20 +694,12 @@ export type ShelfInput = 'auto' | 'none' | { shelfId: string };
 export interface DiscoverInput {
   on?: boolean;
   shelf?: ShelfInput;
-  /** The optional second category. */
-  second?: ShelfInput;
-  /** The maker's tags, or "auto" to go back to the suggested ones. An empty list means none. */
-  tags?: 'auto' | string[];
 }
 
-const shelfInput = z.union([z.literal('auto'), z.literal('none'), z.string().uuid().transform((shelfId) => ({ shelfId }))]).optional();
-
-/** The body of the maker's request: a category is "auto", "none" or a shelf id; tags are "auto" or up to five known tags. */
+/** The body of the maker's request: "auto", "none" or a shelf id. */
 export const discoverFields = {
   on: z.boolean().optional(),
-  shelf: shelfInput,
-  second: shelfInput,
-  tags: z.union([z.literal('auto'), z.array(z.string().refine(isTag, 'Not a tag')).max(MAX_TAGS).transform(cleanTags)]).optional(),
+  shelf: z.union([z.literal('auto'), z.literal('none'), z.string().uuid().transform((shelfId) => ({ shelfId }))]).optional(),
 };
 export const discoverInputSchema = z.object(discoverFields).strict();
 
@@ -756,9 +725,7 @@ async function logShelf(tx: Db, before: DiscoverItem, after: DiscoverItem, level
   const retired = await retiredIds(tx);
   const from = resolveShelf(before, retired);
   const to = resolveShelf(after, retired);
-  const second = resolveSecond(after, to.shelfId, retired).shelfId;
-  const tags = after.tagsByMaker ? after.makerTags : after.autoTags;
-  await tx.discoverEvent.create({ data: { itemId: after.id, kind: level === 'lock' ? 'lock' : 'shelf', actorId, data: { level, from: from.shelfId, to: to.shelfId, source: to.source, second, tags } } });
+  await tx.discoverEvent.create({ data: { itemId: after.id, kind: level === 'lock' ? 'lock' : 'shelf', actorId, data: { level, from: from.shelfId, to: to.shelfId, source: to.source } } });
 }
 
 /**
@@ -767,36 +734,20 @@ async function logShelf(tx: Db, before: DiscoverItem, after: DiscoverItem, level
  * between shelves never republishes, never undoes a check and never restarts D13: only the shelf columns change.
  */
 export async function setOnDiscover(ref: ItemRef, input: DiscoverInput, actorId: string, now: Date = new Date()): Promise<DiscoverStatus> {
-  if (input.on === undefined && input.shelf === undefined && input.second === undefined && input.tags === undefined) throw new DiscoverError('nothing_to_change', 422, 'Say what to change.');
+  if (input.on === undefined && input.shelf === undefined) throw new DiscoverError('nothing_to_change', 422, 'Say whether it is on Discover, a shelf, or both.');
   await prisma.$transaction(async (tx) => {
     await lockSubject(tx, ref);
     const item = await ensureItem(tx, ref, now);
-    const picked = async (answer: ShelfInput): Promise<{ state: ChoiceState; shelfId: string | null }> => {
-      if (answer === 'auto') return { state: 'unanswered', shelfId: null };
-      if (answer === 'none') return { state: 'none', shelfId: null };
-      const shelf = await activeShelf(tx, answer.shelfId);
-      assertShelfFits(shelf, ref.kind);
-      return { state: 'shelf', shelfId: shelf.id };
-    };
-    // One request may change all three, so swapping the two categories never passes through a state where both are the same
-    const data: Prisma.DiscoverItemUncheckedUpdateInput = {};
-    let next: DiscoverItem = item;
     if (input.shelf !== undefined) {
-      const main = await picked(input.shelf);
-      const change = { makerShelfState: main.state, makerShelfId: main.shelfId };
-      Object.assign(data, change);
-      next = { ...next, ...change };
-    }
-    if (input.second !== undefined) {
-      const second = await picked(input.second);
-      if (second.shelfId && second.shelfId === resolveShelf(next, await retiredIds(tx)).shelfId) throw new DiscoverError('same_category', 422, 'The second category must differ from the main one.');
-      Object.assign(data, { makerSecondState: second.state, makerSecondId: second.shelfId });
-    }
-    if (input.tags !== undefined) {
-      Object.assign(data, input.tags === 'auto' ? { tagsByMaker: false, makerTags: [] } : { tagsByMaker: true, makerTags: cleanTags(input.tags) });
-    }
-    if (Object.keys(data).length) {
-      const saved = await tx.discoverItem.update({ where: { id: item.id }, data });
+      let choice: { makerShelfState: ChoiceState; makerShelfId: string | null };
+      if (input.shelf === 'auto') choice = { makerShelfState: 'unanswered', makerShelfId: null };
+      else if (input.shelf === 'none') choice = { makerShelfState: 'none', makerShelfId: null };
+      else {
+        const picked = await activeShelf(tx, input.shelf.shelfId);
+        assertShelfFits(picked, ref.kind);
+        choice = { makerShelfState: 'shelf', makerShelfId: picked.id };
+      }
+      const saved = await tx.discoverItem.update({ where: { id: item.id }, data: choice });
       await logShelf(tx, item, saved, 'maker', actorId);
     }
     if (input.on !== undefined && input.on !== item.onDiscover) {
@@ -879,15 +830,6 @@ export interface DiscoverStatus {
     /** Set by Universe: who is a role, never a person's id or name. */
     lock: { state: 'shelf' | 'none'; shelfId: string | null; by: 'universe'; at: string | null } | null;
   };
-  second: {
-    chosen: string | null;
-    source: 'maker' | 'auto' | null;
-    maker: { state: ChoiceState; shelfId: string | null };
-    auto: string | null;
-  };
-  tags: { chosen: string[]; source: 'maker' | 'auto' | null };
-  /** Only for a version a check refused (see isRefused): whether the maker can ask a person, has asked, or was answered "no". */
-  review?: ReviewState;
 }
 
 /**
@@ -941,12 +883,8 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
     }
   }
   const retired = new Set((await prisma.discoverShelf.findMany({ where: { retiredAt: { not: null } }, select: { id: true } })).map((shelf) => shelf.id));
-  const facts = item ?? { shelfAutoId: null, makerShelfState: 'unanswered', makerShelfId: null, lockState: 'unlocked', lockShelfId: null, secondAutoId: null, makerSecondState: 'unanswered', makerSecondId: null, tagsByMaker: false, makerTags: [] as string[], autoTags: [] as string[] };
+  const facts = item ?? { shelfAutoId: null, makerShelfState: 'unanswered', makerShelfId: null, lockState: 'unlocked', lockShelfId: null };
   const resolved = resolveShelf(facts, retired);
-  const also = resolveSecond(facts, resolved.shelfId, retired);
-  const second: DiscoverStatus['second'] = { chosen: also.shelfId, source: also.source, maker: { state: facts.makerSecondState as ChoiceState, shelfId: facts.makerSecondId }, auto: facts.secondAutoId };
-  const chosenTags = facts.tagsByMaker ? facts.makerTags : facts.autoTags;
-  const tags: DiscoverStatus['tags'] = { chosen: cleanTags(chosenTags), source: facts.tagsByMaker ? 'maker' : chosenTags.length ? 'auto' : null };
   const shelf: DiscoverStatus['shelf'] = {
     chosen: resolved.shelfId,
     source: resolved.source,
@@ -954,34 +892,33 @@ export async function discoverStatus(ref: ItemRef, now: Date = new Date()): Prom
     auto: facts.shelfAutoId,
     lock: item && item.lockState !== 'unlocked' ? { state: item.lockState as 'shelf' | 'none', shelfId: item.lockShelfId, by: 'universe', at: item.lockedAt?.toISOString() ?? null } : null,
   };
-  if (!item || !item.onDiscover || !candidate) return { itemId: item?.id ?? null, on: false, state: 'off', version: null, reason: null, shelf, second, tags };
-  if (candidate.version === null) return { itemId: item.id, on: true, state: 'not_listed', version: null, reason: reasonOf(candidate.whyNone), shelf, second, tags };
+  if (!item || !item.onDiscover || !candidate) return { itemId: item?.id ?? null, on: false, state: 'off', version: null, reason: null, shelf };
+  if (candidate.version === null) return { itemId: item.id, on: true, state: 'not_listed', version: null, reason: reasonOf(candidate.whyNone), shelf };
   // A maker who is banned from everywhere is in no list: said as "not listed", whatever the listing says (it is left as it is for when the ban ends)
-  if (candidate.banned) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: reasonOf('unavailable'), shelf, second, tags };
+  if (candidate.banned) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: reasonOf('unavailable'), shelf };
   const listing = item.listings.find((one) => one.versionNumber === candidate!.version);
   // A hold that reaches the item in the SAME snapshot decides what is said, whatever the stored listing says yet (the repair above, or the step that fans a hold out to a copy, may not have written it), whatever counter the
   // listing carries (a legacy writer may have ended and restored the publication again since) and even when the version has no listing at all (a legacy writer published a new version after the repair): the lists and the
   // queue already leave a held item out, so it is "needs changes" with the hold's reason, never "Checking" for a check nobody will be asked, and never "not listed" without the reason. A listing that is off from an earlier time (a version
   // that was published before, then ended, and published again by a legacy writer) is no exception: what it says is the old state, and the maker is told why the item is held.
-  if (hold) return { held: true, itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf, second, tags };
+  if (hold) return { held: true, itemId: item.id, on: true, state: 'needs_changes', version: candidate.version, reason: reasonOf(hold), shelf };
   // Only a listing that is there says where it stands; a version with none (and no hold) is simply not listed (never "Checking" with nothing queued)
-  if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf, second, tags };
+  if (!listing) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   // The listing and the counter come from one snapshot: a listing made under another counter than the publication has now (its publication was ended and restored by something that did not tell
   // Discover, after the repair above or when the repair could not run) says nothing about what is published now. It is not listed until the sweep (or the next read) has asked again
-  if (listing.gateGen !== gate) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf, second, tags };
+  if (listing.gateGen !== gate) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   // An approval or a question asked before a hold that reached this item was released (the release is in this snapshot, its fan-out to this item has not run yet) is not the one the queue will answer: it is asked again
   // by the next step, and until then it is not listed (a question asked after the release says "Checking" as before)
-  if (releasedAfter(listing, released) !== null) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf, second, tags };
+  if (releasedAfter(listing, released) !== null) return { itemId: item.id, on: true, state: 'not_listed', version: candidate.version, reason: null, shelf };
   // "On Discover since": told only while it is listed
   const since = listing.state === 'on_discover' && listing.listedAt ? { listedAt: listing.listedAt.toISOString() } : {};
-  const review = isRefused(listing) ? { review: await reviewOf(listing) } : {};
-  return { itemId: item.id, on: true, state: listing.state as ListingState, ...since, ...review, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf, second, tags };
+  return { itemId: item.id, on: true, state: listing.state as ListingState, ...since, version: candidate.version, reason: reasonOf(listing.reasonCode), shelf };
 }
 
 // ---- The check engine's side --------------------------------------------------------------------------------------
 
 export type CheckOutcome =
-  | { kind: 'pass'; /** The automatic shelf, when the check is sure of one. Never a Pick. */ shelfId?: string | null; secondId?: string | null; tags?: string[] }
+  | { kind: 'pass'; /** The automatic shelf, when the check is sure of one. Never a Pick. */ shelfId?: string | null }
   | { kind: 'needs_changes'; reason: NeedsChangesReason }
   | { kind: 'cant_verify'; reason: CantVerifyReason };
 
@@ -1118,17 +1055,11 @@ export type Accepted = { accepted: true; state: ListingState } | { accepted: fal
 
 /** A check's answer must be one of the three shapes, with a fixed reason where it has one: nothing a check sends is trusted as it comes. */
 function checkedOutcome(outcome: unknown): CheckOutcome {
-  const given = outcome as { kind?: unknown; reason?: unknown; shelfId?: unknown; secondId?: unknown; tags?: unknown } | null;
+  const given = outcome as { kind?: unknown; reason?: unknown; shelfId?: unknown } | null;
   switch (given?.kind) {
     case 'pass':
       if (given.shelfId !== undefined && given.shelfId !== null && (typeof given.shelfId !== 'string' || given.shelfId.length === 0)) throw new DiscoverError('invalid_outcome', 422, 'That is not an answer Discover knows.');
-      // The extras never make a pass invalid: anything that is not what it should be is left out
-      return {
-        kind: 'pass',
-        ...(given.shelfId !== undefined ? { shelfId: given.shelfId as string | null } : {}),
-        ...(typeof given.secondId === 'string' && given.secondId ? { secondId: given.secondId } : {}),
-        ...(Array.isArray(given.tags) ? { tags: cleanTags(given.tags.filter((tag): tag is string => typeof tag === 'string')) } : {}),
-      };
+      return { kind: 'pass', ...(given.shelfId !== undefined ? { shelfId: given.shelfId as string | null } : {}) };
     case 'needs_changes':
       if (!isNeedsChangesReason(given.reason)) throw new DiscoverError('invalid_reason', 422, 'That is not a reason Discover knows.');
       return { kind: 'needs_changes', reason: given.reason };
@@ -1152,7 +1083,7 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
   replace?: { jobId: string; claim: number; fingerprint: string; waitForPicture: boolean };
 }): Promise<Accepted> {
   const outcome = checkedOutcome(input.outcome);
-  const found = await (handover?.tx ?? prisma).discoverListing.findUnique({ where: { id: input.listingId }, select: { itemId: true, item: { select: { artifactId: true, brickTemplateId: true } } } });
+  const found = await (handover?.tx ?? prisma).discoverListing.findUnique({ where: { id: input.listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
   if (!found) return { accepted: false, why: 'stale' };
   const ref = refOf(found.item);
   const apply = async (tx: Db): Promise<Accepted> => {
@@ -1218,14 +1149,8 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
       // A later answer that keeps it listed (another shelf, say) keeps the time it went on Discover
       const listedAt = listing.state === 'on_discover' ? listing.listedAt ?? now : now;
       await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'on_discover', reasonCode: null, heldReason: null, checkQueuedAt: null, askedGen: clock, listedAt } });
-      // The second category is an extra: one that is gone, retired or does not fit is left out, never a reason to refuse the pass
-      let autoSecond = outcome.secondId ?? null;
-      if (autoSecond) {
-        const also = await tx.discoverShelf.findUnique({ where: { id: autoSecond }, select: { artifactsOnly: true, retiredAt: true } });
-        if (!also || also.retiredAt || (also.artifactsOnly && ref.kind !== 'artifact') || autoSecond === autoShelf) autoSecond = null;
-      }
       if (outcome.shelfId !== undefined) {
-        const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf, secondAutoId: autoSecond, autoTags: cleanTags(outcome.tags ?? []) } });
+        const saved = await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: autoShelf } });
         await logShelf(tx, item, saved, 'auto', null);
       }
       await logListing(tx, item, listing, listing.state, 'on_discover', null, null);
@@ -1237,19 +1162,9 @@ export async function acceptCheckResult(input: { listingId: string; epoch: numbe
       data: { state, reasonCode: outcome.reason, checkQueuedAt: null, askedGen: null, listedAt: null, ...(outcome.kind === 'needs_changes' ? { heldReason: outcome.reason } : {}) },
     });
     await logListing(tx, item, listing, listing.state, state, outcome.reason, null);
-    // The maker's Brick says so once (lib/discover-notices): for a page, and only for a "no" a person can act on
-    if (ref.kind === 'artifact' && isRefused({ state, reasonCode: outcome.reason, heldReason: outcome.kind === 'needs_changes' ? outcome.reason : null })) {
-      await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'notice', data: { version: listing.versionNumber, reason: outcome.reason } } });
-    }
     return { accepted: true as const, state };
   };
-  const answer = async (tx: Db): Promise<Accepted> => {
-    const said = await apply(tx);
-    // A second look can replace a "no" that somebody asked about
-    if (said.accepted) await closeSupersededReviews(tx, found.itemId, askedNow ?? new Date());
-    return said;
-  };
-  return handover ? answer(handover.tx) : prisma.$transaction(answer);
+  return handover ? apply(handover.tx) : prisma.$transaction(apply);
 }
 
 /**
@@ -1268,7 +1183,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
     await reconcileDiscover(tx, ref, askedNow ? { now: askedNow } : {});
     const now = askedNow ?? new Date();
     const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
-    if (!listing || !isRefused(listing) || !refusalForms(refusalRevision(listing)).includes(revision)) return false;
+    if (!listing || listing.state !== 'needs_changes' || !listing.heldReason || refusalRevision(listing) !== revision) return false;
     const eligible = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
       SELECT l.id FROM discover_listings l JOIN discover_items i ON i.id = l.item_id AND i.on_discover
       LEFT JOIN artifacts a ON a.id = i.artifact_id
@@ -1280,7 +1195,7 @@ export async function approveRefused(listingId: string, revision: string, adminI
       where: { id: listing.id },
       data: { state: 'on_discover', reasonCode: null, heldReason: null, epoch: listing.epoch + 1, checkQueuedAt: null, askedGen: clock, listedAt: now },
     });
-    await logListing(tx, item, listed, listing.state, 'on_discover', null, adminId);
+    await logListing(tx, item, listed, 'needs_changes', 'on_discover', null, adminId);
     await record?.(tx);
     return true;
   });
@@ -1320,9 +1235,8 @@ export async function recheckListing(listingId: string, askedNow?: Date, expecte
     }
     const { released } = reaching;
     const next = await tx.discoverListing.update({ where: { id: listing.id }, data: { state: 'checking', reasonCode: null, epoch, ...asked(now, epoch, askedAtTick(clock, released), gate), listedAt: null } });
-    await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null, secondAutoId: null, autoTags: [] } });
+    await tx.discoverItem.update({ where: { id: item.id }, data: { shelfAutoId: null } });
     await logListing(tx, item, next, 'cant_verify', 'checking', null, null);
-    await closeSupersededReviews(tx, item.id, now);
     return true;
   });
 }
@@ -1400,70 +1314,9 @@ async function afterCommit<T>(follow: Promise<T>): Promise<T> {
   }
 }
 
-/**
- * A check's "no" as something a person can be asked about: which listing and which answer it was. A new question is another one, and so is
- * another finding on the same question (a second check can replace the first one's): a person only ever decides on what they were shown.
- */
-export const refusalRevision = (listing: { id: string; epoch: number; reasonCode: string | null }): string => `check:${listing.id}:${listing.epoch}:${listing.reasonCode ?? ''}`;
+/** A check's "no" as something a person can be asked about: which listing and which answer it was (a new question is another one). */
+export const refusalRevision = (listing: { id: string; epoch: number }): string => `check:${listing.id}:${listing.epoch}`;
 export const isRefusalRevision = (revision: string | null): revision is string => !!revision?.startsWith('check:');
-/**
- * How a case about this "no" may be written: as now, or as one still open was written before the finding was part of it (check:listing:question).
- * Without the second, an appeal that was waiting at the release would close unanswered.
- */
-export const refusalForms = (revision: string): string[] => (isRefusalRevision(revision) ? [revision, revision.split(':', 3).join(':')] : [revision]);
-
-type Answered = Pick<DiscoverListing, 'state' | 'reasonCode' | 'heldReason'>;
-
-/**
- * A check's "no" that the maker can ask a person about: it broke a rule (its verdict is kept in held_reason, which a hold that Universe put
- * does not set), or it may hold a password or a key. Anything else that "could not be verified" has no answer to disagree with.
- */
-export const isRefused = (listing: Answered): boolean =>
-  (listing.state === 'needs_changes' && !!listing.heldReason) || (listing.state === 'cant_verify' && listing.reasonCode === 'secret_found');
-
-/**
- * A person looked at this finding on this version and kept it off: there is no second request for it. Kept as an event, so it holds however
- * the case row is used later. Another finding on the same version (its title changed and the check found something else) is another question.
- */
-export async function keptOff(db: Pick<Db, 'discoverEvent'>, listing: Pick<DiscoverListing, 'id' | 'itemId' | 'reasonCode'>): Promise<Date | null> {
-  const found = await db.discoverEvent.findFirst({
-    where: { itemId: listing.itemId, listingId: listing.id, kind: 'review', data: { path: ['reason'], equals: listing.reasonCode ?? '' } },
-    orderBy: { createdAt: 'desc' },
-    select: { createdAt: true },
-  });
-  return found?.createdAt ?? null;
-}
-
-/** Where the maker's request stands for a refused version: they can still ask, they asked (and when), or a person kept it off. */
-export type ReviewState = { state: 'open' } | { state: 'asked' | 'kept_off'; at: string };
-
-async function reviewOf(listing: DiscoverListing): Promise<ReviewState> {
-  const kept = await keptOff(prisma, listing);
-  if (kept) return { state: 'kept_off', at: kept.toISOString() };
-  const asked = await prisma.discoverCase.findFirst({
-    where: { itemId: listing.itemId, closedAt: null, reviewAt: { not: null }, heldRev: { in: refusalForms(refusalRevision(listing)) } },
-    select: { reviewAt: true },
-  });
-  return asked?.reviewAt ? { state: 'asked', at: asked.reviewAt.toISOString() } : { state: 'open' };
-}
-
-/**
- * A person keeps a check's "no" as it is. Written only while that answer is still the one there (the person was shown it); the case is closed
- * either way, by `record`, in the same step.
- */
-export async function keepRefused(listingId: string, revision: string, adminId: string, record: RecordCaseAction): Promise<void> {
-  const found = await prisma.discoverListing.findUnique({ where: { id: listingId }, select: { item: { select: { artifactId: true, brickTemplateId: true } } } });
-  await prisma.$transaction(async (tx) => {
-    if (found) {
-      await lockSubject(tx, refOf(found.item));
-      const listing = await tx.discoverListing.findUnique({ where: { id: listingId } });
-      if (listing && isRefused(listing) && refusalForms(refusalRevision(listing)).includes(revision)) {
-        await tx.discoverEvent.create({ data: { itemId: listing.itemId, listingId, kind: 'review', actorId: adminId, data: { version: listing.versionNumber, reason: listing.reasonCode } } });
-      }
-    }
-    await record(tx);
-  });
-}
 
 /** Serialize the maker's request with a hold/release. A check that could not finish is not something to review; a check that said no is. */
 export async function reviewableListing(tx: Db, itemId: string, ownerId: string): Promise<{ listingId: string; revision: string | null } | null> {
@@ -1494,10 +1347,8 @@ export async function reviewableListing(tx: Db, itemId: string, ownerId: string)
     reaching = await reachingHolds(tx, ref);
   }
   if (!item.universeHold && !heldBy(reaching)) {
-    // Nobody holds it: what is left to ask a person about is a check that said no to what is published now (see isRefused)
-    const refused = item.onDiscover
-      ? await tx.discoverListing.findFirst({ where: { itemId, OR: [{ state: 'needs_changes', heldReason: { not: null } }, { state: 'cant_verify', reasonCode: 'secret_found' }] }, select: { id: true, epoch: true, reasonCode: true } })
-      : null;
+    // Nobody holds it: what is left to ask a person about is a check that said no to what is published now
+    const refused = item.onDiscover ? await tx.discoverListing.findFirst({ where: { itemId, state: 'needs_changes', heldReason: { not: null } }, select: { id: true, epoch: true } }) : null;
     return refused ? { listingId: refused.id, revision: refusalRevision(refused) } : null;
   }
   // A listing held back only because of how it was copied (a chain longer than the limit, no hold of anybody on it) has nothing a review could
@@ -1528,8 +1379,8 @@ export async function holdListing(listingId: string, reason: NeedsChangesReason,
     const item = await tx.discoverItem.update({ where: { id: listing.itemId }, data: { universeHold: reason } });
     await rememberHold(tx, ref, reason);
     await tx.discoverEvent.create({ data: { itemId: item.id, listingId: listing.id, kind: 'hold', actorId: adminId, data: { version: listing.versionNumber, reason } } });
-    // The published version (if any) is held now, in this step. A Hold made from a request to look at a check's "no" marks that case below
-    await reconcileDiscover(tx, ref, { now, actorId: adminId, keepReviews: true });
+    // The published version (if any) is held now, in this step
+    await reconcileDiscover(tx, ref, { now, actorId: adminId });
     await record?.(tx);
     const after = await tx.discoverListing.findUnique({ where: { id: listingId } });
     return after?.state === 'needs_changes';
@@ -1653,15 +1504,11 @@ export interface ListedItem {
   listedAt: Date;
   /** The shelf it sits on, or null: shown in New only. */
   shelfId: string | null;
-  secondShelfId: string | null;
-  tags: string[];
 }
 
 export interface ListOptions {
   /** A shelf id, or "new" for everything that is On Discover, newest first. */
   shelf: string;
-  /** Only what carries this tag. */
-  tag?: string;
   limit?: number;
   /** Where the last page ended. */
   after?: { listedAt: Date; listingId: string } | null;
@@ -1764,18 +1611,10 @@ export function discoverListingSql(now: Date): Prisma.Sql {
     LEFT JOIN "brick_templates" t ON t."id" = i."brick_template_id"
     LEFT JOIN "bots" b ON b."id" = t."bot_id"
     LEFT JOIN "discover_shelves" sh ON sh."id" = ${CHOSEN_SHELF_SQL} AND sh."retired_at" IS NULL
-    LEFT JOIN "discover_shelves" sh2 ON sh2."id" = ${CHOSEN_SECOND_SQL} AND sh2."retired_at" IS NULL AND sh2."id" <> sh."id"
     WHERE l."state" = 'on_discover' AND l."listed_at" IS NOT NULL
       AND ${stillEligibleSql(now)}
       AND ${notHeldSql()}
       AND NOT ${staleSql()}`;
-}
-
-/** A category holds what has it as its main one or its second; a tag narrows that further. */
-export function shelfClause(options: Pick<ListOptions, 'shelf' | 'tag'>): Prisma.Sql {
-  const shelf = options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND (sh."id" = ${options.shelf} OR sh2."id" = ${options.shelf})`;
-  const tag = options.tag ? Prisma.sql`AND ${options.tag} = ANY(${CHOSEN_TAGS_SQL})` : Prisma.empty;
-  return Prisma.sql`${shelf} ${tag}`;
 }
 
 /**
@@ -1786,10 +1625,10 @@ export function shelfClause(options: Pick<ListOptions, 'shelf' | 'tag'>): Prisma
  */
 export async function listOnDiscover(options: ListOptions, now: Date = new Date(), filter: Prisma.Sql = Prisma.empty): Promise<{ items: ListedItem[]; next: { listedAt: Date; listingId: string } | null }> {
   const limit = Math.max(1, Math.min(options.limit ?? 24, 100));
-  const onShelf = shelfClause(options);
+  const onShelf = options.shelf === 'new' ? Prisma.empty : Prisma.sql`AND sh."id" = ${options.shelf}`;
   const after = options.after ? Prisma.sql`AND (l."listed_at", l."id") < (${options.after.listedAt}, ${options.after.listingId})` : Prisma.empty;
-  const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null; second_shelf_id: string | null; tags: string[] }>>(Prisma.sql`
-    SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id, sh2."id" AS second_shelf_id, ${CHOSEN_TAGS_SQL} AS tags
+  const rows = await prisma.$queryRaw<Array<{ listing_id: string; artifact_id: string | null; brick_template_id: string | null; version_number: number; listed_at: Date; shelf_id: string | null }>>(Prisma.sql`
+    SELECT l."id" AS listing_id, i."artifact_id", i."brick_template_id", l."version_number", l."listed_at", sh."id" AS shelf_id
     ${discoverListingSql(now)}
       ${onShelf}
       ${filter}
@@ -1804,8 +1643,6 @@ export async function listOnDiscover(options: ListOptions, now: Date = new Date(
     version: row.version_number,
     listedAt: row.listed_at,
     shelfId: row.shelf_id,
-    secondShelfId: row.second_shelf_id,
-    tags: row.tags,
   }));
   const last = page[page.length - 1];
   return { items, next: rows.length > limit && last ? { listedAt: last.listed_at, listingId: last.listing_id } : null };

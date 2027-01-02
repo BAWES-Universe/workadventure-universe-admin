@@ -1,5 +1,3 @@
-import { UNSETTLED_KEY as SEEN_PAGES_UNSETTLED_KEY, claimSeenPages } from './seen-pages';
-
 export const SESSION_STORAGE_KEY = 'orbit_session_v2';
 export const SESSION_EXPIRES_KEY = 'orbit_session_v2_expires';
 /** Universe user uuid the stored session belongs to, recorded at login. */
@@ -99,10 +97,7 @@ export function getStoredSessionUser(): string | null {
 export function purgeAccountState(): void {
   if (typeof window === 'undefined') return;
   clearClientSession();
-  // The opened-pages state outlives the clear
-  const held = window.sessionStorage.getItem(SEEN_PAGES_UNSETTLED_KEY);
   window.sessionStorage.clear();
-  if (held) window.sessionStorage.setItem(SEEN_PAGES_UNSETTLED_KEY, held);
   const localKeys: string[] = [];
   for (let index = 0; index < window.localStorage.length; index++) {
     const key = window.localStorage.key(index);
@@ -136,7 +131,6 @@ export function adoptHandshakeSession(incoming: HandshakeSession): { accountChan
   const sameAccount = belongsToHandshakeUser(getStoredSessionUser(), incoming.userUuid);
   if (sameAccount) clearClientSession();
   else purgeAccountState();
-  claimSeenPages(incoming.userUuid);
   if (previousSessionId && previousSessionId !== incoming.sessionId) {
     void fetch('/api/auth/logout', {
       method: 'POST',
