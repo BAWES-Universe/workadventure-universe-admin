@@ -3,7 +3,16 @@
 import { History } from 'lucide-react';
 
 /** Shown when a form came back with what was typed earlier, so nothing is replaced without saying so. */
-export function DraftNotice({ onDiscard }: { onDiscard: () => void }) {
+export function DraftNotice({
+  onDiscard,
+  restored = 'Restored what you typed earlier.',
+  discard = 'Discard draft',
+}: {
+  onDiscard: () => void;
+  /** The two lines, for a screen that has them in another language. */
+  restored?: string;
+  discard?: string;
+}) {
   return (
     <div
       role="status"
@@ -12,10 +21,10 @@ export function DraftNotice({ onDiscard }: { onDiscard: () => void }) {
     >
       <span className="flex items-center gap-2">
         <History className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-        Restored what you typed earlier.
+        {restored}
       </span>
       <button type="button" onClick={onDiscard} className="shrink-0 font-medium text-primary hover:underline">
-        Discard draft
+        {discard}
       </button>
     </div>
   );

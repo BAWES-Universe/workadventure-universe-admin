@@ -9,6 +9,43 @@ or this list drift apart, so what a reviewer reads is what `prisma migrate deplo
 - `prisma migrate deploy` is the only command used to deploy. It never resets, never drops anything that is not in a migration's own SQL, and stops at the first
   migration that fails (a failed one is recorded and the next deploy refuses until it is looked at).
 
+## Cutover for 0.5.15: in this order
+
+No server has to stop first and there is no new server setting. Deploy Orbit first; the game's release follows it. The 6 new migrations are every name in `prisma/migration-manifest.json` that the live `main` does not have: `20261231102000_discover_reason_causes`, `20261231103000_library_follows`, `20261231105500_maker_words_from_older_orbit`, `20261231110000_discover_maker_pages_always_on`, `20261231132000_profile_pin_order` and `20270101080000_picture_heavy_games_again`.
+
+1. Take a database backup.
+2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
+3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
+4. At least three minutes after the last old Orbit stopped, put back in line the pictures it may have used up while both ran (production data: the owner approves it first):
+   `UPDATE preview_jobs j SET state='waiting',tries=0,lease=NULL,lease_until=NULL,not_before=now() WHERE j.kind='still' AND j.method=3 AND (j.state='rest' OR (j.state IN ('waiting','running') AND j.tries>0 AND (j.lease_until IS NULL OR j.lease_until<=now())) OR (j.state='done' AND (EXISTS(SELECT 1 FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id WHERE v.id=j.target AND v.blank AND a.kind='app') OR EXISTS(SELECT 1 FROM library_item_versions l JOIN library_items i ON i.id=l.item_id WHERE l.id=j.target AND i.kind='app'))));`
+   A team's copy does not say whether its card is a title, so every finished team app picture is taken again.
+
+Going back to the Orbit before this one, after this one has served:
+
+Before the older Orbit serves, put two guards in the database (production data: the owner approves it first):
+
+```sql
+CREATE FUNCTION hold_maker_saves() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'maker pages cannot be saved while Orbit is rolled back'; END $$;
+CREATE TRIGGER discover_makers_held BEFORE INSERT OR UPDATE OF bio ON discover_makers FOR EACH ROW EXECUTE FUNCTION hold_maker_saves();
+CREATE FUNCTION mark_maker_withdrawal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.maker_removed_at := NEW.withdrawn_at; NEW.follows_since := NULL; RETURN NEW; END $$;
+CREATE TRIGGER library_items_maker_withdrawal BEFORE UPDATE ON library_items FOR EACH ROW WHEN (OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL AND NEW.withdrawn_by_id = NEW.added_by_id AND NEW.platform_removed_at IS NULL) EXECUTE FUNCTION mark_maker_withdrawal();
+```
+
+- The first one: a maker page keeps its own copy of a name and bio, which the older game's form offers even after the profile has changed or removed them, and saving there would publish them. While the guard is in place that form says it could not save, so to take words off a page that is on, hide it. Hiding still works, and so does saving a profile.
+- The second one: the older Orbit does not note that a maker took their own item out of a Library. The guard notes it as it happens, so that only the maker can put the item back once this Orbit serves again, and no later publish reaches it.
+- Once this Orbit serves again and no container of the older one is running, drop both. Until then this Orbit cannot make a maker page or change an address either:
+
+```sql
+DROP TRIGGER discover_makers_held ON discover_makers; DROP FUNCTION hold_maker_saves();
+DROP TRIGGER library_items_maker_withdrawal ON library_items; DROP FUNCTION mark_maker_withdrawal();
+```
+
+What else differs:
+
+- `20261231110000_discover_maker_pages_always_on` turns off a saved maker name that is the account's own. The older Orbit reads that as "page off", so those maker pages do not show until this Orbit serves again. Nothing is deleted.
+- It does not fill the new Library and pin columns; they stay empty for what it writes.
+- A team manager on the older Orbit can still bring back an item its maker had taken out. Once this Orbit serves again, go through these with their makers: `SELECT "id", "source_artifact_id" FROM "library_items" WHERE "withdrawn_at" IS NULL AND "maker_removed_at" IS NOT NULL;`
+
 ## Cutover for 0.5.14: in this order
 
 No server has to stop first. There is no new migration and no new server setting.
@@ -742,11 +779,25 @@ the statements it sends keep working against the new columns, which are all null
 304. `20261230213000_file_origin_copies`
 305. `20261231100000_brick_device_longer_keys`
 306. `20261231101000_file_origin_deleted_files`
-307. `20261231105000_own_cover_moves_with_page`
-308. `20261231200000_draw_previews_again`
+307. `20261231102000_discover_reason_causes`
+308. `20261231103000_library_follows`
+309. `20261231105000_own_cover_moves_with_page`
+310. `20261231105500_maker_words_from_older_orbit`
+311. `20261231110000_discover_maker_pages_always_on`
+312. `20261231132000_profile_pin_order`
+313. `20261231200000_draw_previews_again`
+314. `20270101080000_picture_heavy_games_again`
 <!-- migrations:end -->
 
+**Games that got only a title for a picture (`20270101080000_picture_heavy_games_again`).** It changes no table: it puts their picture jobs back in the line, to start a quarter of an hour later so the Orbit being replaced cannot spend them. Look for the new pictures from then on. A page whose new try fails keeps the picture it had. An old Orbit still running can use up a job before or after this, so step 4 of "Cutover for 0.5.15" checks once more after it has stopped.
+
+**Maker pages across the change of Orbit (`20261231105500_maker_words_from_older_orbit`).** It adds one trigger on `discover_makers` and one on `users`, and rewrites no row, so that what an older Orbit saves during the deploy or after a rollback stays in step with the profile. It runs before the copy in `20261231110000`. It waits at most five seconds for its lock: if it gives up, run `prisma migrate resolve --rolled-back 20261231105500_maker_words_from_older_orbit`, then deploy again. The maker form of a game from before one profile can still change the page address; a name or line changed there is refused, says it was not saved, and is written in the profile instead. The copy in `20261231110000` first waits, at most five seconds, for a save the older Orbit is making. If it gives up, or the database ends it in a deadlock, nothing of it is applied (Prisma then only says that the current transaction is aborted): run `prisma migrate resolve --rolled-back 20261231110000_discover_maker_pages_always_on`, then deploy again.
+
+**The pinned creation at the top of a page (`20261231132000_profile_pin_order`).** It adds one nullable column to `daily_profile_pins`, so no row is rewritten. It waits at most five seconds for its lock and fails rather than hold up writes: run `prisma migrate resolve --rolled-back 20261231132000_profile_pin_order`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the column empty.
+
 **A file from an encrypted chat stays marked through Deleted files (`20261231101000_file_origin_deleted_files`).** It replaces two trigger functions so that a copy written after the marked file was deleted gets the mark, and a copy waiting in Deleted files gets it too, then marks what is already there. It changes no table; an older Orbit keeps working.
+
+**Discover reasons and a Library that follows Publish (`20261231102000_discover_reason_causes`, `20261231103000_library_follows`).** The first widens the list of reasons on `discover_listings` and sends the versions refused only for the check's own doubt to be asked again; the second adds two nullable columns to `library_items`, so no row is rewritten. Both wait at most five seconds for their lock and fail rather than hold up writes: run `prisma migrate resolve --rolled-back <migration name>`, then deploy again in a quieter moment. An older Orbit still serving during the deploy, or after a rollback, leaves the new columns empty.
 
 **An uploaded cover moves with its page (`20261231105000_own_cover_moves_with_page`).** It replaces one trigger function and touches no row. A writer that changes a page's file without naming its pictures is now refused when they include the owner's uploaded cover, so an older Orbit cannot throw the upload away; its change fails and is rolled back whole.
 

@@ -65,6 +65,14 @@ export async function finishPreview(job: PreviewJob, success: boolean): Promise<
   });
 }
 
+/** Gives a claimed job back with its try unspent: nothing was tried. */
+export async function postponePreview(job: PreviewJob): Promise<void> {
+  await prisma.previewJob.updateMany({
+    where: { ...job, state: 'running' },
+    data: { state: 'waiting', tries: job.tries - 1, lease: null, leaseUntil: null, notBefore: new Date(Date.now() + 30_000) },
+  });
+}
+
 // Newest missing rows first. The unique constraint is the durable cursor, including exhausted attempts.
 export async function backfillPreviews(): Promise<void> {
   await prisma.$executeRaw`

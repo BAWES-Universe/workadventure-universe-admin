@@ -8,10 +8,13 @@ import { Textarea } from '@/components/ui/textarea';
 import { authenticatedFetch } from '@/lib/client-auth';
 import { DraftNotice } from './draft-notice';
 import { useDraft } from '../hooks/use-draft';
+import { clearDraft } from '@/lib/drafts';
 import { announceProfileName, gameMaxNameLength, openLinkInGame, useLinksOpeningInGame } from './orbit-bridge';
 import { useMyWoka } from '../admin-bootstrap-context';
+import { englishProfileWords, useProfileWords, type ProfileWords } from './profile-words';
 import { KindIcon } from './ds';
 import { nameColour } from '@/lib/name-colour';
+import { PROFILE_FIELDS, sameField } from '@/lib/profile-fields';
 import styles from './profile-card.module.css';
 
 export interface ProfileLink {
@@ -22,27 +25,69 @@ interface Profile {
   name: string;
   bio: string;
   links: ProfileLink[];
+  /** The web address of your page: the part after /makers/. Empty where there is no page. */
+  address: string;
 }
 
-const EMPTY: Profile = { name: '', bio: '', links: [] };
+const EMPTY: Profile = { name: '', bio: '', links: [], address: '' };
 /** The server's limit; inside the game, the game's own (usually shorter) limit applies. */
 const MAX_NAME_LENGTH = 64;
 
+// Where this tab keeps what was typed and not saved. The card before this one would put the whole of such a draft back,
+// so that going back to that Orbit cannot undo a later save, this one writes under its own key and removes the other
+const DRAFT_KEY = 'visit-card-v2';
+const OLD_DRAFT_KEY = 'visit-card';
+
+/** The shape of a page address; the server also keeps some words for itself. */
+const ADDRESS = /^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/;
+
+/** A profile as the server answers it; anything it leaves out is as `otherwise` has it. */
+function asProfile(data: Record<string, unknown>, otherwise: Profile): Profile {
+  return {
+    name: typeof data.name === 'string' ? data.name : otherwise.name,
+    bio: typeof data.bio === 'string' ? data.bio : data.bio === null ? '' : otherwise.bio,
+    links: Array.isArray(data.links) ? data.links : otherwise.links,
+    address: typeof data.address === 'string' ? data.address : otherwise.address,
+  };
+}
+
+/**
+ * Typed words moved onto a newer profile: a field stays as typed only when it was changed here and nowhere else since `base` was loaded.
+ * Everything else reads as the profile does now.
+ */
+function rebase(typed: Profile, base: Profile, now: Profile): Profile {
+  const next = { ...now };
+  for (const field of PROFILE_FIELDS) {
+    if (!sameField(field, typed[field], base[field]) && sameField(field, now[field], base[field])) Object.assign(next, { [field]: typed[field] });
+  }
+  return next;
+}
+
+/** A draft keeps what was loaded beside what was typed over it. */
+type Draft = Profile & { base?: Profile };
+
+const readProfile = async (otherwise: Profile) => {
+  const response = await authenticatedFetch('/api/admin/profile');
+  if (!response.ok) throw new Error('Profile unavailable');
+  const data = await response.json();
+  return { data, profile: asProfile(data, otherwise) };
+};
+
 /** A link other people can open: http(s) only, and with a label. */
-export function profileLinkError(link: ProfileLink): string | null {
-  if (!link.label.trim()) return 'Give every link a label.';
+export function profileLinkError(link: ProfileLink, w: ProfileWords = englishProfileWords): string | null {
+  if (!link.label.trim()) return w.giveLabel;
   try {
     const url = new URL(link.url.trim());
     if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('protocol');
   } catch {
-    return `“${link.url || link.label}” isn’t a web address. Start it with https://`;
+    return w.notAddress(link.url || link.label);
   }
   return null;
 }
 
 /**
- * Your profile as other people see it when they click you in the game or find you in Users: your name, a few words
- * and your links, edited in place. A new name reaches the game too. An empty profile says what it's for and invites
+ * Your profile as other people see it when they click you in the game and on your page: your name, a few words
+ * and your links, edited in place, with your page's address. A new name reaches the game too. An empty profile says what it's for and invites
  * you to set it up. Nothing here is private: your email lives elsewhere on You.
  */
 export function ProfileCard({
@@ -61,6 +106,7 @@ export function ProfileCard({
   /** Editing ended (saved or cancelled): lets the page drop an `?edit=profile` intent. */
   onEditEnd?: () => void;
 }) {
+  const { w, lang, dir } = useProfileWords();
   const [status, setStatus] = useState<'loading' | 'error' | 'ready'>('loading');
   const [saved, setSaved] = useState<Profile>(EMPTY);
   const [form, setForm] = useState<Profile>(EMPTY);
@@ -85,6 +131,11 @@ export function ProfileCard({
   }, []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  // A name written on your page before, still shown there until you next save
+  const [pageName, setPageName] = useState<string | null>(null);
+  const penId = useId();
+  const addressErrorId = useId();
   const [justSaved, setJustSaved] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   // Your Woka comes with the shell (known before this card opens); the profile's own answer only fills in when the
@@ -99,16 +150,10 @@ export function ProfileCard({
   useEffect(() => {
     let cancelled = false;
     setStatus('loading');
-    authenticatedFetch('/api/admin/profile')
-      .then(async (response) => {
-        if (!response.ok) throw new Error('Profile unavailable');
-        const data = await response.json();
-        const profile: Profile = {
-          name: typeof data.name === 'string' ? data.name : (user.name ?? ''),
-          bio: typeof data.bio === 'string' ? data.bio : '',
-          links: Array.isArray(data.links) ? data.links : [],
-        };
+    readProfile({ ...EMPTY, name: user.name ?? '' })
+      .then(({ data, profile }) => {
         if (cancelled) return;
+        setPageName(typeof data.pageName === 'string' ? data.pageName : null);
         setSaved(profile);
         setForm(profile);
         setWoka(Array.isArray(data.woka) ? data.woka.filter((url: unknown): url is string => typeof url === 'string') : []);
@@ -125,8 +170,29 @@ export function ProfileCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt]);
 
-  const draftValue = useMemo(() => form, [form]);
-  const { discard, restored, revert } = useDraft('visit-card', draftValue, setForm, saved, status === 'ready');
+  const draftValue = useMemo<Draft>(() => ({ ...form, base: saved }), [form, saved]);
+  const unchanged = useMemo<Draft>(() => ({ ...saved, base: saved }), [saved]);
+  const { discard, restored, revert } = useDraft<Draft>(
+    DRAFT_KEY,
+    draftValue,
+    (value) => {
+      const typed = { ...value };
+      delete typed.base;
+      setForm(typed);
+    },
+    unchanged,
+    status === 'ready',
+    // A draft that does not say what it was typed over could put back words since changed: it is left behind
+    (kept) => {
+      const draft = kept as Draft | null;
+      return draft?.base ? { ...rebase(draft, draft.base, saved), base: saved } : null;
+    },
+  );
+  // Nothing of an older card's draft is restored here: it does not say what it was typed over
+  useEffect(() => clearDraft(OLD_DRAFT_KEY), []);
+  // A save was refused because the profile changed since this form loaded it
+  const [stale, setStale] = useState(false);
+  const [reloading, setReloading] = useState(false);
   // Something you typed earlier and didn't save: pick up where you left off.
   useEffect(() => {
     if (restored) setEditing(true);
@@ -136,54 +202,94 @@ export function ProfileCard({
     revert();
     setForm(saved);
     setError(null);
+    setAddressError(null);
+    setStale(false);
     stopEditing();
   }, [revert, saved, stopEditing]);
+
+  async function reload() {
+    setReloading(true);
+    setError(null);
+    try {
+      const { data, profile } = await readProfile(saved);
+      setForm((typed) => rebase(typed, saved, profile));
+      setSaved(profile);
+      setPageName(typeof data.pageName === 'string' ? data.pageName : null);
+      setStale(false);
+      onLoadedRef.current?.(Boolean(profile.bio || profile.links.length));
+    } catch {
+      setError(w.loadFailed);
+    } finally {
+      setReloading(false);
+    }
+  }
 
   async function save() {
     const links = form.links
       .map((link) => ({ label: link.label.trim(), url: link.url.trim() }))
       .filter((link) => link.label || link.url);
     const name = form.name.trim();
-    const renamed = name !== saved.name;
+    const renamed = !sameField('name', name, saved.name);
+    // Only a changed address is sent: the one you have is not claimed again
+    const address = form.address.trim().toLowerCase();
+    const moved = saved.address !== '' && address !== saved.address;
+    // Only what was changed here is sent, each with what it was loaded as
+    const changes = {
+      ...(renamed ? { name } : {}),
+      ...(sameField('bio', form.bio, saved.bio) ? {} : { bio: form.bio.trim() || null }),
+      ...(sameField('links', links, saved.links) ? {} : { links }),
+      ...(moved ? { address } : {}),
+    };
+    const loaded = Object.fromEntries(PROFILE_FIELDS.filter((field) => field in changes).map((field) => [field, saved[field]]));
     const nameLimit = Math.min(gameMaxNameLength() ?? MAX_NAME_LENGTH, MAX_NAME_LENGTH);
     const problem = !name
-      ? 'Add your name, so people know what to call you.'
+      ? w.addName
       : renamed && name.length > nameLimit
-        ? `Names can be up to ${nameLimit} characters.`
-        : links.map(profileLinkError).find(Boolean);
-    if (problem) {
-      setError(problem);
-      return;
-    }
+        ? w.nameLimit(nameLimit)
+        : links.map((link) => profileLinkError(link, w)).find(Boolean);
+    const badAddress = moved && !ADDRESS.test(address) ? w.addressLetters : null;
+    setError(problem || null);
+    setAddressError(badAddress);
+    setStale(false);
+    if (problem || badAddress) return;
     setSaving(true);
-    setError(null);
     try {
       const response = await authenticatedFetch('/api/admin/profile', {
-        method: 'PUT',
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...(renamed ? { name } : {}), bio: form.bio.trim() || null, links }),
+        body: JSON.stringify({ ...changes, loaded }),
       });
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
-        throw new Error(typeof data.error === 'string' ? data.error : 'Couldn’t save your profile. Try again.');
+        // Nothing was saved. An address that can't be had is said beside its field.
+        if (data.code === 'profile_changed') {
+          setStale(true);
+          return;
+        }
+        if (data.error === 'handle_taken') {
+          setAddressError(w.addressTaken);
+          return;
+        }
+        if (Array.isArray(data.details) && data.details.some((issue: { path?: unknown[] }) => issue.path?.[0] === 'address')) {
+          setAddressError(w.addressUnavailable);
+          return;
+        }
+        // The server's own words are English: another language says its own
+        throw new Error(lang === 'en' && typeof data.error === 'string' ? data.error : w.failed);
       }
-      const next = { name, bio: form.bio.trim(), links };
+      // The answer is the profile as it is kept now, changes made elsewhere included
+      const next = asProfile(await response.json().catch(() => ({})), { name, bio: form.bio.trim(), links, address: moved ? address : saved.address });
+      setPageName(null);
       setSaved(next);
       onLoadedRef.current?.(Boolean(next.bio || next.links.length));
       setForm(next);
       discard();
       stopEditing();
       // Inside the game, the game shows a new name once Orbit closes; otherwise the next time it loads.
-      setJustSaved(
-        !renamed
-          ? 'Saved. This is what people see now.'
-          : announceProfileName(name)
-            ? 'Saved. Close Orbit and everyone in the room sees your new name.'
-            : 'Saved. Your new name shows in the game the next time it loads.',
-      );
+      setJustSaved(!renamed ? w.saved : announceProfileName(name) ? w.savedInRoom : w.savedNextTime);
       window.setTimeout(() => setJustSaved(null), 6000);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Couldn’t save your profile. Try again.');
+      setError(lang === 'en' && cause instanceof Error ? cause.message : w.failed);
     } finally {
       setSaving(false);
     }
@@ -206,23 +312,25 @@ export function ProfileCard({
         status === 'ready' && !editing && !empty ? (
           <Button variant="outline" onClick={() => setEditing(true)} className="h-10 shrink-0 gap-2">
             <Pencil size={15} aria-hidden="true" />
-            Edit profile
+            <span dir={dir} lang={lang}>{w.edit}</span>
           </Button>
         ) : undefined
       }
       testId="profile-card"
     >
+      {/* The card's words and form read in their own direction; the name and what is above them stay as the page has them */}
+      <div className="contents" dir={dir} lang={lang}>
       {status === 'loading' && (
         <p className={styles.status} role="status">
-          Loading your profile…
+          {w.loading}
         </p>
       )}
       {status === 'error' && (
         <div className={styles.status} role="alert">
-          <p>We couldn’t load your profile.</p>
+          <p>{w.loadFailed}</p>
           <Button variant="outline" onClick={() => setAttempt((value) => value + 1)} className="h-10 gap-2">
             <RefreshCw size={14} aria-hidden="true" />
-            Try again
+            {w.retry}
           </Button>
         </div>
       )}
@@ -232,12 +340,11 @@ export function ProfileCard({
           {empty ? (
             <div className={styles.emptyState} data-testid="profile-empty">
               <p>
-                <strong>People don’t know much about you yet.</strong> Add a few words and your links, so people know who
-                you are when they meet you.
+                <strong>{w.unknownLead}</strong> {w.unknownText}
               </p>
               <Button onClick={() => setEditing(true)} className="h-11 gap-2 self-start px-5">
                 <Plus size={16} aria-hidden="true" />
-                Set up your profile
+                {w.setUp}
               </Button>
             </div>
           ) : (
@@ -250,7 +357,7 @@ export function ProfileCard({
             {justSaved ? (
               <span role="status">{justSaved}</span>
             ) : (
-              'This is what people see when they click you in the game or find you in Users.'
+              w.seenNow
             )}
           </p>
         </>
@@ -264,38 +371,46 @@ export function ProfileCard({
             void save();
           }}
         >
-          {restored && <DraftNotice onDiscard={cancel} />}
+          {restored && <DraftNotice onDiscard={cancel} restored={w.restored} discard={w.discard} />}
+          <div className={styles.field}>
+            <label className={styles.field}>
+              <span>{w.name}</span>
+              <Input
+                value={form.name}
+                maxLength={MAX_NAME_LENGTH}
+                autoComplete="nickname"
+                aria-describedby={pageName ? penId : undefined}
+                onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
+                placeholder={w.namePlaceholder}
+                ref={nameRef}
+              />
+            </label>
+            {pageName && (
+              <p id={penId} className={styles.hint}>
+                {w.pageStillSays} <bdi>{pageName}</bdi>. {w.savingShows}
+              </p>
+            )}
+          </div>
           <label className={styles.field}>
-            <span>Name</span>
-            <Input
-              value={form.name}
-              maxLength={MAX_NAME_LENGTH}
-              autoComplete="nickname"
-              onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
-              placeholder="What people call you"
-              ref={nameRef}
-            />
-          </label>
-          <label className={styles.field}>
-            <span>About you</span>
+            <span>{w.about}</span>
             <Textarea
               rows={4}
               value={form.bio}
               onChange={(event) => setForm((current) => ({ ...current, bio: event.target.value }))}
-              placeholder="What you do, what you’re into, what people can talk to you about."
+              placeholder={w.aboutPlaceholder}
             />
           </label>
           <fieldset className={styles.field}>
-            <legend>Links</legend>
-            {form.links.length === 0 && <p className={styles.hint}>Your site, LinkedIn, GitHub, anything people can follow.</p>}
+            <legend>{w.links}</legend>
+            {form.links.length === 0 && <p className={styles.hint}>{w.linksHint}</p>}
             {form.links.map((link, index) => (
               <div key={index} className={styles.linkRow}>
-                <Input aria-label={`Link ${index + 1} label`} placeholder="Label, e.g. LinkedIn" value={link.label} onChange={(event) => updateLink(index, 'label', event.target.value)} />
-                <Input aria-label={`Link ${index + 1} address`} type="url" inputMode="url" placeholder="https://" value={link.url} onChange={(event) => updateLink(index, 'url', event.target.value)} />
+                <Input aria-label={w.linkLabel(index + 1)} placeholder={w.labelPlaceholder} value={link.label} onChange={(event) => updateLink(index, 'label', event.target.value)} />
+                <Input aria-label={w.linkAddress(index + 1)} dir="ltr" type="url" inputMode="url" placeholder="https://" value={link.url} onChange={(event) => updateLink(index, 'url', event.target.value)} />
                 <button
                   type="button"
                   className={styles.remove}
-                  aria-label={`Remove link ${index + 1}`}
+                  aria-label={w.removeLink(index + 1)}
                   onClick={() => setForm((current) => ({ ...current, links: current.links.filter((_, i) => i !== index) }))}
                 >
                   <Trash2 size={16} aria-hidden="true" />
@@ -309,25 +424,63 @@ export function ProfileCard({
               onClick={() => setForm((current) => ({ ...current, links: [...current.links, { label: '', url: '' }] }))}
             >
               <Plus size={15} aria-hidden="true" />
-              Add a link
+              {w.addLink}
             </Button>
           </fieldset>
+          {saved.address && (
+            <div className={styles.field}>
+              <label className={styles.field}>
+                <span>{w.pageAddress}</span>
+                <span className={styles.address} dir="ltr">
+                  <span aria-hidden="true">…/makers/</span>
+                  <input
+                    value={form.address}
+                    maxLength={39}
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    aria-invalid={addressError ? true : undefined}
+                    aria-describedby={addressError ? addressErrorId : undefined}
+                    onChange={(event) => {
+                      setAddressError(null);
+                      setForm((current) => ({ ...current, address: event.target.value }));
+                    }}
+                  />
+                </span>
+              </label>
+              {addressError && (
+                <p id={addressErrorId} className={styles.error} role="alert">
+                  {addressError}
+                </p>
+              )}
+            </div>
+          )}
           {error && (
             <p className={styles.error} role="alert">
               {error}
             </p>
           )}
-          <p className={styles.explain}>People see this when they click you in the game or find you in Users.</p>
+          {stale && (
+            <div className={styles.status} role="alert">
+              <p className={styles.error}>{w.changedElsewhere}</p>
+              <Button type="button" variant="outline" onClick={() => void reload()} disabled={reloading} className="h-10 gap-2">
+                <RefreshCw size={14} aria-hidden="true" />
+                {w.reload}
+              </Button>
+            </div>
+          )}
+          <p className={styles.explain}>{w.seen}</p>
           <div className={styles.actions}>
             <Button type="submit" disabled={saving} className="h-11 px-6">
-              {saving ? 'Saving…' : 'Save profile'}
+              {saving ? w.saving : w.save}
             </Button>
             <Button type="button" variant="outline" onClick={cancel} disabled={saving} className="h-11 px-5">
-              Cancel
+              {w.cancel}
             </Button>
           </div>
         </form>
       )}
+      </div>
     </ProfileFrame>
   );
 }

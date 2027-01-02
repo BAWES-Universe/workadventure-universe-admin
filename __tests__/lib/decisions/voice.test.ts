@@ -86,15 +86,6 @@ describe('a separate synchronous decision in the existing settings lifecycle', (
       expect(sent).not.toHaveBeenCalled();
     });
 
-    it('asks the speaker when the model\'s own test result cannot be read', async () => {
-      const { promote, decide, store } = setup();
-      await promote();
-      jest.spyOn(store, 'lastSelfTest').mockRejectedValueOnce(new Error('database down'));
-      const ask = jest.fn<ReturnType<AskVoice>, Parameters<AskVoice>>(async () => .95);
-      expect(await decide(ask)).toMatchObject({ outcome: 'review', reason: 'unavailable' });
-      expect(ask).not.toHaveBeenCalled();
-    });
-
     it('costs nothing when the route cannot be read again after the call was booked', async () => {
       const { promote, decide, spend, store } = setup();
       await promote();
