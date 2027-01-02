@@ -48,7 +48,7 @@ export interface DecisionInput {
   policyVersion: string;
   /** The shelves a choice may name, by their stable ids. */
   shelves: string[];
-  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
+  shelfNames?: Array<{ id: string; slug?: string; labelEn: string; labelAr: string }>;
 }
 
 /** What a gate hands the engine for one version: the content, and everything the verdict rules need to know about it. */
@@ -61,10 +61,12 @@ export interface DecisionSubject {
   media: DecisionInput['media'];
   /** Why part of the version was not read, told to its maker when no verdict is reached. Never sent to a model. */
   unread?: Unread;
+  /** The page was too big to open, so it was never searched for a password or a key. */
+  unscanned?: boolean;
   /** What the version contains, so a format with images, audio or video is never approved on text alone. */
   contains: Modality[];
   shelves: string[];
-  shelfNames?: Array<{ id: string; labelEn: string; labelAr: string }>;
+  shelfNames?: Array<{ id: string; slug?: string; labelEn: string; labelAr: string }>;
   /** The version is under a hold: no model answer can ever clear it. */
   held: boolean;
 }

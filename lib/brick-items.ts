@@ -401,14 +401,9 @@ export async function goalIsOn(tx: Tx, goalId: string): Promise<boolean> {
   return (await tx.brickItem.findUnique({ where: { id: goalId }, select: { state: true } }))?.state === 'on';
 }
 
-/**
- * Whether a wait that is owed may be said now. A check that keeps to hours is not spoken about outside them. Having no usage at all is the
- * exception in the daytime: a check whose hours all fall at night, when nothing is sent, could otherwise never say it.
- */
-function maySayWait(cadence: Cadence | null, timeZone: string, noUsage: boolean, now: Date): boolean {
-  if (!cadence || !hasHours(cadence) || withinHours(cadence, timeZone, now)) return true;
-  const { hour } = localParts(now.getTime(), timeZone);
-  return noUsage && hour >= 9 && hour < 22;
+/** Whether a wait that is owed may be said now: a check that keeps to hours is not spoken about outside them. No other hour is built in. */
+function maySayWait(cadence: Cadence | null, timeZone: string, now: Date): boolean {
+  return !cadence || !hasHours(cadence) || withinHours(cadence, timeZone, now);
 }
 
 /** Whatever changes an item's state or time ends a wait for usage: nothing is held or owed any more, and a new wait starts from nothing. */
@@ -1450,7 +1445,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
 
         // A check that keeps to hours never starts outside them: one that comes late (an outage, a wait for usage) waits for the next hours,
         // and that run looks over the whole gap. A snooze is the person's own time, so it runs when they said, if taken up then. Looked at
-        // before the usage, so nobody is told at night that a check is waiting.
+        // before the usage, so nobody is told outside those hours that a check is waiting.
         const windowed = cadence && hasHours(cadence) ? cadence : null;
         if (windowed && !withinHours(windowed, item.timeZone, now) && !(behind <= HOURS_SLACK && item.heldSince === null && (item.snoozedUntil !== null || withinHours(windowed, item.timeZone, dueAt)))) {
           const next = item.regularDueAt && item.regularDueAt.getTime() > now.getTime() ? item.regularDueAt : nextDue(windowed, item.timeZone, item.regularDueAt ?? dueAt, now);
@@ -1568,8 +1563,8 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
   // (A caller that looks at no waiting items, a page of 0, is still handed what is owed)
   const owedPage = Math.max(1, waitingPage);
   while (resent < limit) {
-    const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string; held_since: Date; held_no_usage: boolean; cadence: unknown; time_zone: string }[]>(Prisma.sql`
-      SELECT i."id", i."bot_id", i."owner_id", i."held_since", i."held_no_usage", i."cadence", i."time_zone" FROM "brick_items" i
+    const owing = await prisma.$queryRaw<{ id: string; bot_id: string; owner_id: string; held_since: Date; cadence: unknown; time_zone: string }[]>(Prisma.sql`
+      SELECT i."id", i."bot_id", i."owner_id", i."held_since", i."cadence", i."time_zone" FROM "brick_items" i
       JOIN "bots" b ON b."id" = i."bot_id"
       WHERE i."state" = 'on' AND i."held_since" IS NOT NULL AND i."held_told_at" IS NULL AND i."next_due_at" > ${now} AND (i."held_since", i."id") > (${afterOwed.since}, ${afterOwed.id})
         AND (i."held_notice_at" IS NULL OR i."held_notice_at" <= ${new Date(now.getTime() - noticeRetry)})
@@ -1579,10 +1574,10 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
         ${ofKinds}
       ORDER BY i."held_since" ASC, i."id" ASC
       LIMIT ${owedPage}`);
-    for (const { id, bot_id: botId, owner_id: ownerId, held_no_usage: none, cadence: kept, time_zone: zone } of owing) {
+    for (const { id, bot_id: botId, owner_id: ownerId, cadence: kept, time_zone: zone } of owing) {
       if (resent >= limit) break;
       // Outside its check's hours: passed over here, so a night of kept-back notices costs no lock each on every ask
-      if (!maySayWait(readCadence(kept), zone, none, now)) continue;
+      if (!maySayWait(readCadence(kept), zone, now)) continue;
       try {
         const notice = await prisma.$transaction(async (tx) => {
           // The Brick is looked at again under a lock held to the end: it may have been switched off, deleted or handed over since it was chosen
@@ -1597,7 +1592,7 @@ export async function claimWork(now: Date = new Date(), limit = CLAIM_BATCH, wai
           const item = await tx.brickItem.findUniqueOrThrow({ where: { id }, include: { owner: { select: { uuid: true, matrixChatId: true } } } });
           if (!item.heldSince || !item.nextDueAt) return null;
           // The notice still owed goes out when it may be said
-          if (!maySayWait(readCadence(item.cadence), item.timeZone, item.heldNoUsage, now)) return null;
+          if (!maySayWait(readCadence(item.cadence), item.timeZone, now)) return null;
           await tx.brickItem.update({ where: { id }, data: { heldNoticeAt: now } });
           return { itemId: item.id, brickId: item.botId, userId: item.owner.uuid, matrixUserId: item.owner.matrixChatId, kind: item.kind as ItemKind, words: item.words, timeZone: item.timeZone, resumesAt: item.nextDueAt.toISOString(), waitId: item.heldSince.toISOString(), ...(item.heldNoUsage ? { noUsage: true as const } : {}) } satisfies HeldNotice;
         });

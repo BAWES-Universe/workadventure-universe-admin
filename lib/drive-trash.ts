@@ -25,6 +25,8 @@ type Tx = Prisma.TransactionClient;
 
 /** Moves a file row into the bin, inside the caller's transaction. False when it went meanwhile. */
 export async function moveToTrash(tx: Tx, id: string, ownerId: string, now: Date): Promise<boolean> {
+  // Held before it is read: a mark on its way to this row is waited for and comes along. One that comes later finds the entry
+  await tx.$queryRaw`SELECT "id" FROM "bot_files" WHERE "id" = ${id} FOR UPDATE`;
   const row = await tx.botFile.findUnique({ where: { id }, include: { parts: { select: { number: true, start: true, text: true }, orderBy: { number: 'asc' } } } });
   if (!row) return false;
   const deleted = await tx.botFile.deleteMany({ where: { id } });
@@ -89,6 +91,9 @@ export async function restoreFile(userId: string, id: string, now: Date = new Da
   return inStoredDeletes(async (tx) => {
     const found = await tx.driveTrash.findFirst({ where: { id, ownerId: userId, deletedAt: { gt: since(now) } } });
     if (!found) return false;
+    // The owner's turn comes before the entry's lock, as for whoever marks entries: the row put back takes this turn too
+    // (keep_file_origin), and taken after the entry's lock the two could wait on each other
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('file-origin:' || ${userId}, 0))`;
     // Read again under the row's own lock: a Forget may have taken a name off it meanwhile, and it must stay off
     await tx.$queryRaw`SELECT "id" FROM "drive_trash" WHERE "id" = ${id} FOR UPDATE`;
     const entry = await tx.driveTrash.findFirst({ where: { id } });
