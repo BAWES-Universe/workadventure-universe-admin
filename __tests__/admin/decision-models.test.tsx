@@ -72,6 +72,12 @@ describe('the Automatic checks section', () => {
     expect(screen.queryByRole('textbox')).toBeNull();
   });
 
+  it('says only that no unsure page passed when the page check counted none, since a page kept off is not in that count', async () => {
+    answer(data({ slots: slots({ 'discover-check': live, 'voice-check': live }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 0 } }));
+    render(<ChecksSection />);
+    expect((await screen.findByTestId('decision-job-community')).textContent).toContain('12 today. None was unsure and passed');
+  });
+
   it('before a model is added, says what waits and offers the one step', async () => {
     answer(data({ connections: [] }));
     render(<ChecksSection />);

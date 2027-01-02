@@ -30,6 +30,8 @@ const en = {
   off: 'Off',
   today: (count: string) => `${count} today.`,
   noneUnsure: 'None unsure',
+  // The page check counts the unsure pages that were listed, so its zero says no more than that
+  nonePassedUnsure: 'None was unsure and passed',
   unsure: {
     community: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure and passed`,
     voice: (n: number, count: string) => `${count} ${n === 1 ? 'was' : 'were'} unsure, so the speaker was asked`,
@@ -195,6 +197,7 @@ const ar: Words = {
   off: 'متوقف',
   today: (count) => `${count} اليوم.`,
   noneUnsure: 'لا شيء منها غير مؤكد',
+  nonePassedUnsure: 'لم تجتز أي صفحة غير مؤكدة',
   unsure: {
     community: (_n, count) => `${count} غير مؤكدة، واجتازت الفحص`,
     voice: (_n, count) => `${count} غير مؤكدة، فسُئل المتحدّث`,

@@ -24,7 +24,7 @@ function CheckRow({ job, screen }: { job: JobId; screen: DecisionScreen }) {
   const unsure = screen.unsureToday[slot] ?? 0;
   const said = job === 'community' && screen.slots.find((view) => view.slot === slot)?.live?.fallback ? w.unsureSecond : w.unsure[job];
   const Icon = job === 'voice' ? Mic : ShieldCheck;
-  const counts = `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? said(unsure, count(unsure)) : w.noneUnsure}`;
+  const counts = `${w.today(count(screen.today[slot] ?? 0))} ${unsure ? said(unsure, count(unsure)) : said === w.unsure.community ? w.nonePassedUnsure : w.noneUnsure}`;
   return (
     <li>
       <Link href={jobPath(job)} className="flex min-h-[72px] items-center gap-3.5 px-4 py-3.5 hover:bg-foreground/[.03]" data-testid={'decision-job-' + job}>
