@@ -5649,7 +5649,7 @@ model DiscoverEvent {
   id        String   @id @default(uuid())
   itemId    String?  @map("item_id")
   listingId String?  @map("listing_id")
-  // listing | shelf | lock | shelf_record | setting | hold
+  // listing | shelf | lock | shelf_record | setting | hold | review (a person kept a check's "no")
   kind      String   @db.VarChar(20)
   // The person who did it; null when Orbit did it by itself
   actorId   String?  @map("actor_id")

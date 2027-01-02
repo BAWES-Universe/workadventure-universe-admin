@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { createHash } from 'node:crypto';
-import { approveRefused, committedBeforeFailure, discoverListingSql, isRefusalRevision, expectHoldCount, holdListing, holdRevision, orphanSources, releaseHold, reviewableListing, reviewHoldSource, type ExpectHold } from '@/lib/discover';
+import { approveRefused, committedBeforeFailure, discoverListingSql, isRefusalRevision, refusalForms, expectHoldCount, holdListing, holdRevision, keepRefused, keptOff, orphanSources, releaseHold, reviewableListing, reviewHoldSource, type ExpectHold } from '@/lib/discover';
 import { alertCases, ESCALATION_MS } from '@/lib/discover-case-alerts';
 import type { ReportReason } from '@/lib/discover-case-words';
 import type { NeedsChangesReason } from '@/lib/discover-reasons';
@@ -95,6 +95,10 @@ export async function askForReview(itemId: string, ownerId: string) {
     const reviewable = await reviewableListing(tx, itemId, ownerId);
     if (!reviewable) throw notFound();
     const { listingId, revision } = reviewable;
+    // A person already said no to this finding on this version
+    if (isRefusalRevision(revision) && (await keptOff(tx, await tx.discoverListing.findUniqueOrThrow({ where: { id: listingId } })))) {
+      throw new DiscoverError('already_reviewed', 409, 'A person already looked at this version.');
+    }
     // A report of the same person on the same listing is written under this lock (see reportListing): the check below for a case that is in
     // the way sees every report that has committed, and none can commit between that check and the write.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'discover-report-on:' + listingId}))`;
@@ -109,7 +113,7 @@ export async function askForReview(itemId: string, ownerId: string) {
     // A request that is open stands for the hold it was made for: a double tap or a retried request is that. A hold set again since (a release
     // and a new hold from the listing tool, which does not touch the appeal) is a new hold and a new request, and so is a hold that reaches
     // a copy from an original that was released and held again.
-    const sameHold = revision === null || last?.heldRev === revision;
+    const sameHold = revision === null || refusalForms(revision).includes(last?.heldRev ?? '');
     if (last?.reviewAt && !last.closedAt && sameHold) {
       // The same request again. If the maker published a newer version meanwhile, the appeal is about that listing now: the queue and the lines a
       // Hold or Release writes name it. Nothing else moves (no second alert, the case stays as it was read).
@@ -153,7 +157,7 @@ type AdminCase = {
   /** Set when the case is about holds that reach the item from items that are gone: what a Release of them is checked against. */
   orphan: string | null;
   /** The maker asks about a check that said no, and that is still the answer: the fixed reason it gave. A person can list it or keep it off. */
-  refused: NeedsChangesReason | null;
+  refused: NeedsChangesReason | 'secret_found' | null;
   /** Where the refused version can be looked at (a page only). */
   openPath: string | null;
   reviewAt: Date | null;
@@ -177,8 +181,11 @@ export async function openCases(adminId: string, before?: number) {
       (SELECT count(*)::int FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold') AS "holdGen",
       (c."held_rev" IS NOT NULL AND i."universe_hold" IS NOT NULL
         AND c."held_rev" = (SELECT count(*)::text FROM "discover_events" e WHERE e."item_id" = c."item_id" AND e."kind" = 'hold')) AS "held",
-      CASE WHEN i."universe_hold" IS NULL AND COALESCE(la."state", l."state") = 'needs_changes'
-        AND c."held_rev" = 'check:' || COALESCE(la."id", l."id") || ':' || COALESCE(la."epoch", l."epoch") THEN COALESCE(la."held_reason", l."held_reason") END AS "refused",
+      CASE WHEN i."universe_hold" IS NULL AND c."held_rev" IN ('check:' || COALESCE(la."id", l."id") || ':' || COALESCE(la."epoch", l."epoch") || ':' || COALESCE(la."reason_code", l."reason_code"),
+        'check:' || COALESCE(la."id", l."id") || ':' || COALESCE(la."epoch", l."epoch")) THEN
+        CASE WHEN COALESCE(la."state", l."state") = 'needs_changes' THEN COALESCE(la."held_reason", l."held_reason")
+          WHEN COALESCE(la."state", l."state") = 'cant_verify' AND COALESCE(la."reason_code", l."reason_code") = 'secret_found' THEN 'secret_found' END
+      END AS "refused",
       CASE WHEN c."held_rev" LIKE 'check:%' AND i."artifact_id" IS NOT NULL
         THEN '/a/' || i."artifact_id" || '/v/' || COALESCE(la."version_number", l."version_number") END AS "openPath"
     FROM "discover_cases" c
@@ -260,6 +267,9 @@ export async function handleCase(number: number, action: CaseAction, seen: SeenC
         if (!mine?.heldRev || mine.heldRev !== hold) throw new DiscoverError('changed', 409, 'This case is about a hold that is not the hold there is now. Look again.');
       };
       if (!seen.heldAt || !(await releaseHold(found.listingId, adminId, undefined, record, shown, seen.orphan !== null ? 'orphans' : 'own', seen.orphan !== null ? (sources) => orphanToken(sources) === seen.orphan : undefined))) throw notFound();
+    } else if (seen.reviewAt && isRefusalRevision(asked.heldRev)) {
+      // "Keep it off": remembered, so that the maker is told a person looked and the same finding is not asked about again
+      await keepRefused(found.listingId, asked.heldRev, adminId, record);
     } else {
       await record(prisma); // Closing a case never releases the item by itself.
     }

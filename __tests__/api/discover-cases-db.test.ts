@@ -11,7 +11,7 @@ import { DELETE as liftAll } from '@/app/api/admin/discover/listings/[id]/hold/r
 import { DELETE as lift } from '@/app/api/admin/discover/listings/[id]/hold/[holdGen]/route';
 import { getSessionUser, type SessionUser } from '@/lib/auth-session';
 import { prisma } from '@/lib/db';
-import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileMissing, orphanSources, reviewHoldSource } from '@/lib/discover';
+import { setOnDiscover, acceptCheckResult, holdListing, releaseHold, discoverStatus, listOnDiscover, reconcileDiscover, reconcileMissing, orphanSources, reviewHoldSource, approveRefused } from '@/lib/discover';
 import { readArtifactDiscover } from '@/lib/artifact-service';
 import { createBrick } from '@/lib/brick-create';
 import { lookAtTemplate, shareTemplate, setTemplateDiscover, type ShareChoices } from '@/lib/brick-templates';
@@ -566,11 +566,7 @@ db('Pages on Discover private cases', () => {
     expect(opened).toMatchObject({ reason: 'review', reporterId: null, listingId, closedAt: null });
     const shown = async () => (await (await list()).json()).cases.find((row: { number: number }) => row.number === opened.number);
     expect(await shown()).toMatchObject({ held: false, refused: 'policy', openPath: `/a/${ref.id}/v/1` });
-    // Keep it off: the case closes and nothing about the listing changes
-    expect((await change(opened.number, 'close')).status).toBe(200);
-    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes' });
-    // Asked again, and this time a person says yes
-    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'asked', at: opened.reviewAt!.toISOString() } });
     const before = await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } });
     expect((await change(opened.number, 'release')).status).toBe(200);
     expect(await discoverStatus(ref)).toMatchObject({ state: 'on_discover', reason: null });
@@ -582,6 +578,111 @@ db('Pages on Discover private cases', () => {
     expect((await review(game({ itemId }, sara))).status).toBe(404); // nothing left to ask about
   });
 
+  it('never lists on the old answer once another check has replaced the finding', async () => {
+    const { itemId, listingId, ref } = await page(true);
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const opened = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    const old = opened.heldRev!;
+    // The picture check answers after the words did, on the same question, and finds something else
+    const { epoch } = await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } });
+    const prior = { jobId: 'job-' + randomUUID(), fingerprint: 'print-' + randomUUID() };
+    await prisma.decisionReceipt.create({ data: { ...prior, slot: 'text-check', subjectRef: 'l:' + listingId, claim: 1, verdict: {}, applied: true } });
+    const replaced = await prisma.$transaction((tx) => acceptCheckResult(
+      { listingId, epoch, outcome: { kind: 'needs_changes', reason: 'policy_hate' } }, undefined, { tx, replace: { ...prior, claim: 2, waitForPicture: false } }));
+    await prisma.decisionReceipt.delete({ where: { jobId: prior.jobId } });
+    expect(replaced.accepted).toBe(true);
+    // The request ended with the answer it was about, and that answer can no longer be approved
+    expect((await read(opened.number)).closedAt).toBeInstanceOf(Date);
+    expect(await approveRefused(listingId, old, 'admin-' + id)).toBe(false);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'open' } });
+  });
+
+  it('keeps an appeal that was asked before the finding was part of what a case stores, and answers it either way', async () => {
+    const waiting = async () => {
+      const made = await page(true);
+      expect((await review(game({ itemId: made.itemId }, sara))).status).toBe(200);
+      const { number, heldRev } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: made.itemId } });
+      // As it was written until now: the listing and the question, not the finding
+      await prisma.discoverCase.update({ where: { number }, data: { heldRev: heldRev!.split(':', 3).join(':') } });
+      // Brought in line again, which closes a request whose answer has gone
+      await setOnDiscover(made.ref, { on: true }, sara.id);
+      expect(await discoverStatus(made.ref)).toMatchObject({ review: { state: 'asked' } });
+      // A second tap is the same request
+      expect((await review(game({ itemId: made.itemId }, sara))).status).toBe(200);
+      expect(await prisma.discoverCase.count({ where: { itemId: made.itemId } })).toBe(1);
+      expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toMatchObject({ refused: 'policy' });
+      return { ...made, number };
+    };
+    const yes = await waiting();
+    expect((await change(yes.number, 'release')).status).toBe(200);
+    expect(await discoverStatus(yes.ref)).toMatchObject({ state: 'on_discover' });
+    const no = await waiting();
+    expect((await change(no.number, 'close')).status).toBe(200);
+    expect(await discoverStatus(no.ref)).toMatchObject({ review: { state: 'kept_off' } });
+  });
+
+  it('remembers a person kept it off: the maker is told, and that finding on that version is not asked about again', async () => {
+    const { itemId, listingId, ref } = await page(true);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'open' } });
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    expect((await change(number, 'close')).status).toBe(200);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'kept_off', at: expect.any(String) } });
+    const again = await review(game({ itemId }, sara));
+    expect(again.status).toBe(409);
+    expect(await again.json()).toMatchObject({ error: 'already_reviewed' });
+    expect(await prisma.discoverCase.count({ where: { itemId, closedAt: null } })).toBe(0);
+    // Off and on again is the same version with the same answer
+    await setOnDiscover(ref, { on: false }, sara.id);
+    await setOnDiscover(ref, { on: true }, sara.id);
+    expect(await discoverStatus(ref)).toMatchObject({ state: 'needs_changes', review: { state: 'kept_off' } });
+    // Another finding on it is another question
+    await prisma.discoverListing.update({ where: { id: listingId }, data: { reasonCode: 'policy_hate', heldReason: 'policy_hate' } });
+    expect(await discoverStatus(ref)).toMatchObject({ review: { state: 'open' } });
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+  });
+
+  it('lets the maker ask about a possible password or key, and a person list it or keep it off', async () => {
+    const secret = async () => {
+      const made = await page();
+      await prisma.discoverListing.update({ where: { id: made.listingId }, data: { state: 'cant_verify', reasonCode: 'secret_found', listedAt: null } });
+      expect(await discoverStatus(made.ref)).toMatchObject({ state: 'cant_verify', review: { state: 'open' } });
+      expect((await review(game({ itemId: made.itemId }, sara))).status).toBe(200);
+      const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: made.itemId } });
+      expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toMatchObject({ held: false, refused: 'secret_found' });
+      return { ...made, number };
+    };
+    const yes = await secret();
+    expect((await change(yes.number, 'release')).status).toBe(200);
+    const listed = await discoverStatus(yes.ref);
+    expect(listed).toMatchObject({ state: 'on_discover', reason: null });
+    expect(listed.review).toBeUndefined();
+    const no = await secret();
+    expect((await change(no.number, 'close')).status).toBe(200);
+    expect(await discoverStatus(no.ref)).toMatchObject({ state: 'cant_verify', review: { state: 'kept_off' } });
+    expect((await review(game({ itemId: no.itemId }, sara))).status).toBe(409);
+  });
+
+  it('has nothing to ask about when a check only could not finish', async () => {
+    const { itemId, listingId, ref } = await page();
+    await prisma.discoverListing.update({ where: { id: listingId }, data: { state: 'cant_verify', reasonCode: 'check_unavailable', listedAt: null } });
+    expect((await discoverStatus(ref)).review).toBeUndefined();
+    expect((await review(game({ itemId }, sara))).status).toBe(404);
+  });
+
+  it('ends the request when a new version is published, and the new one is checked on its own', async () => {
+    const { itemId, ref } = await page(true);
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    await prisma.artifactVersion.create({ data: { artifactId: ref.id, number: 2, fileKey: randomUUID(), sizeBytes: 10 } });
+    await prisma.artifact.update({ where: { id: ref.id }, data: { latestVersion: 2, publishedVersion: 2 } });
+    const status = await discoverStatus(ref);
+    expect(status).toMatchObject({ state: 'checking', version: 2 });
+    expect(status.review).toBeUndefined();
+    expect(await read(number)).toMatchObject({ closedAt: expect.any(Date), nextAlertAt: null });
+    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toBeUndefined();
+  });
+
   it('lists nothing when what the check refused is not what is there any more', async () => {
     const { itemId, listingId, ref } = await page(true);
     expect((await review(game({ itemId }, sara))).status).toBe(200);
@@ -590,8 +691,51 @@ db('Pages on Discover private cases', () => {
     const refused = await change(number, 'release');
     expect(refused.status).toBe(409);
     expect((await prisma.discoverListing.findUniqueOrThrow({ where: { id: listingId } })).state).not.toBe('on_discover');
+    // The page is being checked under its new name, so there is nothing left for a person to answer
+    expect((await read(number)).closedAt).toBeInstanceOf(Date);
+    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toBeUndefined();
+  });
+
+  it('ends the request when the page is taken off Discover, unpublished or renamed', async () => {
+    const asked = async () => {
+      const made = await page(true);
+      expect((await review(game({ itemId: made.itemId }, sara))).status).toBe(200);
+      const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: made.itemId } });
+      return { ...made, number };
+    };
+    const over = async (number: number) => {
+      expect(await read(number)).toMatchObject({ closedAt: expect.any(Date), nextAlertAt: null });
+      expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toBeUndefined();
+    };
+    const off = await asked();
+    await setOnDiscover(off.ref, { on: false }, sara.id);
+    await over(off.number);
+    // Turned on again, the same answer comes back and can be asked about again
+    await setOnDiscover(off.ref, { on: true }, sara.id);
+    expect(await discoverStatus(off.ref)).toMatchObject({ state: 'needs_changes', review: { state: 'open' } });
+    expect((await review(game({ itemId: off.itemId }, sara))).status).toBe(200);
+    expect((await read(off.number)).closedAt).toBeNull();
+
+    const unpublished = await asked();
+    await prisma.artifact.update({ where: { id: unpublished.ref.id }, data: { publishedVersion: null } });
+    // Unpublishing brings the listings in line in its own step
+    await prisma.$transaction((tx) => reconcileDiscover(tx, unpublished.ref));
+    await over(unpublished.number);
+
+    const renamed = await asked();
+    await prisma.artifact.update({ where: { id: renamed.ref.id }, data: { publishedTitle: 'Another name' } });
+    expect(await discoverStatus(renamed.ref)).toMatchObject({ state: 'checking' });
+    await over(renamed.number);
+  });
+
+  it('keeps a request open as a hold when a person holds the page from it', async () => {
+    const { itemId, ref } = await page(true);
+    expect((await review(game({ itemId }, sara))).status).toBe(200);
+    const { number } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId } });
+    expect((await change(number, 'hold')).status).toBe(200);
+    expect(await read(number)).toMatchObject({ closedAt: null, heldRev: String(await holdsOf(itemId)) });
+    await discoverStatus(ref);
     expect((await read(number)).closedAt).toBeNull();
-    expect((await (await list()).json()).cases.find((row: { number: number }) => row.number === number)).toMatchObject({ refused: null });
   });
 
   it('serializes a review request with a report being written for the same listing', async () => {
