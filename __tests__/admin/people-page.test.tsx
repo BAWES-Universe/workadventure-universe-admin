@@ -131,6 +131,24 @@ describe('People page', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/message', expect.objectContaining({ method: 'POST', body: JSON.stringify({ ask: 'ask-1', text: 'What for?' }) })));
   });
 
+  it('keeps the box still while a message sends, so nothing typed is thrown away', async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/admin/people/lina/message') return new Promise((resolve) => { answer = resolve; });
+      return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
+    });
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Message Lina' }));
+    const box = screen.getByRole('textbox', { name: 'Write to Lina' }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: 'What for?' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(box.disabled).toBe(true);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/message', expect.anything()));
+    answer({ ok: false, status: 500, json: () => Promise.resolve({}) });
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(box.value).toBe('What for?');
+  });
+
   it('"Say no" answers the ask', async () => {
     await open();
     fireEvent.click(screen.getByRole('button', { name: 'Say no' }));

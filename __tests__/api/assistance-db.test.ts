@@ -279,6 +279,16 @@ run('request assistance', () => {
     expect((await personDetail(omar, admin, later(2_000)))?.help.map((help) => help.words)).toEqual([words]);
   });
 
+  it('"Message" never closes what they wrote back meanwhile', async () => {
+    const row = await prisma.meterRequest.create({ data: { personId: omar, what: 'replies', chatBotId: brick } });
+    await messageAboutAsk(omar, row.id, 'What do you need them for?', admin, now);
+    await writeBack(omar, (await prisma.assistanceRequest.findFirstOrThrow()).id, 'For my week.', later(1_000));
+    // Typed before their reply arrived, sent after it
+    expect(await messageAboutAsk(omar, row.id, 'Are you there?', admin, later(2_000))).toBe(true);
+    const [help] = (await personDetail(omar, admin, later(3_000)))!.help;
+    expect([help.waitingSince, help.messages.map((message) => message.text)]).toEqual([later(1_000).toISOString(), ['What do you need them for?', 'For my week.', 'Are you there?']]);
+  });
+
   it('"Message" writes to them about an ask for more, which stays waiting', async () => {
     const row = await prisma.meterRequest.create({ data: { personId: omar, what: 'replies', chatBotId: brick } });
     expect(await messageAboutAsk(lina, row.id, 'Hello', admin, now)).toBe(false);

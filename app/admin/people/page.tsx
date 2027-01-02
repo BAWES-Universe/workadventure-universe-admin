@@ -248,6 +248,7 @@ function Write({
         placeholder={label}
         maxLength={900}
         dir="auto"
+        disabled={sending}
         value={text}
         onChange={(event) => setText(event.target.value)}
       />

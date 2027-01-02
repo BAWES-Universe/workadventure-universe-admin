@@ -239,7 +239,8 @@ export async function messageAboutAsk(personId: string, askId: string, text: str
     const request = await tx.assistanceRequest.upsert({
       where: { personId_about_ref: key },
       create: { ...key, title: 'Asked for more', botId: brick?.id ?? null, timeZone: ask.timeZone, createdAt: now, answeredAt: now, answeredById: adminId },
-      update: { answeredAt: now, answeredById: adminId, waitingSince: null },
+      // What they wrote back still waits: this form does not say whether it was seen. Only an answer to it ("Write an answer") closes it
+      update: { answeredAt: now, answeredById: adminId },
     });
     const message = await tx.assistanceMessage.create({ data: { requestId: request.id, fromTeam: true, authorId: adminId, text: words, createdAt: now } });
     await tellAnswer(request, message.id, words, tx);
