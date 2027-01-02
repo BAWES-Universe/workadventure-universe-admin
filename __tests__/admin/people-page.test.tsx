@@ -17,8 +17,8 @@ import { endOf } from '@/app/admin/people/give-extra';
 import { endDayWords } from '@/app/admin/people/words';
 
 const at = new Date().toISOString();
-const list = { people: [{ id: 'lina', name: 'Lina H', woka: [], stop: { kind: 'replies', at }, askedAt: at, extraUntil: null }], counts: { stopped: 1, extra: 0, thisWeek: 1 }, more: false };
-const person = { id: 'lina', name: 'Lina H', woka: [], joined: '2026-10-03T00:00:00.000Z', bricks: 2, stop: { kind: 'replies', at }, askedAt: at, askId: 'ask-1', used: { replies: 1, computer: 0.42, files: null, apps: 0.09 }, given: [], windowHours: 5 };
+const list = { people: [{ id: 'lina', name: 'Lina H', woka: [], stop: { kind: 'replies', at }, askedAt: at, extraUntil: null, help: null }], counts: { stopped: 1, extra: 0, thisWeek: 1 }, more: false };
+const person = { id: 'lina', name: 'Lina H', woka: [], joined: '2026-10-03T00:00:00.000Z', bricks: 2, stop: { kind: 'replies', at }, askedAt: at, askId: 'ask-1', help: [], used: { replies: 1, computer: 0.42, files: null, apps: 0.09 }, given: [], windowHours: 5 };
 
 const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
 
@@ -37,8 +37,8 @@ describe('People page', () => {
   it('lists who was stopped, why, and who is waiting', async () => {
     render(<PeoplePage />);
     const row = await screen.findByTestId('people-row');
-    expect(row.textContent).toContain('AI replies ran out');
-    expect(row.textContent).toContain('Waiting for you');
+    expect(row.textContent).toContain('Asked for more AI replies · just now');
+    expect(screen.getByText('Waiting for you · 1')).toBeTruthy();
     expect(screen.getByText('1 was stopped by a limit this week')).toBeTruthy();
   });
 
@@ -90,16 +90,63 @@ describe('People page', () => {
       return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
     });
     await open();
-    fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+    fireEvent.click(within(screen.getByTestId('people-panel')).getByRole('button', { name: 'Give extra' }));
     fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
     fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
     fireEvent.click(screen.getByRole('button', { name: 'People' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Give extra' }));
+    fireEvent.click(within(await screen.findByTestId('people-panel')).getByRole('button', { name: 'Give extra' }));
     fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '7' } });
     const reads = fetchMock.mock.calls.length;
     answer({ ok: true, status: 200, json: () => Promise.resolve({}) });
     await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(reads));
     expect((screen.getByPlaceholderText('Type an amount') as HTMLInputElement).value).toBe('7');
+  });
+
+  it('shows what a request for assistance is about, and sends the answer with the wait it answers', async () => {
+    const help = { id: 'help-1', words: 'Request assistance · Gmail', wordsAr: 'طلب مساعدة · Gmail', title: 'App use for December is used up', line: 'Scout can’t use Gmail until 1 January', askedAt: at, waitingSince: at, seen: 'as-seen', answeredBy: null, messages: [{ fromTeam: false, text: 'I need it for orders', at }] };
+    fetchMock.mockImplementation((url: string) => ok(url.startsWith('/api/admin/people?') ? { ...list, people: [{ ...list.people[0], help: { words: help.words, wordsAr: help.wordsAr, answeredBy: null } }] } : url === '/api/admin/people/lina' ? { ...person, askedAt: null, askId: null, help: [help] } : {}));
+    await open();
+    expect(screen.getByTestId('people-row').textContent).toContain('Request assistance · Gmail');
+    expect(screen.getByTestId('people-help').textContent).toContain('App use for December is used up');
+    expect(screen.getByTestId('people-help').textContent).toContain('I need it for orders');
+    // Nothing to say no to, and nothing to message about: this is not an ask for more
+    expect(screen.queryByRole('button', { name: 'Say no' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Message Lina' })).toBeNull();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Write an answer' }), { target: { value: 'We added more.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/answer', expect.objectContaining({ method: 'POST', body: JSON.stringify({ request: 'help-1', seen: 'as-seen', text: 'We added more.' }) })));
+  });
+
+  it('says who already answered', async () => {
+    fetchMock.mockImplementation(() => ok({ ...list, people: [{ ...list.people[0], askedAt: null, help: { words: 'Request assistance · A bill', wordsAr: 'طلب مساعدة · فاتورة', answeredBy: 'Sara' } }] }));
+    render(<PeoplePage />);
+    expect((await screen.findByTestId('people-row')).textContent).toContain('Answered by Sara');
+  });
+
+  it('"Message" writes to them about their ask', async () => {
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Message Lina' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Write to Lina' }), { target: { value: 'What for?' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/message', expect.objectContaining({ method: 'POST', body: JSON.stringify({ ask: 'ask-1', text: 'What for?' }) })));
+  });
+
+  it('keeps the box still while a message sends, so nothing typed is thrown away', async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/admin/people/lina/message') return new Promise((resolve) => { answer = resolve; });
+      return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
+    });
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Message Lina' }));
+    const box = screen.getByRole('textbox', { name: 'Write to Lina' }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: 'What for?' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(box.disabled).toBe(true);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/message', expect.anything()));
+    answer({ ok: false, status: 500, json: () => Promise.resolve({}) });
+    await waitFor(() => expect(box.disabled).toBe(false));
+    expect(box.value).toBe('What for?');
   });
 
   it('"Say no" answers the ask', async () => {
@@ -108,9 +155,15 @@ describe('People page', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/say-no', expect.objectContaining({ method: 'POST', body: JSON.stringify({ ask: 'ask-1' }) })));
   });
 
+  it('goes straight to giving from a waiting row', async () => {
+    render(<PeoplePage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Give extra' }));
+    expect(await screen.findByRole('heading', { name: 'Give Lina extra' })).toBeTruthy();
+  });
+
   it('"Give extra" sends the typed amount, the limit that stopped them and the day it ends', async () => {
     await open();
-    fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+    fireEvent.click(within(screen.getByTestId('people-panel')).getByRole('button', { name: 'Give extra' }));
     expect(screen.getByRole('heading', { name: 'Give Lina extra' })).toBeTruthy();
     expect(screen.getByText('more every 5 hours')).toBeTruthy();
     fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
@@ -130,7 +183,7 @@ describe('People page', () => {
       });
       const sent = () => fetchMock.mock.calls.filter(([url]) => url === '/api/admin/people/lina/extra').map(([, init]) => JSON.parse((init as { body: string }).body));
       await open();
-      fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+      fireEvent.click(within(screen.getByTestId('people-panel')).getByRole('button', { name: 'Give extra' }));
       fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
       fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
       await waitFor(() => expect(sent()).toHaveLength(1));
@@ -152,7 +205,7 @@ describe('People page', () => {
       return ok(url.startsWith('/api/admin/people?') ? list : url === '/api/admin/people/lina' ? person : {});
     });
     await open();
-    fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
+    fireEvent.click(within(screen.getByTestId('people-panel')).getByRole('button', { name: 'Give extra' }));
     fireEvent.change(screen.getByPlaceholderText('Type an amount'), { target: { value: '20' } });
     fireEvent.click(screen.getByRole('button', { name: 'Give extra' }));
     expect((await screen.findByRole('alert')).textContent).toMatch(/Lina already has this extra until \d{1,2} \w+\. Nothing was added\./);
@@ -204,16 +257,16 @@ describe('People page', () => {
 
 describe('People requests and language', () => {
   it.each([
-    ['storage', 'Asked for more Drive space'],
-    ['tasks', 'Universe AI replies for goals and tasks are used up for now'],
+    ['storage', 'Drive space'],
+    ['tasks', 'AI replies for goals and tasks'],
   ])('keeps a %s request distinct and declines only the exact request', async (kind, label) => {
     const stop = { ...person.stop, kind };
     fetchMock.mockImplementation((url: string) => ok(url.startsWith('/api/admin/people?')
       ? { ...list, people: [{ ...list.people[0], stop }] }
       : { ...person, stop, askId: `waiting-${kind}` }));
     await open();
-    expect(screen.getByTestId('people-stop').textContent).toContain(label);
-    expect(screen.getByTestId('people-row').textContent).toContain(label);
+    expect(screen.getByTestId('people-ask').textContent).toContain(label);
+    expect(screen.getByTestId('people-row').textContent).toContain(`Asked for more ${label}`);
     expect(screen.queryByRole('button', { name: 'Give extra' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Say no' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/people/lina/say-no',
@@ -225,8 +278,8 @@ describe('People requests and language', () => {
     const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-SA');
     try {
       await open();
-      expect(screen.getByTestId('people-stop').textContent).toContain('نفدت ردود الذكاء الاصطناعي');
-      fireEvent.click(screen.getByRole('button', { name: 'منح المزيد' }));
+      expect(screen.getByTestId('people-ask').textContent).toContain('ردود الذكاء الاصطناعي');
+      fireEvent.click(within(screen.getByTestId('people-panel')).getByRole('button', { name: 'منح المزيد' }));
       const form = screen.getByTestId('people-give');
       expect(form.getAttribute('dir')).toBe('rtl');
       expect(form.getAttribute('lang')).toBe('ar-SA');

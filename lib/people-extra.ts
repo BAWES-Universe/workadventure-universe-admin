@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+import { tellPerson } from '@/lib/brick-tell';
 import { prisma } from '@/lib/db';
 import { createGiftFor, endGift, issuerFor } from '@/lib/grants-admin';
 import { ensureIssued, type SkipReason } from '@/lib/credit-issue';
@@ -8,7 +10,7 @@ import { LIMIT_RANGES } from '@/lib/bot-limit-values';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { replyRoomNow } from '@/lib/reply-limits';
 import { METER_RANGES } from '@/lib/meter-values';
-import { answerRequests } from '@/lib/meter-requests';
+import { answerRequests, closeAnsweredAskNotes } from '@/lib/meter-requests';
 import { microsOfDollars } from '@/lib/grants-view';
 import { GIVE_KINDS, LOT_KEY, type GiveKind } from '@/lib/people-overview-view';
 
@@ -140,26 +142,49 @@ async function giveMoney(input: GiveInput, gift: { key: string; amount: number; 
   // What was asked before the gift was made is answered. The same form sent again answers no more than the first did: nothing new is given
   const made = await prisma.grantProgram.findUnique({ where: { id: program.programId }, select: { createdAt: true } });
   // Said under the gift's own name for Instant Apps, so ending a gift that paid them nothing asks again
-  await answerRequests(input.personId, input.what === 'computer' ? gift.key : `gift:${gift.key}`, new Date(), made?.createdAt ?? now, input.what === 'computer' ? 'computer' : 'apps');
+  const lots = await prisma.creditLot.findMany({ where: { programId: program.programId, personId: input.personId }, select: { id: true } });
+  await prisma.$transaction(async (tx) => {
+    await answerRequests(input.personId, input.what === 'computer' ? gift.key : `gift:${gift.key}`, new Date(), made?.createdAt ?? now, input.what === 'computer' ? 'computer' : 'apps', tx);
+    // An ask for Instant Apps is answered as the credit arrives, under the credit's own name: what was written back on it is answered with it
+    await closeAnsweredAskNotes([input.personId], { grantKeys: lots.map((lot) => `lot:${lot.id}`) }, tx);
+  });
+}
+
+/**
+ * Their Brick says an extra ended early, once, saved with the ending itself. "Ask for more" is offered where there is something to
+ * ask for: AI replies, computer time and Instant Apps ("apps", as an ask names them).
+ */
+async function tellEnded(personId: string, key: string, ask: 'replies' | 'computer' | 'apps' | null, tx: Prisma.TransactionClient): Promise<void> {
+  await tellPerson(
+    {
+      userId: personId,
+      key: `extra-ended:${key}`,
+      text: 'Your extra usage ended early. You don’t owe anything for what you used.',
+      card: { buttons: [{ label: 'See usage', href: '#usage' }, ...(ask ? [{ label: 'Ask for more', href: `#ask-more=${ask}` }] : [])] },
+    },
+    tx,
+  );
 }
 
 /**
  * "End it now" on the People page. A counted extra stops counting; money given here is taken back as far as it is unused. Either way
- * what was used stays used. Answers false when there is nothing running under that key.
+ * what was used stays used and work already running finishes, and their Brick tells them. Answers false when there is nothing
+ * running under that key.
  */
 export async function endPersonExtra(personId: string, key: string, admin: { id: string }, now: Date = new Date()): Promise<boolean> {
-  if (!key.startsWith(LOT_KEY)) return endExtra(personId, key, admin.id, now);
-  const lot = await prisma.creditLot.findFirst({ where: { id: key.slice(LOT_KEY.length), personId, source: 'gift' }, select: { id: true, programId: true } });
+  if (!key.startsWith(LOT_KEY)) return endExtra(personId, key, admin.id, now, (tx, what) => tellEnded(personId, key, what === 'replies' ? 'replies' : null, tx));
+  const lot = await prisma.creditLot.findFirst({ where: { id: key.slice(LOT_KEY.length), personId, source: 'gift' }, select: { id: true, programId: true, covers: true } });
   if (!lot?.programId) return false;
   // Only a gift that is theirs alone: a gift to several people is ended where it was made
   const program = await prisma.grantProgram.findFirst({ where: { id: lot.programId, ...aloneFor(personId) }, select: { id: true } });
   if (!program) return false;
-  // The gift and what is left of it end in one commit: it is never shown as ended while it can still be spent
+  // The gift and what is left of it end in one commit, with their Brick's word about it: it is never shown as ended while it can still be spent
   let ended = false;
   await endGift(program.id, issuerFor(admin, true), now, {
     locks: [lockOfPerson(personId)],
     run: async (tx) => {
       ended = await endLotIn(tx, { lotId: lot.id, personId, note: `Ended from the People page by ${admin.id}` }, now);
+      if (ended) await tellEnded(personId, key, lot.covers.includes('computers') ? 'computer' : 'apps', tx);
     },
   });
   return ended;

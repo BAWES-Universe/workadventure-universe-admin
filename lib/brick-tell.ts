@@ -27,6 +27,8 @@ export interface TellInput {
   card?: TellCard;
   /** Not said after this: for news that stops being true. */
   expiresAt?: Date;
+  /** The Brick in whose chat it was said, when this answers it: tried first, before the person's own Bricks. */
+  botId?: string;
 }
 
 export type TellingState = 'waiting' | 'said' | 'could-not';
@@ -37,10 +39,10 @@ const BRICKS_TRIED = 10;
 /** A person's own Brick that can speak to them. */
 const OWN_BRICK = { roomId: null, deletedAt: null, enabled: true } as const;
 
-export async function tellPerson(input: TellInput, db: Prisma.TransactionClient = prisma): Promise<void> {
+export async function tellPerson(input: TellInput, db: Pick<Prisma.TransactionClient, 'brickTelling'> = prisma): Promise<void> {
   const card = input.card ? { ...input.card, buttons: input.card.buttons.slice(0, 2) } : undefined;
   await db.brickTelling.createMany({
-    data: [{ userId: input.userId, key: input.key.slice(0, 200), text: input.text.slice(0, 1000), card: card as Prisma.InputJsonValue | undefined, expiresAt: input.expiresAt }],
+    data: [{ userId: input.userId, key: input.key.slice(0, 200), text: input.text.slice(0, 1000), card: card as Prisma.InputJsonValue | undefined, expiresAt: input.expiresAt, botId: input.botId }],
     skipDuplicates: true,
   });
 }
@@ -61,7 +63,7 @@ export async function withdrawTellings(keys: string[], db: Prisma.TransactionCli
 export interface Telling {
   id: string;
   matrixUserId: string;
-  /** The person's own Bricks: the first one they have a chat with says it. */
+  /** The Brick in whose chat it was asked, then the person's own: the first one they have a chat with says it. */
   botIds: string[];
   text: string;
   card: TellCard | null;
@@ -80,12 +82,16 @@ const KEPT_MS = 90 * 24 * 60 * 60_000;
 export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise<Telling[]> {
   await prisma.brickTelling.updateMany({ where: { saidAt: null, failedWhy: null, expiresAt: { lte: now } }, data: { failedWhy: 'stale' } });
   await prisma.brickTelling.deleteMany({ where: { createdAt: { lt: new Date(now.getTime() - KEPT_MS) }, OR: [{ saidAt: { not: null } }, { failedWhy: { not: null } }] } });
+  // The Bricks in whose chats these answer, while they are still there and on: one can say it to someone with no Brick of their own
+  const named = await prisma.brickTelling.findMany({ where: { saidAt: null, failedWhy: null, botId: { not: null } }, distinct: ['botId'], select: { botId: true } });
+  const there = named.length ? await prisma.bot.findMany({ where: { id: { in: named.flatMap((row) => (row.botId ? [row.botId] : [])) }, deletedAt: null, enabled: true }, select: { id: true } }) : [];
+  const on = new Set(there.map((brick) => brick.id));
   const rows = await prisma.brickTelling.findMany({
     // Only those with somebody to say them, asked before the limit: ones still waiting for a Brick never crowd out the rest
-    where: { saidAt: null, failedWhy: null, user: { matrixChatId: { not: null }, bricks: { some: OWN_BRICK } } },
+    where: { saidAt: null, failedWhy: null, user: { matrixChatId: { not: null } }, OR: [{ user: { bricks: { some: OWN_BRICK } } }, { botId: { in: [...on] } }] },
     orderBy: { createdAt: 'asc' },
     take: limit,
-    select: { id: true, userId: true, text: true, card: true, user: { select: { matrixChatId: true } } },
+    select: { id: true, userId: true, text: true, card: true, botId: true, user: { select: { matrixChatId: true } } },
   });
   if (rows.length === 0) return [];
   const bricks = await prisma.bot.findMany({
@@ -94,7 +100,9 @@ export async function tellingsToSay(now: Date = new Date(), limit = 50): Promise
     select: { id: true, ownerId: true },
   });
   return rows.flatMap((row) => {
-    const botIds = bricks.filter((brick) => brick.ownerId === row.userId).slice(0, BRICKS_TRIED).map((brick) => brick.id);
+    const own = bricks.filter((brick) => brick.ownerId === row.userId).map((brick) => brick.id);
+    const asked = row.botId && on.has(row.botId) ? [row.botId] : [];
+    const botIds = [...asked, ...own.filter((id) => id !== row.botId)].slice(0, BRICKS_TRIED);
     if (botIds.length === 0 || !row.user.matrixChatId) return [];
     return [{ id: row.id, matrixUserId: row.user.matrixChatId, botIds, text: row.text, card: (row.card ?? null) as TellCard | null }];
   });

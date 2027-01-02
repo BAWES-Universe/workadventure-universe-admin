@@ -12,6 +12,25 @@ export interface PersonRow {
   /** When they asked for more, while that waits for an answer. */
   askedAt: string | null;
   extraUntil: string | null;
+  /** Their "Request assistance": what about ("Request assistance · Gmail"), and who answered it once someone has. */
+  help: { words: string; wordsAr: string; answeredBy: string | null } | null;
+}
+
+/** One "Request assistance" as an admin sees it: what stopped and what was written for it, never a chat. */
+export interface HelpView {
+  id: string;
+  /** "Request assistance · Gmail" */
+  words: string;
+  wordsAr: string;
+  title: string;
+  line: string | null;
+  askedAt: string;
+  /** While nobody has answered what they last sent; sent back with an answer so two admins don't both reply. */
+  waitingSince: string | null;
+  /** Sent back with an answer, so one written over another admin's is refused. */
+  seen: string;
+  answeredBy: string | null;
+  messages: { fromTeam: boolean; text: string; at: string }[];
 }
 
 export interface PeopleList {
@@ -32,6 +51,8 @@ export interface PersonDetail {
   askedAt: string | null;
   /** The ask that "Say no" answers: the one waiting longest. */
   askId: string | null;
+  /** Their requests for assistance that wait, or were answered this week. */
+  help: HelpView[];
   /** How much of each limit is used, 0 to 1; null when there is no limit on it. */
   used: { replies: number | null; computer: number | null; files: number | null; apps: number | null };
   /** Every extra they were given: what, and until when (null for one that doesn't end). `endKey` is there while it can be ended. */
@@ -39,6 +60,16 @@ export interface PersonDetail {
   /** The hours in one window of AI replies. */
   windowHours: number;
 }
+
+const HELP_ABOUT: Record<string, string> = { apps: 'App use', replies: 'AI replies', computer: 'Computer time', instant: 'Instant Apps', bill: 'A bill', storage: 'Drive space', tasks: 'Goals and tasks' };
+
+const HELP_ABOUT_AR: Record<string, string> = { apps: 'استخدام التطبيقات', replies: 'ردود الذكاء الاصطناعي', computer: 'وقت الكمبيوتر', instant: 'التطبيقات الفورية', bill: 'فاتورة', storage: 'مساحة في Drive', tasks: 'الأهداف والمهام' };
+
+/** The row's words: what a request is about, naming the App when known. One the team began says they wrote back. */
+export const helpWords = (about: string, app: string | null, ref: string, ar = false): string =>
+  ar
+    ? `${ref.startsWith('ask:') ? 'ردّ منهم' : 'طلب مساعدة'} · ${app || HELP_ABOUT_AR[about] || about}`
+    : `${ref.startsWith('ask:') ? 'Wrote back' : 'Request assistance'} · ${app || HELP_ABOUT[about] || about}`;
 
 export const STOP_WORDS: Record<StopKind, string> = {
   replies: 'AI replies ran out',

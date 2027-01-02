@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/lib/auth-session';
 import { meOriginAllowed, meRespond } from '@/lib/me-route';
 import { requestExtraUsage } from '@/lib/meter-ask';
+import { chatBrick, knownTimeZone } from '@/lib/assistance';
 
 export const runtime = 'nodejs';
 
@@ -16,6 +17,7 @@ export async function OPTIONS(request: NextRequest) {
  * Universe team in Orbit (Costs, and the person's page) and creates no debt and no grant. Asking again while one waits finds it.
  * Only offered when what it is for is used up: this month's computer allowance, or Instant Apps credit. The body may name which,
  * `{ "category": "apps" | "computer" | "replies" }`; without one it is computer time, as before. "replies" is Universe AI replies.
+ * `botId` (the Brick chat it was asked in) and `timeZone` may come with it, for saying an answer of "no" there.
  */
 export async function POST(request: NextRequest) {
   if (!meOriginAllowed(request)) return respond(request, { error: 'Origin not allowed' }, 403);
@@ -36,7 +38,10 @@ export async function POST(request: NextRequest) {
     const category = (body as { category?: unknown }).category;
     if (category !== undefined && category !== 'apps' && category !== 'computer' && category !== 'replies') return respond(request, { error: 'category must be apps, computer or replies' }, 400);
     const what = category ?? 'computer';
-    const result = await requestExtraUsage(user.id, what);
+    // Where it was asked: an answer of "no" is said in that chat, in their time. Anything that isn't a chat or a time zone is left out
+    const { botId, timeZone } = body as { botId?: unknown; timeZone?: unknown };
+    const brick = typeof botId === 'string' && botId.length <= 255 ? await chatBrick(botId) : null;
+    const result = await requestExtraUsage(user.id, what, null, { chatBotId: brick?.id, timeZone: knownTimeZone(timeZone) });
     const name = { apps: 'Instant Apps credit', computer: 'Computer time', replies: 'Universe AI replies' }[what];
     const used = `${name} ${what === 'replies' ? 'are' : 'is'} not used up`;
     const unreadable = `${name} cannot be read right now, try again in a moment`;
