@@ -11,6 +11,33 @@ const KEPT = 200;
 /** Set when a sign-in or sign-out could not be written down: until one is, nothing here is read or added. */
 export const UNSETTLED_KEY = 'universe.seenPagesUnsettled';
 let unsettled = false;
+/** The owner recorded for a sign-in that could not be confirmed: nothing is added until the next sign-in or sign-out. */
+const UNCONFIRMED = '?';
+/** When the list was last taken from someone, so a page loaded before then adds nothing to it. */
+const CHANGED_KEY = 'universe.seenPagesChangedAt';
+/** The change this page made itself, which does not make it an older page. */
+let changedHere: string | null = null;
+
+function noteChange(): void {
+  changedHere = String(Date.now());
+  try {
+    window.localStorage.setItem(CHANGED_KEY, changedHere);
+  } catch {
+    // Other open pages are not told
+  }
+}
+
+/** Whether this page may add to the list. */
+function mayAdd(): boolean {
+  if (isUnsettled()) return false;
+  try {
+    if (window.localStorage.getItem(OWNER_KEY) === UNCONFIRMED) return false;
+    const changed = window.localStorage.getItem(CHANGED_KEY);
+    return changed === null || changed === changedHere || Number(changed) <= window.performance.timeOrigin;
+  } catch {
+    return false;
+  }
+}
 
 function setUnsettled(value: boolean): void {
   unsettled = value;
@@ -49,7 +76,7 @@ export function seenProofOf(artifactId: string): string | undefined {
 }
 
 export function rememberSeenPage(artifactId: string, proof: string): void {
-  if (isUnsettled()) return;
+  if (!mayAdd()) return;
   try {
     const others = read().filter(([page]) => page !== artifactId);
     window.localStorage.setItem(KEY, JSON.stringify([...others, [artifactId, proof]].slice(-KEPT)));
@@ -84,6 +111,7 @@ function removeOwner(): void {
 
 /** On sign-out: the next person at this browser learns nothing of what was opened before them. */
 export function forgetSeenPages(): void {
+  noteChange();
   // The owner is only removed along with the pages
   const removed = removePages();
   if (removed) removeOwner();
@@ -104,13 +132,14 @@ export function claimSeenPages(userUuid: string | null): void {
   }
   const theirs = owner !== undefined && (owner ? owner === userUuid : !isUnsettled());
   if (!theirs) {
+    noteChange();
     if (!removePages()) return setUnsettled(true);
-    // A known person is written over the old owner below
-    if (!userUuid) removeOwner();
   }
-  if (userUuid && owner !== userUuid) {
+  // Written over the old owner, so a failed write leaves that one in place
+  const now = userUuid ?? UNCONFIRMED;
+  if (owner !== now) {
     try {
-      window.localStorage.setItem(OWNER_KEY, userUuid);
+      window.localStorage.setItem(OWNER_KEY, now);
     } catch {
       removePages();
       return setUnsettled(true);

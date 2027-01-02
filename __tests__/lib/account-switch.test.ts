@@ -120,6 +120,29 @@ describe('same-tab account switch', () => {
     });
   });
 
+  it.each([
+    ['uuid-a', 'uuid-b'],
+    [null, 'uuid-b'],
+  ])('adds nothing while the person is unconfirmed (after %s, then %s)', (before, after) => {
+    if (before) signIn(before);
+    signIn(null);
+    rememberSeenPage('page', 'proof');
+    expect(seenProofOf('page')).toBeUndefined();
+    signIn(after);
+    expect(seenProofOf('page')).toBeUndefined();
+    rememberSeenPage('next', 'proof');
+    expect(seenProofOf('next')).toBe('proof');
+  });
+
+  it.each([
+    ['loaded before another tab changed the list', 1000, undefined],
+    ['loaded after it', -1000, 'proof'],
+  ])('a page %s', (_case, offset, kept) => {
+    window.localStorage.setItem('universe.seenPagesChangedAt', String(window.performance.timeOrigin + offset));
+    rememberSeenPage('page', 'proof');
+    expect(seenProofOf('page')).toBe(kept);
+  });
+
   it('only keeps account state for a known, identical user', () => {
     expect(belongsToHandshakeUser('uuid-a', 'uuid-a')).toBe(true);
     expect(belongsToHandshakeUser('uuid-a', 'uuid-b')).toBe(false);
