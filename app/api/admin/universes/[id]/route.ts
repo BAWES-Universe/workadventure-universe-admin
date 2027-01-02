@@ -311,8 +311,8 @@ export async function PATCH(
     }
     
     const save = (db: Prisma.TransactionClient) => db.universe.update({
-      // A new address is only ever written over the one it was checked against.
-      where: updateData.slug === undefined ? { id } : { id, slug: existing.slug },
+      // A new address is only ever written over the one it was checked against, and a hand-over only over the owner it was.
+      where: { id, ...(updateData.slug === undefined ? {} : { slug: existing.slug }), ...(passedOn ? { ownerId: existing.ownerId } : {}) },
       data: updateData,
       include: {
         owner: {
@@ -324,22 +324,27 @@ export async function PATCH(
         },
       },
     });
-    const universe = updateData.slug === undefined ? await save(prisma) : await prisma.$transaction(async tx => {
-      const leave = await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
+    const universe = updateData.slug === undefined && !passedOn ? await save(prisma) : await prisma.$transaction(async tx => {
+      const leave = updateData.slug === undefined ? null : await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
         (await tx.room.findMany({
           where: { world: { universeId: id } },
           select: { id: true, slug: true, wamUrl: true, world: { select: { slug: true } } },
         })).map(({ world, ...room }) => ({ ...room, universe: existing.slug, world: world.slug })));
+      // The old owner's membership reaches back with the hand-over or not at all (the same order as accepting an offer)
+      if (passedOn) await memberSinceOwning(tx, existing);
       const saved = await save(tx);
-      await leave();
+      await leave?.();
       return saved;
     }, { timeout: 120_000 });
     
-    if (passedOn) await memberSinceOwning(prisma, existing);
     return NextResponse.json(universe);
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    // The row to write was not as it was read: its address or owner changed (or it went) at that moment
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+      return NextResponse.json({ error: 'This universe changed at the same moment. Load it again and retry.' }, { status: 409 });
     }
     if (error instanceof RoomAddressError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
