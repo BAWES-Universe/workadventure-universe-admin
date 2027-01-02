@@ -113,7 +113,7 @@ run('pictures and origins, in a real database', () => {
   }
   const version = (artifactId: string, number = 1) => prisma.artifactVersion.findUniqueOrThrow({ where: { artifactId_number: { artifactId, number } } });
   const still = async (target: string) => prisma.previewJob.findUnique({ where: { target_kind_method: { target, kind: 'still', method: METHOD } } });
-  const workers = globalThis as { universePreviews?: ReturnType<typeof setInterval>; previewWorkers?: number };
+  const workers = globalThis as { universePreviews?: ReturnType<typeof setInterval>; previewWorkers?: number; picturesDown?: boolean };
   const until = async (done: () => Promise<boolean> | boolean, ms = 8000) => {
     for (const end = Date.now() + ms; !(await done()) && Date.now() < end; ) await new Promise((next) => setTimeout(next, 100));
   };
@@ -141,6 +141,7 @@ run('pictures and origins, in a real database', () => {
     } finally {
       clearInterval(workers.universePreviews);
       delete workers.universePreviews;
+      delete workers.picturesDown;
       try {
         // A worker still busy holds this owner's turn, and the next test could not have it
         await prisma.previewJob.deleteMany({ where: { target: { not: target } } });
@@ -277,6 +278,7 @@ run('pictures and origins, in a real database', () => {
     const words = `Only ${id}`;
     bucket.set((await version(id)).fileKey, `<p>${words}</p>`);
     await now(target);
+    const said = jest.spyOn(console, 'warn').mockImplementation(() => {});
     await working(target, async (service) => {
       const postponed = async () => (await still(target))!.notBefore.getTime() > Date.now() + 5000;
       await until(postponed);
@@ -284,11 +286,17 @@ run('pictures and origins, in a real database', () => {
       expect(await still(target)).toMatchObject({ state: 'waiting', tries: 0, lease: null, leaseUntil: null });
       expect((await version(id)).pictures).toEqual(own);
       expect(service.asked).toEqual([]);
+      // Asked again while it is still down, and still said only once
+      await now(target);
+      await until(postponed);
+      expect(await postponed()).toBe(true);
+      expect(said.mock.calls).toEqual([['[Previews] the picture service is down (it answered 503), pages wait for it']]);
       service.up = true;
       await now(target);
       await until(async () => (await still(target))!.state === 'done');
       expect(service.asked.filter((sent) => sent.includes(words))).toHaveLength(2);
-    });
+      expect(said.mock.calls.slice(1)).toEqual([['[Previews] the picture service answers again']]);
+    }).finally(() => said.mockRestore());
     expect(await still(target)).toMatchObject({ state: 'done', tries: 1 });
     // The cover the owner chose stays, beside the two that were drawn, each stored once
     const { pictures, blank, choice } = await version(id);

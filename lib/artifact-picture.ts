@@ -181,12 +181,12 @@ export function pictureDocument(content: string, kind: ArtifactKind): string {
   return `${START}<meta http-equiv="Content-Security-Policy" content="${policy}">${style}${content}`;
 }
 
-/** Does it answer at all? Asked before a page's try is spent, so a service that restarts costs no page its picture. */
-export async function serviceUp(service: string): Promise<boolean> {
+/** What keeps it from answering, or null when it does. Asked before a page's try is spent, so a service that restarts costs no page its picture. */
+export async function serviceTrouble(service: string): Promise<string | null> {
   const { address, headers } = reach(service);
   return fetch(`${address}/health`, { headers, signal: AbortSignal.timeout(3000) }).then(
-    (response) => response.ok,
-    () => false,
+    (response) => (response.ok ? null : `it answered ${response.status}`),
+    (error) => error?.cause?.code ?? error?.name ?? 'unknown',
   );
 }
 

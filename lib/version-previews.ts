@@ -14,7 +14,7 @@ import {
   previewKey,
   selected,
   serviceAddress,
-  serviceUp,
+  serviceTrouble,
   soon,
   takePicture,
   typeset,
@@ -218,7 +218,12 @@ async function work(job: PreviewJob, files: ArtifactFiles): Promise<boolean | 'd
   }
   const service = serviceAddress();
   if (!service) return false;
-  if (!(await serviceUp(service))) return 'down';
+  const trouble = await serviceTrouble(service);
+  // Asked every few seconds while it lasts, and said once
+  if (trouble && !timers.picturesDown) console.warn(`[Previews] the picture service is down (${trouble}), pages wait for it`);
+  if (!trouble && timers.picturesDown) console.warn('[Previews] the picture service answers again');
+  timers.picturesDown = Boolean(trouble);
+  if (trouble) return 'down';
   const result = await renderStill(service, subject, job.tries > 1, files);
   if (!result) return false;
   // Pictured again and not in time: the picture it has stays, for its link too if that one is missing. Only a title is changed for a
@@ -257,6 +262,7 @@ const timers = globalThis as typeof globalThis & {
   universePreviews?: ReturnType<typeof setInterval>;
   previewWorkers?: number;
   clipWorker?: boolean;
+  picturesDown?: boolean;
 };
 export function nudgePreviews() {
   if (!serviceAddress() || !timers.universePreviews) return;
