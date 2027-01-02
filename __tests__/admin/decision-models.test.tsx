@@ -78,6 +78,13 @@ describe('the Automatic checks section', () => {
     expect((await screen.findByTestId('decision-job-community')).textContent).toContain('12 today. None was unsure and passed');
   });
 
+  it('says the same of a zero when the page check has a second model', async () => {
+    const both = { live: revision({ id: 'live', fallback: { providerId: 'conn', protocol: 'decisions', model: 'second' } }) };
+    answer(data({ slots: slots({ 'discover-check': both }), today: { 'discover-check': 12 }, unsureToday: { 'discover-check': 0 } }));
+    render(<ChecksSection />);
+    expect((await screen.findByTestId('decision-job-community')).textContent).toContain('12 today. None was unsure and passed');
+  });
+
   it('before a model is added, says what waits and offers the one step', async () => {
     answer(data({ connections: [] }));
     render(<ChecksSection />);
