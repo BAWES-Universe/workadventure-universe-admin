@@ -6,6 +6,7 @@ import {
   SESSION_USER_KEY,
   adoptHandshakeSession,
   belongsToHandshakeUser,
+  clearClientSession,
   getClientSessionId,
   getStoredSessionUser,
   storeClientSession,
@@ -25,15 +26,30 @@ describe('same-tab account switch', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
   });
 
+  const signIn = (userUuid: string | null) => adoptHandshakeSession({ sessionId: SESSION_B, userUuid });
+
   it.each([
     ['another known person', 'uuid-a', 'uuid-b', undefined],
     ['the same person', 'uuid-a', 'uuid-a', 'proof'],
-    ['nobody known before (a new tab)', null, 'uuid-b', 'proof'],
-    ['someone who could not be confirmed', 'uuid-a', null, 'proof'],
+    ['nobody known before', null, 'uuid-b', 'proof'],
+    ['someone who could not be confirmed', 'uuid-a', null, undefined],
   ])('keeps or forgets the opened shared pages when the handshake follows %s', (_case, before, after, kept) => {
-    if (before) storeClientSession(SESSION_A, 999, before);
+    if (before) signIn(before);
     rememberSeenPage('page', 'proof');
-    adoptHandshakeSession({ sessionId: SESSION_B, userUuid: after });
+    signIn(after);
+    expect(seenProofOf('page')).toBe(kept);
+  });
+
+  it.each([
+    ['another person', 'uuid-b', undefined],
+    ['the same person', 'uuid-a', 'proof'],
+  ])('still knows whose pages they were after the session is gone, when %s signs in', (_case, after, kept) => {
+    signIn('uuid-a');
+    rememberSeenPage('page', 'proof');
+    // An expired session, a refused request or a new tab: no stored person is left
+    clearClientSession();
+    window.sessionStorage.clear();
+    signIn(after);
     expect(seenProofOf('page')).toBe(kept);
   });
 
