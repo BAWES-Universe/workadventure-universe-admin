@@ -183,9 +183,9 @@ export async function acceptOffer(input: { offerId: string; userId: string }) {
       await joinUniverse(tx, { universeId: universe.id, userId: universe.ownerId, worlds: everywhere, roles: adminEverywhere });
       await memberSinceOwning(tx, universe);
 
-      // Only while the owner is still who the offer was made by: a change made some other way in the meantime wins
+      // Only over the ownership read above (owner and since when): a change made some other way in the meantime wins
       const moved = await tx.universe.updateMany({
-        where: { id: universe.id, ownerId: universe.ownerId },
+        where: { id: universe.id, ownerId: universe.ownerId, ownerSince: universe.ownerSince },
         data: { ownerId: input.userId, ownerSince: new Date(), previousOwnerId: universe.ownerId },
       });
       if (moved.count === 0) throw new OfferError('The universe changed hands in the meantime', 409);

@@ -64,7 +64,7 @@ const openNotices = (who: string) => prisma.userNotice.findMany({ where: { userI
 /** Put the universe back to how the next test expects it: owner is `owner`, no offer, `plain` and `sara` are members. */
 async function reset() {
   await prisma.ownershipOffer.deleteMany({ where: { universeId } });
-  await prisma.universe.update({ where: { id: universeId }, data: { ownerId: people.owner, ownerSince: null, previousOwnerId: null } });
+  await prisma.universe.update({ where: { id: universeId }, data: { name: 'Autonode Test', ownerId: people.owner, ownerSince: null, previousOwnerId: null } });
   await prisma.universeMember.deleteMany({ where: { universeId } });
   await prisma.worldMember.deleteMany({ where: { worldId: { in: [worldA, worldB] } } });
   await prisma.userNotice.deleteMany({ where: { userId: { in: Object.values(people) } } });
@@ -405,6 +405,98 @@ run('passing a universe to another account (real database)', () => {
       await prisma.ownershipOffer.create({ data: { universeId: other.id, toUserId: people.sara, offeredById: people.owner } });
       await prisma.universe.delete({ where: { id: other.id } });
       expect(await prisma.ownershipOffer.count({ where: { universeId: other.id } })).toBe(0);
+    });
+  });
+
+  describe('a save through the universe route', () => {
+    const ownership = () => prisma.universe.findUniqueOrThrow({ where: { id: universeId }, select: { name: true, ownerId: true, ownerSince: true, previousOwnerId: true } });
+    const handedToSara = () => ({ name: 'Autonode Test', ownerId: people.sara, ownerSince: expect.any(Date), previousOwnerId: people.owner });
+    const save = (who: string, body: unknown, superAdmin = false) => call(who, patchUniverse, { id: universeId }, { method: 'PATCH', body }, superAdmin);
+
+    /** A save by a service, holding the admin token. */
+    async function serviceSave(body: unknown) {
+      const saved = process.env.ADMIN_API_TOKEN;
+      process.env.ADMIN_API_TOKEN = 'service-token';
+      try {
+        const request = new NextRequest('http://localhost/api', { method: 'PATCH', body: JSON.stringify(body), headers: { authorization: 'Bearer service-token' } });
+        return { status: (await patchUniverse(request, { params: Promise.resolve({ id: universeId }) })).status };
+      } finally {
+        if (saved === undefined) delete process.env.ADMIN_API_TOKEN;
+        else process.env.ADMIN_API_TOKEN = saved;
+      }
+    }
+
+    async function passTo(from: string, to: string) {
+      const { body } = await offer(from, to);
+      expect((await call(to, accept, { id: body.offer.id }, { method: 'POST' })).status).toBe(200);
+    }
+
+    /** Lets `meanwhile` happen after the route has read the universe and before it writes. */
+    async function between<T>(meanwhile: () => Promise<unknown>, request: () => Promise<T>): Promise<T> {
+      const real = prisma.universe.findUnique.bind(prisma.universe) as unknown as (args: unknown) => Promise<unknown>;
+      const spy = jest.spyOn(prisma.universe, 'findUnique').mockImplementationOnce((async (args: unknown) => {
+        const row = await real(args);
+        await meanwhile();
+        return row;
+      }) as never);
+      try {
+        return await request();
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    it('writes the owner only when a save changes it', async () => {
+      expect((await between(() => passTo('owner', 'sara'), () => serviceSave({ ownerId: people.owner }))).status).toBe(200);
+      expect(await ownership()).toEqual(handedToSara());
+    });
+
+    it('does the same for a super admin’s save', async () => {
+      expect((await between(() => passTo('owner', 'sara'), () => save('root', { ownerId: people.owner }, true))).status).toBe(200);
+      expect(await ownership()).toEqual(handedToSara());
+    });
+
+    it('saves for an owner’s session only as the owner', async () => {
+      for (const body of [{ name: 'Renamed' }, { ownerId: people.owner }, { name: 'Renamed', ownerId: people.owner }]) {
+        await reset();
+        expect((await between(() => passTo('owner', 'sara'), () => save('owner', body))).status).toBe(409);
+        expect(await ownership()).toEqual(handedToSara());
+      }
+    });
+
+    it('hands over only from the ownership it read, date included', async () => {
+      const thereAndBack = async () => {
+        await passTo('owner', 'sara');
+        await passTo('sara', 'owner');
+      };
+      expect((await between(thereAndBack, () => serviceSave({ ownerId: people.sara }))).status).toBe(409);
+      expect(await ownership()).toMatchObject({ ownerId: people.owner, previousOwnerId: people.sara });
+    });
+
+    it('ends the old owner’s waiting offer when it hands the universe on', async () => {
+      await offer('owner', 'plain');
+      expect((await serviceSave({ ownerId: people.sara })).status).toBe(200);
+      expect(await prisma.ownershipOffer.count({ where: { universeId } })).toBe(0);
+      expect(await openNotices('plain')).toHaveLength(0);
+    });
+
+    it('ends a waiting offer to the person it hands the universe to', async () => {
+      await offer('root', 'sara', 'Autonode Test', true);
+      expect((await serviceSave({ ownerId: people.sara })).status).toBe(200);
+      expect(await prisma.ownershipOffer.count({ where: { universeId } })).toBe(0);
+      expect(await openNotices('sara')).toHaveLength(0);
+    });
+
+    it('keeps a super admin’s offer to someone else, and any offer when the hand-over is refused', async () => {
+      await offer('root', 'plain', 'Autonode Test', true);
+      expect((await serviceSave({ ownerId: people.sara })).status).toBe(200);
+      expect(await waitingFor('plain')).not.toBeNull();
+
+      await reset();
+      await offer('owner', 'plain');
+      const moved = () => prisma.universe.update({ where: { id: universeId }, data: { ownerId: people.sara } });
+      expect((await between(moved, () => serviceSave({ ownerId: people.outsider }))).status).toBe(409);
+      expect(await waitingFor('plain')).not.toBeNull();
     });
   });
 
