@@ -17,7 +17,8 @@ No server has to stop first and there is no new server setting. Deploy Orbit fir
 2. Deploy Orbit. Its migrations run as it starts. If one gives up (`55P03`), run `prisma migrate resolve --rolled-back <migration name>`, then deploy again.
 3. Compare the migration names as in step 3 of "Cutover for 0.5.11". Check that the site answers and that no old Orbit container is still running.
 4. At least three minutes after the last old Orbit stopped, put back in line the pictures it may have used up while both ran (production data: the owner approves it first):
-   `UPDATE preview_jobs j SET state='waiting',tries=0,lease=NULL,lease_until=NULL,not_before=now() WHERE j.kind='still' AND j.method=3 AND (j.state='rest' OR (j.state='done' AND EXISTS(SELECT 1 FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id WHERE v.id=j.target AND v.blank AND a.kind='app')));`
+   `UPDATE preview_jobs j SET state='waiting',tries=0,lease=NULL,lease_until=NULL,not_before=now() WHERE j.kind='still' AND j.method=3 AND (j.state='rest' OR (j.state IN ('waiting','running') AND j.tries>0 AND (j.lease_until IS NULL OR j.lease_until<=now())) OR (j.state='done' AND (EXISTS(SELECT 1 FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id WHERE v.id=j.target AND v.blank AND a.kind='app') OR EXISTS(SELECT 1 FROM library_item_versions l JOIN library_items i ON i.id=l.item_id WHERE l.id=j.target AND i.kind='app'))));`
+   A team's copy does not say whether its card is a title, so every finished team app picture is taken again.
 
 Going back to the Orbit before this one, after this one has served:
 
