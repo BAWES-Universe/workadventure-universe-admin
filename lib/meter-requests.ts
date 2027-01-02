@@ -86,17 +86,29 @@ export async function openRequests(): Promise<OpenRequest[]> {
 }
 
 /**
- * The team answered these people's asks: what they had written back about an answered ask no longer waits. A note written after the
- * answer still does. (An ask that closes by itself, as when replies return, answers nothing they wrote.)
+ * The team answered these asks: what their people had written back about them no longer waits. Only the asks this answer closed
+ * (`by`: its grant keys, or the one ask said "no" to), never an older one that closed by itself, as when replies return: nobody read
+ * what was written on that. A note written after the answer, or still being saved while it was given, goes on waiting.
  */
-export async function closeAnsweredAskNotes(personIds: readonly string[], within: Pick<Prisma.TransactionClient, '$executeRaw'>): Promise<void> {
-  if (personIds.length === 0) return;
+export async function closeAnsweredAskNotes(personIds: readonly string[], by: { grantKeys: readonly string[] } | { askId: string }, within: Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>): Promise<void> {
+  if (personIds.length === 0 || ('grantKeys' in by && by.grantKeys.length === 0)) return;
+  const answered = 'askId' in by ? Prisma.sql`m.id = ${by.askId}` : Prisma.sql`m.grant_key = ANY(${[...by.grantKeys]}::text[])`;
+  const theirs = Prisma.sql`a.person_id = ANY(${[...personIds]}::text[]) AND a.waiting_since IS NOT NULL
+      AND a.ref = 'ask:' || m.id AND m.person_id = a.person_id AND m.answered_at IS NOT NULL AND ${answered}`;
+  // What is written by now. A note saved after this was not there when the answer was given, whatever time it carries
+  const written = await within.$queryRaw<{ id: string }[]>(Prisma.sql`
+    SELECT s.id FROM assistance_messages AS s JOIN assistance_requests AS a ON a.id = s.request_id, meter_requests AS m
+    WHERE NOT s.from_team AND ${theirs}`);
+  if (written.length === 0) return;
+  // Held first, in one order, then closed in a statement of its own: writing back holds its row until the note is saved, and only a
+  // statement begun after that wait sees the note
+  await within.$queryRaw(Prisma.sql`SELECT a.id FROM assistance_requests AS a, meter_requests AS m WHERE ${theirs} ORDER BY a.id FOR UPDATE OF a`);
   await within.$executeRaw(Prisma.sql`
     UPDATE assistance_requests AS a SET waiting_since = NULL
     FROM meter_requests AS m
-    WHERE a.person_id = ANY(${[...personIds]}::text[]) AND a.waiting_since IS NOT NULL
-      AND a.ref = 'ask:' || m.id AND m.person_id = a.person_id AND m.answered_at IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM assistance_messages AS s WHERE s.request_id = a.id AND NOT s.from_team AND s.created_at > m.answered_at)`);
+    WHERE ${theirs}
+      AND NOT EXISTS (SELECT 1 FROM assistance_messages AS s WHERE s.request_id = a.id AND NOT s.from_team
+        AND (s.created_at > m.answered_at OR s.id <> ALL(${written.map((message) => message.id)}::text[])))`);
 }
 
 /**
@@ -110,7 +122,7 @@ export async function answerRequests(personId: string, grantKey: string, now: Da
   const answer = async (tx: Prisma.TransactionClient) => {
     await lockRequests(tx, personId, what);
     const { count } = await tx.meterRequest.updateMany({ where: { personId, what, answeredAt: null, createdAt: { lte: askedUntil } }, data: { answeredAt: now, grantKey } });
-    await closeAnsweredAskNotes([personId], tx);
+    await closeAnsweredAskNotes([personId], { grantKeys: [grantKey] }, tx);
     return count;
   };
   // Inside the grant's own transaction the answer is saved with the grant or not at all, so a grant that is saved never leaves an ask it answered open
@@ -123,7 +135,7 @@ export async function answerRequestsOfMany(personIds: readonly string[], grantKe
   // The same lock per person as `answerRequests`, taken in the order given
   await within.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('meter_request:' || person.id || ${`:${what}`}::text)) FROM unnest(${[...personIds]}::text[]) AS person(id)`);
   await within.meterRequest.updateMany({ where: { personId: { in: [...personIds] }, what, answeredAt: null, createdAt: { lte: now } }, data: { answeredAt: now, grantKey } });
-  await closeAnsweredAskNotes(personIds, within);
+  await closeAnsweredAskNotes(personIds, { grantKeys: [grantKey] }, within);
 }
 
 /**

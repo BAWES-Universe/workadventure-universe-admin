@@ -10,7 +10,7 @@ import { LIMIT_RANGES } from '@/lib/bot-limit-values';
 import { getUniverseAiReplyLimits } from '@/lib/bot-limits';
 import { replyRoomNow } from '@/lib/reply-limits';
 import { METER_RANGES } from '@/lib/meter-values';
-import { answerRequests } from '@/lib/meter-requests';
+import { answerRequests, closeAnsweredAskNotes } from '@/lib/meter-requests';
 import { microsOfDollars } from '@/lib/grants-view';
 import { GIVE_KINDS, LOT_KEY, type GiveKind } from '@/lib/people-overview-view';
 
@@ -142,7 +142,12 @@ async function giveMoney(input: GiveInput, gift: { key: string; amount: number; 
   // What was asked before the gift was made is answered. The same form sent again answers no more than the first did: nothing new is given
   const made = await prisma.grantProgram.findUnique({ where: { id: program.programId }, select: { createdAt: true } });
   // Said under the gift's own name for Instant Apps, so ending a gift that paid them nothing asks again
-  await answerRequests(input.personId, input.what === 'computer' ? gift.key : `gift:${gift.key}`, new Date(), made?.createdAt ?? now, input.what === 'computer' ? 'computer' : 'apps');
+  const lots = await prisma.creditLot.findMany({ where: { programId: program.programId, personId: input.personId }, select: { id: true } });
+  await prisma.$transaction(async (tx) => {
+    await answerRequests(input.personId, input.what === 'computer' ? gift.key : `gift:${gift.key}`, new Date(), made?.createdAt ?? now, input.what === 'computer' ? 'computer' : 'apps', tx);
+    // An ask for Instant Apps is answered as the credit arrives, under the credit's own name: what was written back on it is answered with it
+    await closeAnsweredAskNotes([input.personId], { grantKeys: lots.map((lot) => `lot:${lot.id}`) }, tx);
+  });
 }
 
 /**

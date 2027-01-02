@@ -348,7 +348,7 @@ export async function sayNo(personId: string, askId: string, now: Date = new Dat
   return prisma.$transaction(async (tx) => {
     const { count } = await tx.meterRequest.updateMany({ where: { id: askId, personId, answeredAt: null }, data: { answeredAt: now } });
     // In the same save: what they wrote back about it is answered too, and an ask closed with "no" is one the person is told about
-    if (count) await closeAnsweredAskNotes([personId], tx);
+    if (count) await closeAnsweredAskNotes([personId], { askId }, tx);
     if (count) await tellPerson({ userId: personId, key: `no:${askId}`, text, card: buttons.length ? { buttons } : undefined, botId: ask.chatBotId ?? ask.askedByBrickId ?? undefined }, tx);
     return count;
   });

@@ -329,6 +329,70 @@ run('request assistance', () => {
       await giveReplies();
       expect(await waiting()).toEqual(later(6_000));
     });
+
+    // As when their credit or replies come back: the ask closes with nobody having read what they wrote on it
+    const closedByItself = (id: string) => prisma.meterRequest.update({ where: { id }, data: { answeredAt: later(3_000), grantKey: `lot:${randomUUID()}` } });
+
+    it('goes on waiting on an ask that closed by itself, when something else is given or refused later', async () => {
+      const first = await wroteBack();
+      await closedByItself(first.id);
+      const second = await prisma.meterRequest.create({ data: { personId: omar, what: 'replies', chatBotId: brick, createdAt: later(4_000) } });
+      await giveReplies();
+      expect(await waiting()).toEqual(later(2_000));
+      const third = await prisma.meterRequest.create({ data: { personId: omar, what: 'computer', chatBotId: brick, createdAt: later(6_000) } });
+      expect(await sayNo(omar, third.id, later(7_000))).toBe(1);
+      expect(await waiting()).toEqual(later(2_000));
+      expect((await prisma.meterRequest.findUniqueOrThrow({ where: { id: second.id } })).answeredAt).not.toBeNull();
+    });
+
+    it('no longer waits once an ask for Instant Apps is answered with "Give extra"', async () => {
+      const row = await prisma.meterRequest.create({ data: { personId: omar, what: 'apps', chatBotId: brick, createdAt: now } });
+      await messageAboutAsk(omar, row.id, 'What do you need it for?', admin, later(1_000));
+      await writeBack(omar, (await prisma.assistanceRequest.findFirstOrThrow()).id, 'For my week.', later(2_000));
+      // "Gifts and extra" has an amount, as money is given from it
+      await prisma.appSetting.update({ where: { key: 'meter' }, data: { value: { appUseCeilingMicros: 1_000_000, rolloutBudgetMicros: 100_000_000 } } });
+      try {
+        await givePersonExtra({ grantKey: randomUUID(), personId: omar, what: 'instant', amount: '1', endsAt: new Date(Date.now() + 3 * 86_400_000).toISOString() }, { id: admin }, new Date());
+        expect((await prisma.meterRequest.findUniqueOrThrow({ where: { id: row.id } })).answeredAt).not.toBeNull();
+        expect(await waiting()).toBeNull();
+      } finally {
+        const lots = (await prisma.creditLot.findMany({ where: { personId: omar }, select: { id: true } })).map((lot) => lot.id);
+        await prisma.creditAllocation.deleteMany({ where: { lotId: { in: lots } } });
+        await prisma.creditLot.deleteMany({ where: { id: { in: lots } } });
+        await prisma.grantProgram.deleteMany({ where: { rules: { some: { recipients: { some: { userId: omar } } } } } });
+      }
+    });
+
+    it('still waits when it was being saved while the answer was given', async () => {
+      const row = await wroteBack();
+      const id = (await prisma.assistanceRequest.findFirstOrThrow()).id;
+      // The second note is written and not yet kept while "Say no" runs
+      let saved!: () => void;
+      let keep!: () => void;
+      const written = new Promise<void>((resolve) => { saved = resolve; });
+      const held = new Promise<void>((resolve) => { keep = resolve; });
+      const transaction = prisma.$transaction.bind(prisma) as (work: (tx: unknown) => Promise<unknown>) => Promise<unknown>;
+      const spy = jest.spyOn(prisma, '$transaction').mockImplementationOnce(((work: (tx: unknown) => Promise<unknown>) =>
+        transaction(async (tx) => {
+          const result = await work(tx);
+          saved();
+          await held;
+          return result;
+        })) as never);
+      const writing = writeBack(omar, id, 'And one more thing.', later(3_000));
+      await written;
+      const refusing = sayNo(omar, row.id, later(5_000));
+      // Until the answer is waiting on the row the note holds
+      for (let tries = 0; tries < 200; tries += 1) {
+        const [{ waiting: blocked }] = await prisma.$queryRaw<{ waiting: number }[]>`SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+        if (blocked) break;
+        await new Promise((resolve) => { setTimeout(resolve, 10); });
+      }
+      keep();
+      expect([(await writing).status, await refusing]).toEqual(['sent', 1]);
+      spy.mockRestore();
+      expect(await waiting()).toEqual(later(2_000));
+    });
   });
 
   it('"Message" writes to them about an ask for more, which stays waiting', async () => {
