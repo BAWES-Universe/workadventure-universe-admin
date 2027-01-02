@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { NextRequest } from 'next/server';
 import { POST as make } from '@/app/api/artifacts/route';
 import { POST as change } from '@/app/api/artifacts/[id]/change/route';
@@ -11,6 +12,7 @@ import {
   encoded,
   fallbackFor,
   firstWords,
+  heldStill,
   previewKey,
   selected,
   typeset,
@@ -270,6 +272,206 @@ describe('the picture of a page', () => {
     expect((await renderStill('http://pictures', subject, true, fakeFiles))?.blank).toBe(true);
     expect(service.mock.calls[1][1].body.get('waitForExpression')).toContain('6000');
     expect((await ask(id)).body.picture).toBeNull();
+  });
+  it('gives a page too heavy to picture its title on the last try, and one pictured only once that picture for its link too', async () => {
+    await makePage();
+    const busy = await sharp({ create: { width: 740, height: 444, channels: 3, background: '#fff' } })
+      .composite([{ input: { create: { width: 300, height: 300, channels: 3, background: '#123' } }, top: 0, left: 0 }])
+      .png()
+      .toBuffer();
+    const subject = { row: db.versions[0], artifact: db.artifacts[0], title: 'Tea', kind: 'app' } as unknown as Parameters<typeof renderStill>[1];
+    const late = async () => {
+      throw new Error('too late');
+    };
+    const drawn = async () => new Response(new Uint8Array(busy));
+    service.mockImplementationOnce(late);
+    await expect(renderStill('http://pictures', subject, false, fakeFiles)).rejects.toThrow('too late');
+    service.mockClear().mockImplementation(drawn).mockImplementationOnce(late);
+    expect(await renderStill('http://pictures', subject, true, fakeFiles)).toMatchObject({ blank: true });
+    expect(await service.mock.calls[1][1].body.get('files').text()).toContain('<h1 dir="auto">Tea</h1>');
+    service.mockClear().mockImplementationOnce(drawn).mockImplementationOnce(late);
+    const once = await renderStill('http://pictures', subject, true, fakeFiles);
+    expect(once?.blank).toBe(false);
+    expect(await sharp(once!.made.link).metadata()).toMatchObject({ width: 1200, height: 630 });
+    service.mockClear().mockImplementation(late);
+    await expect(renderStill('http://pictures', subject, true, fakeFiles)).rejects.toThrow('too late');
+  });
+  describe('what the service waits for', () => {
+    /** A page at this address as the service runs it: our script, then the page's own, and the expression asked for now and then. */
+    function page(address: string, kind: 'app' | 'page' = 'app', retry = false) {
+      const { protocol, pathname } = new URL(address);
+      let now = 0;
+      let frames: ((at: number) => void)[] = [];
+      const resized: ((event: { stopImmediatePropagation: () => void }) => void)[] = [];
+      const window: Record<string, unknown> & { requestAnimationFrame: (draw: (at: number) => void) => number; cancelAnimationFrame: (frame: number) => void } = {
+        requestAnimationFrame: (draw) => frames.push(draw),
+        cancelAnimationFrame: () => {},
+      };
+      const size = { innerWidth: 780, innerHeight: 437, devicePixelRatio: 1 };
+      const context = {
+        window,
+        location: { protocol, pathname },
+        document: { fonts: { status: 'loaded' }, images: [] },
+        performance: { now: () => now },
+        MutationObserver: class {
+          observe() {}
+        },
+        ResizeObserver: class {},
+        setTimeout: () => {},
+        addEventListener: (_: string, then: (typeof resized)[number]) => resized.push(then),
+        ...size,
+      };
+      runInNewContext(heldStill(kind, retry), context);
+      const drawn: string[] = [];
+      const shown = {
+        drawn,
+        window: window as typeof window & { ResizeObserver: new (then: () => void) => unknown },
+        ready: (at = now) => {
+          now = at;
+          return runInNewContext(captureSettings(kind, 'card', retry).waitForExpression, context);
+        },
+        ask: (name: string, then = () => {}) =>
+          window.requestAnimationFrame(() => {
+            drawn.push(name);
+            then();
+          }),
+        /** A scene that draws without end, each frame taking this long. */
+        loop: (takes: number) => {
+          const draw = () => {
+            now += takes;
+            drawn.push('scene');
+            window.requestAnimationFrame(draw);
+          };
+          window.requestAnimationFrame(draw);
+        },
+        listen: (then: () => void) => resized.push(then),
+        /** The browser's next frames. */
+        pass: (count = 1) => {
+          for (; count; count--) {
+            const these = frames;
+            frames = [];
+            these.forEach((draw) => draw(now));
+          }
+        },
+        resize: (width = 640) => {
+          context.innerWidth = width;
+          let heard = true;
+          for (const then of resized) if (heard) then({ stopImmediatePropagation: () => (heard = false) });
+        },
+      };
+      return shown;
+    }
+    // Gotenberg 8 puts the page it is sent under a random name, whatever it was called
+    const RENAMED = 'file:///tmp/b86ccbf3-a6b3-4fef-a1fa-7dded1d446ce/723748f6-aa94-40bb-83c8-d09971b5502a/02e81c0f-6065-4b1f-89c8-816f096ba585.html';
+    it('is ready under the random name the service gives the page, once its wait is over', () => {
+      for (const kind of ['app', 'page'] as const) {
+        const shown = page(RENAMED, kind);
+        expect(shown.ready(100)).toBe(false);
+        expect(shown.ready(9000)).toBe(true);
+      }
+    });
+    it('is never ready for a page that sent itself somewhere else', () => {
+      for (const address of ['https://example.test/index.html', 'file:///etc/passwd', 'file:///tmp/x/tea.png']) expect(page(address).ready(9000)).toBe(false);
+    });
+    it('lets a light scene move until then, then not at all, and at the resize for two frames', () => {
+      const shown = page(RENAMED);
+      shown.loop(100);
+      shown.pass(60);
+      expect(shown.drawn).toHaveLength(25);
+      expect(shown.ready()).toBe(true);
+      shown.resize();
+      shown.pass(60);
+      expect(shown.drawn).toHaveLength(27);
+    });
+    it('draws a heavy scene only as often as its picture needs, on the last try too', () => {
+      for (const retry of [false, true]) {
+        const shown = page(RENAMED, 'app', retry);
+        shown.loop(3000);
+        shown.pass(20);
+        expect(shown.drawn).toHaveLength(retry ? 2 : 1);
+        expect(shown.ready()).toBe(true);
+        shown.resize();
+        shown.pass(20);
+        // The service sends the same resize twice: the page would empty and draw everything again for nothing
+        const emptied = jest.fn();
+        shown.listen(emptied);
+        shown.resize();
+        shown.pass(20);
+        expect(emptied).not.toHaveBeenCalled();
+        expect(shown.drawn).toHaveLength(retry ? 3 : 2);
+      }
+    });
+    it('gives a heavy scene its second frame when the first may have come before the canvas was emptied', () => {
+      const late = (prepare: (shown: ReturnType<typeof page>) => void) => {
+        const shown = page(RENAMED, 'app', true);
+        prepare(shown);
+        shown.loop(3000);
+        shown.pass(20);
+        const before = shown.drawn.length;
+        shown.resize();
+        shown.pass(20);
+        return shown.drawn.length - before;
+      };
+      expect(late(() => {})).toBe(1);
+      expect(late((shown) => new shown.window.ResizeObserver(() => {}))).toBe(2);
+      expect(late((shown) => shown.listen(() => shown.window.requestAnimationFrame(() => {})))).toBe(2);
+    });
+    it('draws what the page asks for at the resize itself, over two frames, and nothing further', () => {
+      const shown = page(RENAMED);
+      shown.ready(2600);
+      shown.listen(() => shown.ask('first', () => shown.ask('second', () => shown.ask('third'))));
+      shown.pass(3);
+      expect(shown.drawn).toEqual([]);
+      shown.resize();
+      shown.pass(5);
+      expect(shown.drawn).toEqual(['first', 'second']);
+    });
+    it('draws for a page that asks only once its size watcher or a timer has emptied the canvas, for a second and no longer', () => {
+      const shown = page(RENAMED);
+      shown.ready(2600);
+      shown.ask('before');
+      shown.pass(3);
+      shown.resize();
+      shown.pass();
+      expect(shown.drawn).toEqual(['before']);
+      shown.ready(2900);
+      shown.ask('emptied', () => shown.ask('over two', () => shown.ask('on and on')));
+      shown.pass(5);
+      expect(shown.drawn).toEqual(['before', 'emptied', 'over two']);
+      shown.ready(3700);
+      shown.ask('too late');
+      shown.pass(3);
+      expect(shown.drawn).toHaveLength(3);
+    });
+    it('never draws a frame the page took back, whether it was still held or about to be let go', () => {
+      const shown = page(RENAMED);
+      shown.ready(2600);
+      const [held, given, kept] = ['held', 'given', 'kept'].map((name) => shown.ask(name));
+      expect(new Set([held, given, kept]).size).toBe(3);
+      shown.window.cancelAnimationFrame(held);
+      shown.listen(() => shown.window.cancelAnimationFrame(given));
+      shown.resize();
+      shown.pass(3);
+      expect(shown.drawn).toEqual(['kept']);
+    });
+    it('goes ahead of the page’s own scripts but behind the charset, and only into what can move', async () => {
+      const sent = async (kind: 'app' | 'page' | 'svg' | 'markdown') => {
+        service.mockClear();
+        await takePicture('http://pictures', pictureDocument('<script>x()</script>', kind), [], kind);
+        return (await service.mock.calls[0][1].body.get('files').text()) as string;
+      };
+      for (const kind of ['app', 'page'] as const) {
+        const html = await sent(kind);
+        expect(html.startsWith('<!doctype html><meta charset="utf-8"><script>')).toBe(true);
+        expect(html.indexOf('cancelAnimationFrame')).toBeLessThan(html.indexOf('x()'));
+      }
+      for (const kind of ['svg', 'markdown'] as const) expect(await sent(kind)).not.toContain('cancelAnimationFrame');
+    });
+  });
+  it('pictures a document without the script that reports its height, which would never let it be still', () => {
+    const shown = pictureDocument('# Tea\n\n<script>tea()</script>', 'markdown');
+    expect(shown).not.toContain('<script');
+    expect(shown).toContain('&lt;script&gt;tea()');
   });
   it('rejects an oversized picture service response', async () => {
     service.mockImplementation(async () => new Response(new Uint8Array(2 * 1024 * 1024 + 1)));
