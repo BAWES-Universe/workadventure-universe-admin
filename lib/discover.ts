@@ -56,7 +56,7 @@ export type ItemRef = { kind: 'artifact'; id: string } | { kind: 'brick_template
 export const LISTING_STATES = ['checking', 'on_discover', 'needs_changes', 'cant_verify', 'off'] as const;
 export type ListingState = (typeof LISTING_STATES)[number];
 
-const SCOPES_OPEN_BY_LINK = ['link', 'public'];
+export const SCOPES_OPEN_BY_LINK = ['link', 'public'];
 
 const itemWhere = (ref: ItemRef): Prisma.DiscoverItemWhereUniqueInput => (ref.kind === 'artifact' ? { artifactId: ref.id } : { brickTemplateId: ref.id });
 
