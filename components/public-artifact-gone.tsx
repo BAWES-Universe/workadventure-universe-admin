@@ -24,6 +24,15 @@ const listen = () => () => {};
  * Orbit says it was taken back.
  */
 export function TakenBackOr({ artifactId, children }: { artifactId: string; children: React.ReactNode }) {
+  // One check per page
+  return (
+    <TakenBackCheck key={artifactId} artifactId={artifactId}>
+      {children}
+    </TakenBackCheck>
+  );
+}
+
+function TakenBackCheck({ artifactId, children }: { artifactId: string; children: React.ReactNode }) {
   const [takenBack, setTakenBack] = useState(false);
   const ar = useSyncExternalStore(listen, () => navigator.language.startsWith('ar'), () => false);
 
@@ -34,7 +43,8 @@ export function TakenBackOr({ artifactId, children }: { artifactId: string; chil
     fetch(`/api/artifacts/${encodeURIComponent(artifactId)}/taken-back`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seen: proof }) })
       .then((response) => response.json())
       .then((found: { takenBack?: unknown }) => {
-        if (!gone && found.takenBack === true) setTakenBack(true);
+        // The proof that was asked about is still the one held
+        if (!gone && found.takenBack === true && seenProofOf(artifactId) === proof) setTakenBack(true);
       })
       // Not reached: the usual answer stays
       .catch(() => {});
