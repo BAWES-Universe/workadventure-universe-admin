@@ -218,6 +218,22 @@ run('goals and tasks, in a real database', () => {
     expect((await claimDueRuns(at(23 * HOUR + MIN))).filter((one) => one.itemId === watch.id)).toHaveLength(1);
   });
 
+  it.each([
+    ['day', '08:00', '10:00', 1, 1],
+    ['night', '22:00', '02:00', 17, 60_000],
+  ] as const)('does not start a %s check just after closing, even within one poll of its due time', async (name, from, to, offset, delay) => {
+    const owner = await person(`closing-${name}`);
+    const close = offset * HOUR;
+    const item = await set(owner, { kind: 'schedule', cadence: { type: 'every', minutes: 60, from, to } }, at(close - MIN));
+    expect(item.nextDueAt).toBe(at(close).toISOString());
+    expect((await claimDueRuns(at(close + delay))).filter((one) => one.itemId === item.id)).toEqual([]);
+    expect(await runsOf(item.id)).toHaveLength(0);
+    const next = at(name === 'day' ? 23 * HOUR : 37 * HOUR);
+    expect((await prisma.brickItem.findUniqueOrThrow({ where: { id: item.id } })).nextDueAt).toEqual(next);
+    expect((await claimDueRuns(next)).filter((one) => one.itemId === item.id)).toHaveLength(1);
+    await changeItem(owner.brickId, item.id, { userId: owner.uuid, action: 'pause' }, next);
+  });
+
   it('a run of a check with hours that was never reported is not handed out again at night', async () => {
     const noor = await person('noor-hours');
     const watch = await set(noor, { kind: 'watch', words: 'My inbox', condition: 'An email needs me', cadence: { type: 'every', minutes: 240, from: '08:00', to: '23:00' } });

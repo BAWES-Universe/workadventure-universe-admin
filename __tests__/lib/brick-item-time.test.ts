@@ -245,6 +245,23 @@ describe('a repeat that keeps to hours of the day', () => {
     expect(withinHours(night, 'Asia/Kuwait', kuwait('2026-11-13T12:00:00'))).toBe(false);
   });
 
+  it.each([
+    ['Asia/Kuwait', '08:00', '12:00', '2026-11-12T09:00:00Z'],
+    ['Asia/Kuwait', '22:00', '02:00', '2026-11-12T23:00:00Z'],
+    ['Europe/London', '23:00', '02:00', '2026-03-29T01:00:00Z'],
+    ['Europe/London', '23:00', '01:30', '2026-10-25T00:30:00Z'],
+  ])('includes the closing instant only once in %s from %s to %s', (zone, from, to, end) => {
+    const hours = { ...day, from, to };
+    const close = Date.parse(end);
+    expect(withinHours(hours, zone, new Date(close))).toBe(true);
+    expect(withinHours(hours, zone, new Date(close + 1))).toBe(false);
+    expect(withinHours(hours, zone, new Date(close + 60_000))).toBe(false);
+  });
+
+  it('does not reopen during the repeated hour after closing on the first occurrence', () => {
+    expect(withinHours({ ...day, from: '23:00', to: '01:30' }, 'Europe/London', new Date('2026-10-25T01:15:00Z'))).toBe(false);
+  });
+
   it('keeps the wall clock across a clock change', () => {
     // London goes forward on 29 Mar 2026
     expect(iso(nextDue(day, 'Europe/London', new Date('2026-03-28T20:00:00Z'), new Date('2026-03-28T20:00:00Z')))).toBe('2026-03-29T07:00:00.000Z');
