@@ -450,6 +450,48 @@ run('the team Library (real database)', () => {
       expect(await followsNow(item.id)).toBe(false);
     });
 
+    /** Runs `then` right after the mark of the next yes is written, before that yes goes on. */
+    const afterTheMark = (then: () => Promise<unknown>) => {
+      const real = prisma.libraryItem.updateMany.bind(prisma.libraryItem) as unknown as (args: unknown) => Promise<unknown>;
+      return jest.spyOn(prisma.libraryItem, 'updateMany').mockImplementationOnce((async (args: unknown) => {
+        const written = await real(args);
+        await then();
+        return written;
+      }) as never);
+    };
+
+    test('a “Keep it updated” answered from what is already held keeps its follow when an earlier one is then refused', async () => {
+      const source = await makeArtifact('maker', { versions: 3, openScope: 'link' });
+      await published(source.id, 2);
+      const item = await add('maker', source.id, 2, false);
+      await prisma.artifactVersion.update({ where: { artifactId_number: { artifactId: source.id, number: 3 } }, data: { askedById: people.member.id } });
+      const first = afterTheMark(async () => {
+        // The second finds the mark, and the team already holds the version: it writes none of its own
+        expect(await yes(item.id)).toEqual({ follows: true });
+        await published(source.id, 3);
+      });
+      expect(await refused(yes(item.id))).toBe('no_authority');
+      first.mockRestore();
+      expect(await versions(item.id)).toEqual([2]);
+      expect(await followsNow(item.id)).toBe(true);
+    });
+
+    test('“Keep it updated” on a version already held does not follow when its maker left and joined again meanwhile', async () => {
+      await makeUser(`held${tag}`);
+      await join('a', `held${tag}`);
+      const source = await makeArtifact(`held${tag}`, { versions: 2, openScope: 'link' });
+      await published(source.id, 2);
+      const item = await add(`held${tag}`, source.id, 2, false);
+      const gone = afterTheMark(async () => {
+        await prisma.universeMember.deleteMany({ where: { universeId: universes.a, userId: people[`held${tag}`].id } });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await join('a', `held${tag}`);
+      });
+      expect(await refused(followTeamCopy(item.id, personOf(`held${tag}`), undefined, ctx()))).toBe('stale_version');
+      gone.mockRestore();
+      expect(await followsNow(item.id)).toBe(false);
+    });
+
     test('“Keep it updated” never takes the Library back from a newer version it was given by hand', async () => {
       const source = await makeArtifact('maker', { versions: 6, openScope: 'link' });
       const item = await add('maker', source.id, 5, false);

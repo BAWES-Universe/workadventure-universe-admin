@@ -25,7 +25,7 @@ import { ensureBuiltInRoles } from '@/lib/roles';
 import { OfferError, acceptOffer, declineOffer, mayOffer, startOffer, takeBackOffer } from '@/lib/ownership-offer';
 import { endOfferIfLeft } from '@/lib/ownership-offer-ends';
 
-const universe = { id: 'u1', name: 'Autonode Labs', ownerId: 'yousef' };
+const universe = { id: 'u1', name: 'Autonode Labs', ownerId: 'yousef', ownerSince: null, createdAt: new Date('2026-01-01T00:00:00Z') };
 const owner = { id: 'yousef', isSuperAdmin: false };
 const root = { id: 'root', isSuperAdmin: true };
 const notices = addNotice as jest.Mock;
@@ -195,7 +195,7 @@ describe('accepting', () => {
     // The old owner's membership reaches back to when they came to own it, in the same transaction
     expect(memberSinceOwning).toHaveBeenCalledWith(mockTx, universe);
     expect(mockPrisma.universe.updateMany).toHaveBeenCalledWith({
-      where: { id: 'u1', ownerId: 'yousef' },
+      where: { id: 'u1', ownerId: 'yousef', ownerSince: null },
       data: { ownerId: 'lab', ownerSince: expect.any(Date), previousOwnerId: 'yousef' },
     });
     expect(result).toMatchObject({ universeId: 'u1', universeName: 'Autonode Labs' });

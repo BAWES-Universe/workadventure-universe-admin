@@ -62,7 +62,8 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
     // statement: after leaving and joining again meanwhile, `follows` would refuse a mark from before
     const marked = await prisma.libraryItem.updateMany({
       where: { id: item.id, withdrawnAt: null, updatedAt: item.updatedAt, universe: { OR: [{ ownerId: who.id }, { members: { some: { userId: who.id, joinedAt: { lte: now } } } }] } },
-      data: { followsSince: now },
+      // The item's own date of change is set with the mark: while it stays the same, nothing has relied on this mark
+      data: { followsSince: now, updatedAt: now },
     });
     if (marked.count !== 1) {
       // Still here to them, so it changed at that moment: asking again starts from what is there now
@@ -77,15 +78,38 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
     // Refused: nothing follows. Only a mark this yes wrote is taken back, never a later one, nor one another yes has relied on
     if (!marking || !(await takeBack(item.id, source.id, now))) throw error;
   }
-  // Taken out, or chosen again, while the version was on its way: the answer does not say it follows
-  if (!(await prisma.libraryItem.findFirst({ where: { id: item.id, withdrawnAt: null, followsSince: since }, select: { id: true } }))) throw notFound();
+  if (!(await confirm(item.id, who.id, since, now))) {
+    // Taken out, left, or chosen again while the version was on its way: the answer does not say it follows
+    const left = await loadForMember(item.id, person, now);
+    if (!left.item.withdrawnAt) throw new ArtifactError('stale_version', 409, 'This changed at the same moment; try again.');
+    throw notFound();
+  }
   return { follows: true };
 }
 
 /**
- * Takes back the mark of a yes that was refused. True when it stays instead: the item holds the version after all, carried in
- * meanwhile by another yes that has answered that it follows. The item's row is held while this is looked at, so such a write
- * is either seen here or finds the mark gone and is not made.
+ * Before a yes is answered: the item follows from its mark, by the member who has been one since. A mark that no longer holds is
+ * removed. One that does is relied on from here, and that is written on the item (with its row held), so that an earlier yes
+ * refused from now on leaves it.
+ */
+async function confirm(itemId: string, userId: string, since: Date, now: Date): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "library_items" WHERE "id" = ${itemId} FOR UPDATE`;
+    const item = await tx.libraryItem.findFirst({ where: { id: itemId, withdrawnAt: null, followsSince: since }, select: { universeId: true, addedById: true, followsSince: true, updatedAt: true } });
+    if (!item) return false;
+    if (!(await follows(item, userId, now, tx))) {
+      await tx.libraryItem.updateMany({ where: { id: itemId, followsSince: since }, data: { followsSince: null } });
+      return false;
+    }
+    await tx.libraryItem.updateMany({ where: { id: itemId }, data: { updatedAt: new Date(Math.max(Date.now(), item.updatedAt.getTime() + 1)) } });
+    return true;
+  });
+}
+
+/**
+ * Takes back the mark of a yes that was refused. True when it stays because the item holds the version after all, carried in
+ * meanwhile. The mark also stays when something has relied on it or changed the item since it was written (`confirm`). The
+ * item's row is held while this is looked at, so such a write is either seen here or finds the mark gone and is not made.
  */
 async function takeBack(itemId: string, artifactId: string, since: Date): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
@@ -93,7 +117,7 @@ async function takeBack(itemId: string, artifactId: string, since: Date): Promis
     const source = await tx.artifact.findUnique({ where: { id: artifactId } });
     const held = await heldBy(itemId, tx);
     if (source && held?.sourceVersion != null && held.sourceVersion >= versionToShare(source)) return true;
-    await tx.libraryItem.updateMany({ where: { id: itemId, followsSince: since }, data: { followsSince: null } });
+    await tx.libraryItem.updateMany({ where: { id: itemId, followsSince: since, updatedAt: since }, data: { followsSince: null } });
     return false;
   });
 }

@@ -487,6 +487,25 @@ run('passing a universe to another account (real database)', () => {
       expect(await openNotices('sara')).toHaveLength(0);
     });
 
+    it('takes turns with an accept in progress when it changes the address too', async () => {
+      await offer('owner', 'plain');
+      let saved: Promise<{ status: number }> | undefined;
+      try {
+        // As accepting does: the offer's row first, the universe's row later
+        await prisma.$transaction(async (tx) => {
+          await tx.ownershipOffer.deleteMany({ where: { universeId } });
+          saved = serviceSave({ ownerId: people.sara, slug: `own-moved-${tag}` });
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          await tx.universe.update({ where: { id: universeId }, data: { name: 'Autonode Test' } });
+        });
+        expect((await saved)?.status).toBe(200);
+        expect(await ownerId()).toBe(people.sara);
+      } finally {
+        await saved;
+        await prisma.universe.update({ where: { id: universeId }, data: { slug: `own-${tag}` } });
+      }
+    }, 30_000);
+
     it('keeps a super admin’s offer to someone else, and any offer when the hand-over is refused', async () => {
       await offer('root', 'plain', 'Autonode Test', true);
       expect((await serviceSave({ ownerId: people.sara })).status).toBe(200);
