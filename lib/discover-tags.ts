@@ -116,9 +116,6 @@ const KNOWN = new Set(TAG_SLUGS);
 
 export const isTag = (slug: string): boolean => KNOWN.has(slug);
 
-/** Each tag's English and Arabic names by its slug, as JSON: search reads both, as it does for categories. */
-export const TAG_WORDS: string = JSON.stringify(Object.fromEntries(TAG_GROUPS.flatMap((group) => group.tags.map(([slug, en, ar]) => [slug, `${en} ${ar}`]))));
-
 /** Known tags only, each once, at most five, in the order given. */
 export const cleanTags = (tags: readonly string[]): string[] => [...new Set(tags.filter(isTag))].slice(0, MAX_TAGS);
 

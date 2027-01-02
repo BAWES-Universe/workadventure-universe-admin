@@ -20,8 +20,8 @@ export default function LogoutButton({ className }: { className?: string }) {
       console.error('Logout error:', error);
       // Local logout still succeeds if server revocation is temporarily unavailable.
     } finally {
-      clearClientSession();
       forgetSeenPages();
+      clearClientSession();
       sessionStorage.setItem(LOGOUT_SUPPRESSION_KEY, 'true');
       setLoading(false);
       window.location.replace('/admin/login');

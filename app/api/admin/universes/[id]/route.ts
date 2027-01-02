@@ -297,10 +297,10 @@ export async function PATCH(
     if (data.slug !== undefined && data.slug !== existing.slug) updateData.slug = data.slug;
     if (data.name !== undefined) updateData.name = data.name;
     if (data.description !== undefined) updateData.description = data.description;
-    if (data.ownerId !== undefined) updateData.ownerId = data.ownerId;
-    // Passed on here too (a service call): dated like an accepted offer, so nothing reads the new owner as owner all along
+    // The owner too is written only when it differs. Passed on here (a service call), it is dated like an accepted offer,
+    // so nothing reads the new owner as owner all along
     const passedOn = data.ownerId !== undefined && data.ownerId !== existing.ownerId;
-    if (passedOn) Object.assign(updateData, { ownerSince: new Date(), previousOwnerId: existing.ownerId });
+    if (passedOn) Object.assign(updateData, { ownerId: data.ownerId, ownerSince: new Date(), previousOwnerId: existing.ownerId });
     if (data.isPublic !== undefined && data.isPublic !== existing.isPublic) updateData.isPublic = data.isPublic;
     if (data.featured !== undefined) updateData.featured = data.featured;
     if (data.hideBotConversations !== undefined && data.hideBotConversations !== existing.hideBotConversations) updateData.hideBotConversations = data.hideBotConversations;
@@ -310,9 +310,16 @@ export async function PATCH(
       updateData.thumbnailUrl = data.thumbnailUrl || null;
     }
     
+    // An owner's own session writes as the owner, checked in the statement that writes (as DELETE does)
+    const ownSession = userId !== null && !isSuperAdminSession ? userId : null;
     const save = (db: Prisma.TransactionClient) => db.universe.update({
-      // A new address is only ever written over the one it was checked against, and a hand-over only over the owner it was.
-      where: { id, ...(updateData.slug === undefined ? {} : { slug: existing.slug }), ...(passedOn ? { ownerId: existing.ownerId } : {}) },
+      // A new address is only ever written over the one it was checked against, and a hand-over only over the ownership it
+      // was read as: the owner and since when.
+      where: {
+        id,
+        ...(updateData.slug === undefined ? {} : { slug: existing.slug }),
+        ...(passedOn ? { ownerId: existing.ownerId, ownerSince: existing.ownerSince } : ownSession ? { ownerId: ownSession } : {}),
+      },
       data: updateData,
       include: {
         owner: {
@@ -324,18 +331,30 @@ export async function PATCH(
         },
       },
     });
+    let endedOffer: { id: string; toUserId: string } | null = null;
     const universe = updateData.slug === undefined && !passedOn ? await save(prisma) : await prisma.$transaction(async tx => {
       const leave = updateData.slug === undefined ? null : await keepBuiltAddress(tx, { kind: 'universe', id, slug: existing.slug, next: updateData.slug as string }, async () =>
         (await tx.room.findMany({
           where: { world: { universeId: id } },
           select: { id: true, slug: true, wamUrl: true, world: { select: { slug: true } } },
         })).map(({ world, ...room }) => ({ ...room, universe: existing.slug, world: world.slug })));
-      // The old owner's membership reaches back with the hand-over or not at all (the same order as accepting an offer)
-      if (passedOn) await memberSinceOwning(tx, existing);
+      // A waiting offer the old owner made, or one to the new owner, ends with the hand-over (one a super admin made to someone
+      // else stands), and the old owner's membership reaches back with it: all or nothing, in the order accepting takes
+      if (passedOn) {
+        const offer = await tx.ownershipOffer.findUnique({ where: { universeId: id }, select: { id: true, toUserId: true, offeredById: true } });
+        if (offer && (offer.offeredById === existing.ownerId || offer.toUserId === data.ownerId)) {
+          await tx.ownershipOffer.deleteMany({ where: { id: offer.id } });
+          endedOffer = offer;
+        }
+        await memberSinceOwning(tx, existing);
+      }
       const saved = await save(tx);
       await leave?.();
       return saved;
     }, { timeout: 120_000 });
+    // Its card to the person it was offered to goes once the hand-over stands
+    const ended = endedOffer as { id: string; toUserId: string } | null;
+    if (ended) await clearOffered(ended.toUserId, ended.id);
     
     return NextResponse.json(universe);
   } catch (error) {

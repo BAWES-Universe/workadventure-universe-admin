@@ -6,7 +6,7 @@ import { discoverListingSql, listOnDiscover, shelfClause, type ItemRef, type Lis
 import { notFound } from '@/lib/discover-http';
 import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { CHOSEN_TAGS_SQL, listShelves } from '@/lib/discover-shelves';
-import { TAG_SLUGS, TAG_WORDS, tagCatalogue } from '@/lib/discover-tags';
+import { TAG_SLUGS, tagCatalogue } from '@/lib/discover-tags';
 
 type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
 export type Target = { kind: ItemRef['kind']; subjectId: string };
@@ -16,6 +16,8 @@ export interface DiscoverCard extends ListedItem, PublicMedia {
   makerName: string | null;
   makerHandle: string | null;
   brickName: string | null;
+  /** Only a checked, listed template version can supply this line. */
+  firstThing: string | null;
   starred: boolean;
 }
 
@@ -62,8 +64,7 @@ const subjectId = Prisma.sql`COALESCE(i."artifact_id", i."brick_template_id")`;
 function searchClause(search: string | undefined, name: Prisma.Sql) {
   if (!search) return Prisma.empty;
   const document = Prisma.sql`concat_ws(' ', l."shown_title", ${name}, sh."label_en", sh."label_ar", array_to_string(sh."aliases", ' '),
-    sh2."label_en", sh2."label_ar", array_to_string(sh2."aliases", ' '), array_to_string(${CHOSEN_TAGS_SQL}, ' '),
-    (SELECT string_agg(w."value", ' ') FROM jsonb_each_text(${TAG_WORDS}::jsonb) w WHERE w."key" = ANY(${CHOSEN_TAGS_SQL})),
+    sh2."label_en", sh2."label_ar", array_to_string(${CHOSEN_TAGS_SQL}, ' '),
     (SELECT tv."description" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = l."version_number"))`;
   return Prisma.sql`AND (to_tsvector('simple', ${document}) @@ plainto_tsquery('simple', ${search})
     OR strpos(lower(${document}), lower(${search})) > 0)`;
@@ -72,6 +73,11 @@ function searchClause(search: string | undefined, name: Prisma.Sql) {
 // A template names its maker; a page names them unless its owner turned their name off. Search reads the same name, so it never
 // reaches one that is not shown.
 const listedPerson = (profiles: boolean) => personFields(makerId, Prisma.sql`(a."id" IS NULL OR ${namesOnPages(Prisma.sql`a."owner_id"`)})`, profiles);
+
+// Discover reads firstThing during the check. Shared version rows are immutable.
+export function coverLine(version: Prisma.Sql) {
+  return Prisma.sql`(SELECT tv."first_thing" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = ${version})`;
+}
 
 function cardFields(userId: string | null, profile: ReturnType<typeof listedPerson>) {
   const starred = !userId
@@ -84,7 +90,7 @@ function cardFields(userId: string | null, profile: ReturnType<typeof listedPers
     l."listed_at" AS "listedAt", sh."id" AS "shelfId", sh2."id" AS "secondShelfId", ${CHOSEN_TAGS_SQL} AS tags, l."shown_title" AS title, a."kind" AS "artifactKind",
     pv.pictures AS "mediaKeys", pv.choice AS pick, pv.blank AS "blankTitle", pv.line AS introduction,
     ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
-    CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${starred} AS starred`;
+    CASE WHEN a."id" IS NULL THEN l."shown_title" ELSE a."maker_name" END AS "brickName", ${coverLine(Prisma.sql`l."version_number"`)} AS "firstThing", ${starred} AS starred`;
 }
 
 export async function discoverPage(options: ListOptions & { search?: string; format?: ArtifactKind | 'brick_template' }, userId: string | null) {

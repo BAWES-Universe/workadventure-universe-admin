@@ -1,8 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { bannedSql, discoverListingSql, notHeldSql, type ListOptions } from '@/lib/discover';
-import { CHOSEN_TAGS_SQL } from '@/lib/discover-shelves';
-import { hasMakerTables, type DiscoverCard, type Target } from '@/lib/discover-browse';
+import { coverLine, hasMakerTables, type DiscoverCard, type Target } from '@/lib/discover-browse';
 import { namesOnPages, personFields } from '@/lib/discover-credit';
 import { notFound } from '@/lib/discover-http';
 
@@ -93,10 +92,10 @@ export async function discoverStarred(options: Pick<ListOptions, 'limit' | 'afte
     SELECT s.kind, s."subjectId", s.version, s."listedAt", s.title, s."artifactKind",
       CASE WHEN s.kind = 'brick_template' THEN s.title ELSE s.brick END AS "brickName",
       ${profile.name} AS "makerName", ${profile.handle} AS "makerHandle",
-      COALESCE(listed.id, '') AS "listingId", listed."shelfId", listed."secondShelfId", COALESCE(listed.tags, ARRAY[]::TEXT[]) AS tags, TRUE AS starred
+      COALESCE(listed.id, '') AS "listingId", listed."shelfId", listed."firstThing", TRUE AS starred
     FROM saves s
     LEFT JOIN LATERAL (
-      SELECT l."id", sh."id" AS "shelfId", sh2."id" AS "secondShelfId", ${CHOSEN_TAGS_SQL} AS tags ${discoverListingSql(now)}
+      SELECT l."id", sh."id" AS "shelfId", ${coverLine(Prisma.sql`l."version_number"`)} AS "firstThing" ${discoverListingSql(now)}
         AND l."version_number" = s.version
         AND ((s.kind = 'artifact' AND i."artifact_id" = s."subjectId")
           OR (s.kind = 'brick_template' AND i."brick_template_id" = s."subjectId"))
