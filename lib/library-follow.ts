@@ -44,7 +44,28 @@ export function versionToShare(source: SharedState): number {
  * The maker says "Keep it updated": an item that is behind takes that version now, through the same guards as any update, and
  * one that holds it or a newer one stays as it is. Either way it follows each publish from then on. A guard that refuses leaves the item as it was, not following, and says why. Asking again changes nothing.
  */
-export async function followTeamCopy(itemId: string, person: Person, timeZone?: string, ctx?: Context): Promise<{ follows: true }> {
+export function followTeamCopy(itemId: string, person: Person, timeZone?: string, ctx?: Context): Promise<{ follows: true }> {
+  return inTurn(itemId, () => startFollowing(itemId, person, timeZone, ctx));
+}
+
+/** The last yes asked for each item, while it is being acted on. Per process, like the server it runs in. */
+const asking = new Map<string, Promise<unknown>>();
+
+/**
+ * One yes at a time for an item: the mark is written before the version is carried in, so a second yes that read it meanwhile
+ * would answer "follows" for one that may still be refused and taken back.
+ */
+async function inTurn<T>(itemId: string, work: () => Promise<T>): Promise<T> {
+  const mine = (asking.get(itemId) ?? Promise.resolve()).catch(() => undefined).then(work);
+  asking.set(itemId, mine);
+  try {
+    return await mine;
+  } finally {
+    if (asking.get(itemId) === mine) asking.delete(itemId);
+  }
+}
+
+async function startFollowing(itemId: string, person: Person, timeZone?: string, ctx?: Context): Promise<{ follows: true }> {
   const now = ctx?.now ?? new Date();
   const { item, who } = await loadForMember(itemId, person, now);
   if (item.withdrawnAt) throw notFound();

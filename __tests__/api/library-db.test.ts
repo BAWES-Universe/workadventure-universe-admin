@@ -398,6 +398,25 @@ run('the team Library (real database)', () => {
       expect(await versions(item.id)).toEqual([1, 3]);
     });
 
+    test('a second “Keep it updated” waits for the first, and never says yes for a mark that is then taken back', async () => {
+      const source = await makeArtifact('maker', { versions: 2, openScope: 'link' });
+      const item = await add('maker', source.id, 1, false);
+      await published(source.id, 2);
+      let second: Promise<unknown> = Promise.resolve();
+      // The first one's upload fails, after a second yes has had time to look at the item
+      const failing = jest.spyOn(fakeFiles, 'put').mockImplementationOnce(async () => {
+        second = followTeamCopy(item.id, personOf('maker'), undefined, ctx());
+        await new Promise((done) => setTimeout(done, 300));
+        throw new Error('the bucket is away');
+      });
+      await expect(followTeamCopy(item.id, personOf('maker'), undefined, ctx())).rejects.toThrow('the bucket is away');
+      expect(await second).toEqual({ follows: true });
+      failing.mockRestore();
+      // It did the work itself: what it said is so
+      expect(await versions(item.id)).toEqual([1, 2]);
+      expect((await prisma.libraryItem.findUniqueOrThrow({ where: { id: item.id } })).followsSince).not.toBeNull();
+    });
+
     test('“Keep it updated” never takes the Library back from a newer version it was given by hand', async () => {
       const source = await makeArtifact('maker', { versions: 6, openScope: 'link' });
       const item = await add('maker', source.id, 5, false);
