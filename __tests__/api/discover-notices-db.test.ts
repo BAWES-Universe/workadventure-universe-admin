@@ -99,6 +99,10 @@ db('the Brick message about a page a check said no to', () => {
     const asked = await page(scam);
     await askForReview(asked.itemId, sara);
     expect(await mine(new Date(Date.now() + 100 * NOTICE_LEASE_MS))).toEqual([]);
+    // One asked before the finding was part of what the case stores counts too
+    const { number, heldRev } = await prisma.discoverCase.findFirstOrThrow({ where: { itemId: asked.itemId } });
+    await prisma.discoverCase.update({ where: { number }, data: { heldRev: heldRev!.split(':', 3).join(':') } });
+    expect(await mine(new Date(Date.now() + 200 * NOTICE_LEASE_MS))).toEqual([]);
   });
 
   it('offers a new one before one that was offered and could not be said', async () => {
