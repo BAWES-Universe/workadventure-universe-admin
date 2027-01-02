@@ -10,6 +10,8 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import sharp from 'sharp';
 import { previewKey } from '@/lib/artifact-picture';
+import { deleteSentFile } from '@/lib/brick-files';
+import { restoreFile } from '@/lib/drive-trash';
 import { changeArtifact, editVersionPicture, publishArtifact, restoreVersion, setArtifactDiscover, setSharing, type Context, type Viewer } from '@/lib/artifact-service';
 import type { ArtifactFiles } from '@/lib/artifact-storage';
 import { prisma } from '@/lib/db';
@@ -420,6 +422,65 @@ run('pictures and origins, in a real database', () => {
       await file({ bucket: 'one', fileId: `${later}.rtf`, fromEncryptedChat: true });
       expect(await flag(waiting.id)).toBe(true);
       expect(await flag(unrelated.id)).toBe(false);
+    });
+
+    it('walks the mark from one entry of Deleted files to another that no kept row reaches', async () => {
+      const trash = (row: Record<string, unknown>) =>
+        prisma.driveTrash.create({ data: { id: randomUUID(), ownerId: owner.id, botId: bots[0], name: 'notes.rtf', kind: 'document', row: row as object } });
+      const flag = async (id: string) => ((await prisma.driveTrash.findUniqueOrThrow({ where: { id } })).row as { fromEncryptedChat: boolean }).fromEncryptedChat;
+      const url = (name: string) => `https://files.example.test/b/${name}.rtf`;
+      // The new marked file names only the first entry; the second is the same link without the fingerprint
+      const first = await trash({ fromEncryptedChat: false, url: url('one'), sha256: 'd'.repeat(64) });
+      const second = await trash({ fromEncryptedChat: false, url: url('one'), sha256: null });
+      const other = await trash({ fromEncryptedChat: false, url: url('other'), sha256: null });
+      await file({ sha256: 'd'.repeat(64), fromEncryptedChat: true });
+      expect([await flag(first.id), await flag(second.id), await flag(other.id)]).toEqual([true, true, false]);
+      // And what was marked before this was here, by the statement the migration ends with
+      const old = await trash({ fromEncryptedChat: true, url: url('old'), sha256: 'e'.repeat(64) });
+      const behind = await trash({ fromEncryptedChat: false, url: url('later'), sha256: 'e'.repeat(64) });
+      const further = await trash({ fromEncryptedChat: false, url: url('later'), sha256: null });
+      const kept = await file({ url: url('later') });
+      expect(await flag(behind.id)).toBe(false);
+      await prisma.$executeRaw`SELECT spread_trash_mark(owner_id, array_agg(id))::text FROM drive_trash WHERE id = ${old.id} GROUP BY owner_id`;
+      expect([await flag(behind.id), await flag(further.id), await flag(other.id)]).toEqual([true, true, false]);
+      expect(await marked(kept.id)).toBe(true);
+    });
+
+    /** Holds a transaction open after `first`, until the returned call lets it finish. */
+    const held = async (first: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<unknown>) => {
+      let release = () => {};
+      let ready = () => {};
+      const gate = new Promise<void>((done) => { release = done; });
+      const started = new Promise<void>((done) => { ready = done; });
+      const finished = prisma.$transaction(async (tx) => { await first(tx); ready(); await gate; }, { timeout: 20_000 });
+      await started;
+      return () => { release(); return finished; };
+    };
+    const pause = () => new Promise((done) => setTimeout(done, 400));
+
+    it('takes along a mark that is on its way while the file is being deleted', async () => {
+      const store = { bucket: 'one', fileId: `${randomUUID()}.rtf` };
+      const row = await file(store);
+      const finish = await held((tx) =>
+        tx.botFile.create({ data: { botId: bots[1], number: 900, ownerId: owner.id, source: 'person', kind: 'document', name: 'notes.rtf', chatKind: 'dm', chatRef: 'dm-1', fromEncryptedChat: true, ...store } }));
+      const deleting = deleteSentFile(bots[0], owner.id, row.id);
+      await pause();
+      await finish();
+      expect(await deleting).toBe(true);
+      expect(((await prisma.driveTrash.findUniqueOrThrow({ where: { id: row.id } })).row as { fromEncryptedChat: boolean }).fromEncryptedChat).toBe(true);
+    });
+
+    it('restores in the same order as a mark is passed on: the owner’s turn before the entry’s lock', async () => {
+      const row = await file({ bucket: 'one', fileId: `${randomUUID()}.rtf` });
+      await deleteSentFile(bots[0], owner.id, row.id);
+      const finish = await held((tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('file-origin:' || ${owner.id}, 0))`);
+      const restoring = restoreFile(owner.id, row.id);
+      await pause();
+      // While the restore waits its turn it holds no lock on the entry, so whoever has the turn can mark it
+      const free = await prisma.$queryRaw`SELECT "id" FROM "drive_trash" WHERE "id" = ${row.id} FOR UPDATE NOWAIT`.then(() => true, () => false);
+      await finish();
+      expect(await restoring).toBe(true);
+      expect(free).toBe(true);
     });
 
     it('marks both of two copies written at the same moment', async () => {

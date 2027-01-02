@@ -499,12 +499,36 @@ export interface AddInput {
   follow?: boolean;
 }
 
+type Added = { item: LibraryItemView; version: LibraryVersionView; you: LibraryRights };
+
+/**
+ * A version published while a following item was on its way in found no item to follow it: it is taken now, as that publish
+ * would have, and the answer is what the Library holds after it. The add has happened, whatever becomes of this.
+ */
+async function takePublishedMeanwhile(before: { id: string; publishedVersion: number | null }, input: AddInput, ctx: Context, added: Added): Promise<Added> {
+  if (!input.follow) return added;
+  try {
+    const after = await prisma.artifact.findUnique({ where: { id: before.id }, select: { publishedVersion: true } });
+    if (!after || after.publishedVersion === null || after.publishedVersion === before.publishedVersion) return added;
+    // Loaded here: lib/library-follow is built on this file
+    const { followPublish } = await import('@/lib/library-follow');
+    await followPublish({ artifactId: before.id, version: after.publishedVersion, person: input.person, timeZone: input.timeZone }, ctx);
+    const item = await prisma.libraryItem.findUnique({ where: { id: added.item.id }, include: ITEM_INCLUDE });
+    if (!item || item.latestVersion === added.item.latestVersion) return added;
+    const version = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId: item.id, number: item.latestVersion } } });
+    return version ? { ...added, item: viewOf(item), version: versionViewOf(version) } : added;
+  } catch (error) {
+    Sentry.captureException(error, { tags: { area: 'library', route: 'addTeamCopy' } });
+    return added;
+  }
+}
+
 /**
  * "Add team copy": an independent copy of one exact version of the person's own artifact, owned by the Universe. Nothing but that
  * version's page and its media is carried: not the other versions, no draft, no later version, no secret, no payment or
  * dependency grant, and nothing about how the artifact is shared (their personal shares stay theirs, revocable, and separate).
  */
-export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext()): Promise<{ item: LibraryItemView; version: LibraryVersionView; you: LibraryRights }> {
+export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext()): Promise<Added> {
   const { files, now } = ctx;
   // A guest hears this before anything about the Universe, so the answer tells them nothing about it
   const who = await resolveUser(input.person);
@@ -533,7 +557,8 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
   // What this person added and took out themselves is added again: the same item, with its history, at the version they chose
   if (existing && takenOutByMaker(existing) && existing.addedById === who.id) {
     try {
-      return await updateTeamCopy({ itemId: existing.id, person: input.person, version: row.number, timeZone: input.timeZone }, ctx, { bringBack: true, follow: input.follow, shelfId: input.shelfId });
+      const back = await updateTeamCopy({ itemId: existing.id, person: input.person, version: row.number, timeZone: input.timeZone }, ctx, { bringBack: true, follow: input.follow, shelfId: input.shelfId });
+      return await takePublishedMeanwhile(source, input, ctx, back);
     } catch (error) {
       // The shelf was deleted while this was being added
       if (input.shelfId && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new ArtifactError('shelf_not_found', 404, 'No such shelf.');
@@ -621,7 +646,7 @@ export async function addTeamCopy(input: AddInput, ctx: Context = defaultContext
     }
     throw error;
   }
-  return { item: viewOf(created), version: versionViewOf(created.versions[0]), you: rightsOf(access) };
+  return takePublishedMeanwhile(source, input, ctx, { item: viewOf(created), version: versionViewOf(created.versions[0]), you: rightsOf(access) });
 }
 
 export interface UpdateInput {

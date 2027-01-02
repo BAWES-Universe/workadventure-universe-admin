@@ -196,6 +196,15 @@ export async function leaveWorld(db: Db, worldId: string, userId: string): Promi
   return endOfferIfLeft(db, universeId, userId);
 }
 
+/**
+ * An owner who hands the universe on and stays a member has been in it as long as they owned it, also without a membership
+ * of their own until now. What follows their staying (a Library that follows Publish) goes on.
+ */
+export async function memberSinceOwning(db: Db, universe: { id: string; ownerId: string; ownerSince: Date | null; createdAt: Date }): Promise<void> {
+  const since = universe.ownerSince ?? universe.createdAt;
+  await db.universeMember.updateMany({ where: { universeId: universe.id, userId: universe.ownerId, joinedAt: { gt: since } }, data: { joinedAt: since } });
+}
+
 /** Take someone out of a universe: every role, every world. */
 export async function leaveUniverse(db: Db, universeId: string, userId: string): Promise<AnnounceEndedOffer | null> {
   await db.universeMember.deleteMany({ where: { universeId, userId } });
