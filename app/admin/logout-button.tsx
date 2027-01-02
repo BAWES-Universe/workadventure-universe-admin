@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { LogOut } from 'lucide-react';
 import { authenticatedFetch, clearClientSession } from '@/lib/client-auth';
+import { forgetSeenPages } from '@/lib/seen-pages';
 import { cn } from '@/lib/utils';
 
 const LOGOUT_SUPPRESSION_KEY = 'orbit_auth_suppressed';
@@ -19,6 +20,7 @@ export default function LogoutButton({ className }: { className?: string }) {
       console.error('Logout error:', error);
       // Local logout still succeeds if server revocation is temporarily unavailable.
     } finally {
+      forgetSeenPages();
       clearClientSession();
       sessionStorage.setItem(LOGOUT_SUPPRESSION_KEY, 'true');
       setLoading(false);
