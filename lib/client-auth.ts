@@ -1,4 +1,4 @@
-import { forgetSeenPages } from './seen-pages';
+import { claimSeenPages } from './seen-pages';
 
 export const SESSION_STORAGE_KEY = 'orbit_session_v2';
 export const SESSION_EXPIRES_KEY = 'orbit_session_v2_expires';
@@ -130,12 +130,10 @@ export interface HandshakeSession {
  */
 export function adoptHandshakeSession(incoming: HandshakeSession): { accountChanged: boolean } {
   const previousSessionId = getClientSessionId();
-  const storedUser = getStoredSessionUser();
-  const sameAccount = belongsToHandshakeUser(storedUser, incoming.userUuid);
+  const sameAccount = belongsToHandshakeUser(getStoredSessionUser(), incoming.userUuid);
   if (sameAccount) clearClientSession();
   else purgeAccountState();
-  // Only for someone known to be another person: a new tab knows no earlier user, and its pages may be this one's own
-  if (storedUser && incoming.userUuid && !sameAccount) forgetSeenPages();
+  claimSeenPages(incoming.userUuid);
   if (previousSessionId && previousSessionId !== incoming.sessionId) {
     void fetch('/api/auth/logout', {
       method: 'POST',

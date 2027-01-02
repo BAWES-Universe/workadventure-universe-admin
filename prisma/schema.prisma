@@ -95,7 +95,6 @@ model User {
   stopsSeen        StopSeen[]
   pushDevices      PushDevice[]
   pushActivity     PushActivity?
-  pushSends        PushSend[]
   artifacts        Artifact[]        @relation("ArtifactOwner")
   computerResults  ComputerJobFile[] @relation("ComputerResultOwner")
   artifactAsks     ArtifactVersion[] @relation("ArtifactAsker")
@@ -113,7 +112,6 @@ model User {
   limitExtras LimitExtra[]
   brickDevices        BrickDevice[]
   brickDevicePairings BrickDevicePairing[]
-  assistanceRequests AssistanceRequest[]
 
   brickMemberships   BrickMember[] @relation("BrickMemberOf")
   brickInvitesSent   BrickMember[] @relation("BrickInvitedBy")
@@ -240,28 +238,6 @@ model PushActivity {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("push_activity")
-}
-
-// One slot per recipient and friend. A due slot may be reclaimed after a stop, using its original notice id.
-model PushSend {
-  userId String   @map("user_id")
-  tag    String   @db.VarChar(255)
-  queuedAt   DateTime  @map("queued_at")
-  attemptedAt DateTime? @map("attempted_at")
-  sentAt     DateTime? @map("sent_at")
-  noticeId   String?   @map("notice_id") @db.Uuid
-  actorId    String?   @map("actor_id")
-  roomId     String?   @map("room_id")
-  deviceIds  String[]  @default([]) @map("device_ids")
-  acceptedBy String[]  @default([]) @map("accepted_by")
-  claim      String?   @db.Uuid
-  dueAt      DateTime? @map("due_at")
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@id([userId, tag])
-  @@index([dueAt])
-  @@map("push_sends")
 }
 
 // A live artifact a bot made for a person (game #1422, Orbit #622): a mini app, a page, a Markdown document or an SVG
@@ -1653,6 +1629,12 @@ model BrickItem {
   heldNoticeAt  DateTime? @map("held_notice_at")
   // The wait is for a person with no Universe AI usage at all: nothing says when it carries on
   heldNoUsage   Boolean   @default(false) @map("held_no_usage")
+  heldTimes        Int       @default(0) @map("held_times")
+  heldToldUntil    DateTime? @map("held_told_until")
+  heldEventId      String?   @map("held_event_id") @db.VarChar(255)
+  heldDelivery     String?   @map("held_delivery") @db.VarChar(64)
+  heldGoOnRef      String?   @map("held_go_on_ref")
+  heldGoOnKey      String?   @map("held_go_on_key") @db.VarChar(64)
   // When the bot server was last asked to tell the person about a run that was given up without a report (handed out again until it confirms with markTold)
   failureNoticeAt DateTime? @map("failure_notice_at")
   createdAt     DateTime  @default(now()) @map("created_at")
@@ -2517,10 +2499,64 @@ model AppCatalogEntry {
   headers     Json?
   enabled     Boolean  @default(true)
   sortOrder   Int      @default(0) @map("sort_order")
+  // An App of the directory's own sign-in, chosen on the super admin's Apps page (lib/app-own-sign-in.ts): its key is the App's, it is
+  // reached from the App's own page (never listed under "Connect another"), so its `enabled` stays off; `ownSignInOn` says whether new
+  // sign-ins use it (an older Orbit connects any enabled row, without asking whether the person may use the App)
+  ownSignIn   Boolean  @default(false) @map("own_sign_in")
+  ownSignInOn Boolean  @default(false) @map("own_sign_in_on")
+  // An App a super admin added on the Apps page (lib/added-apps): how people use it. `signin`: they sign in on its page; `own_key`: they add
+  // their own key; `universe`: Universe's key, paid per use from the person's Instant Apps credit. Null for every other entry.
+  access      String?  @db.VarChar(12)
+  // Who makes it, shown with the price
+  company     String?  @db.VarChar(120)
+  // Universe's own key for a `universe` App, encrypted. It never leaves Orbit and is never read back by a screen.
+  universeKey String?  @map("universe_key") @db.Text
+  // What a `universe` App can do and what each use costs the person: [{ name, title, description, priceMicros }]. An action that is not
+  // here has no price and is never offered or run.
+  actions     Json?
+  // The Add that made this entry (an App added on the Apps page), so the same Add sent twice makes one
+  requestId   String?  @unique @map("request_id") @db.VarChar(64)
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   @@map("app_catalog_entries")
+}
+
+/// One use of an App Universe pays for (lib/added-apps/link.ts): the record that a call was asked (a call id never runs twice) and of the
+/// credit held for it. Kept after the App or the connection is gone.
+model AddedAppUse {
+  id           String    @id @default(uuid())
+  entryKey     String    @map("entry_key") @db.VarChar(60)
+  personId     String    @map("person_id")
+  botId        String    @map("bot_id")
+  callId       String    @map("call_id") @db.VarChar(200)
+  tool         String    @db.VarChar(255)
+  priceMicros  Int       @map("price_micros")
+  // The task the use belongs to: the bot server's, or one of its own. Its receipt and a "for each task" rule are by this
+  taskKey      String    @map("task_key") @db.VarChar(255)
+  // holding: the credit is being held. held: the call is out. answered: it worked and the bot server has not said it has the answer. worked: it
+  // has, and the charge is not yet in the books. charged, released, free: done
+  state        String    @db.VarChar(12)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  @@unique([botId, callId])
+  @@index([state, updatedAt])
+  @@index([botId, taskKey])
+  @@map("added_app_uses")
+}
+
+/// A Brick that was given an App with Universe's key (lib/added-apps/give.ts): there is nothing to connect, so it is given once. The row
+/// stays when the person takes the App away, so it is never given back to them on its own.
+model AddedAppGiven {
+  entryKey  String   @map("entry_key") @db.VarChar(60)
+  botId     String   @map("bot_id")
+  personId  String   @map("person_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@id([entryKey, botId])
+  @@index([entryKey, personId])
+  @@map("added_app_given")
 }
 
 // One tool of a bot's MCP server (#738): what the server says it is, what we suggest it does, and what a person with
@@ -2990,9 +3026,6 @@ model MeterRequest {
 
   // Null for a personal tap. A record of the original asker, never a new permission or a copy of a chat message.
   askedByBrickId String? @map("asked_by_brick_id")
-  // The Brick chat they asked in, where an answer of "no" is said, and their time zone, to name a time of day; either may be unknown
-  chatBotId      String? @map("chat_bot_id")
-  timeZone       String? @map("time_zone") @db.VarChar(64)
 
   // The migration also makes a partial unique index (one open request per person and thing: person_id, what WHERE answered_at
   // IS NULL), which Prisma cannot write here. The code does not need it to be right, it only closes the same-moment race.
@@ -3951,6 +3984,10 @@ model BotActionRequest {
   rememberScope   Json?     @map("remember_scope")
   // The card also said "This changes a GitHub Actions workflow" (Change workflow files, consensus 9 Dec 2026): its tap is that OK too.
   coversWorkflows Boolean   @default(false) @map("covers_workflows")
+  // A paid App's call only: the task it was asked in, so the approved call counts in that task even after the bot server restarted.
+  taskKey         String?   @map("task_key") @db.VarChar(255)
+  // A paid App's call only: what the card said one use costs, in millionths of a dollar.
+  priceMicros     Int?      @map("price_micros")
   status          String    @default("waiting") @db.VarChar(20)
   closedReason    String?   @map("closed_reason") @db.VarChar(20)
   // Goes up with every change; a tap carries the one it saw.
@@ -4964,8 +5001,6 @@ model InstantRun {
   argsHash          String    @map("args_hash") @db.VarChar(64)
   // Which version of the trusted price table bounded this run
   priceVersion      String    @map("price_version") @db.VarChar(40)
-  /// How many priced units the run could cost at most; null on a run from before they were kept
-  units             Int?
   // The trusted top price of the run, all fees included, and what was held from the person's credit for it
   topMicros         BigInt    @map("top_micros")
   holdMicros        BigInt    @map("hold_micros")
@@ -5980,6 +6015,66 @@ model LimitStop {
   @@map("limit_stops")
 }
 
+// ---------- The Budget page (super admins) ----------
+
+/// What a paid service said it had left, each time it was read. The pace of use comes from these.
+model BudgetReading {
+  id        String    @id @default(uuid())
+  source    String    @db.VarChar(20)
+  /// A mark of the key and address read, so two accounts' balances are never read as one.
+  account   String    @db.VarChar(20)
+  readAt    DateTime  @map("read_at")
+  ok        Boolean
+  unit      String?   @db.VarChar(12)
+  remaining BigInt?
+  capacity  BigInt?
+  renewsAt  DateTime? @map("renews_at")
+  refills   Boolean   @default(false)
+  blocked   Boolean   @default(false)
+
+  @@index([source, account, readAt])
+  @@map("budget_readings")
+}
+
+/// One warning from the time something starts running out until there is room again. At most one open per item (a partial unique index in the migration).
+model BudgetWarning {
+  id       String    @id @default(uuid())
+  item     String    @db.VarChar(40)
+  openedAt DateTime  @map("opened_at")
+  urgentAt DateTime? @map("urgent_at")
+  closedAt DateTime? @map("closed_at")
+  facts    Json
+
+  @@index([closedAt])
+  @@map("budget_warnings")
+}
+
+/// A warning's chat message to one person, once per step.
+model BudgetWarningMessage {
+  key       String    @id @db.VarChar(80)
+  warningId String    @map("warning_id")
+  userId    String    @map("user_id")
+  level     String    @db.VarChar(10)
+  lease     String?   @db.VarChar(40)
+  leasedAt  DateTime? @map("leased_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@map("budget_warning_messages")
+}
+
+/// Every saved change to a limit, written by a trigger on app_settings.
+model BudgetChange {
+  id          String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  settingKey  String   @map("setting_key") @db.VarChar(100)
+  oldValue    Json?    @map("old_value")
+  newValue    Json     @map("new_value")
+  changedById String?  @map("changed_by_id")
+  changedAt   DateTime @default(now()) @map("changed_at")
+
+  @@index([changedAt])
+  @@map("budget_changes")
+}
+
 // Who has met something that stopped by itself (lib/stops): one row for each thing and person, with when they last met it
 model StopSeen {
   stopKey  String   @map("stop_key") @db.VarChar(20)
@@ -6004,8 +6099,6 @@ model BrickTelling {
   createdAt DateTime  @default(now()) @map("created_at")
   // Not said after this; null never goes stale
   expiresAt DateTime? @map("expires_at")
-  // The Brick to say it, when it answers something said in that Brick's chat; else the person's own first one
-  botId     String?   @map("bot_id")
   saidAt    DateTime? @map("said_at")
   // Why it can never be said (no chat, not allowed, refused, stale)
   failedWhy String?   @map("failed_why") @db.VarChar(20)
@@ -6339,53 +6432,4 @@ model BrickWorkCardLeftover {
 
   @@index([cardId])
   @@map("brick_work_card_leftovers")
-}
-
-// "Request assistance": one thing that stopped a person (or one bill they question), and what was written about it since. The team sees
-// what stopped and these messages, never a chat (lib/assistance)
-model AssistanceRequest {
-  id           String    @id @default(uuid())
-  personId     String    @map("person_id")
-  // apps, replies, computer, instant or bill
-  about        String    @db.VarChar(10)
-  // Which one of those: the month or the day it stopped in, or the bill's own id
-  ref          String    @db.VarChar(255)
-  // What stopped, in words Orbit wrote when it was asked
-  title        String    @db.VarChar(200)
-  line         String?   @db.VarChar(200)
-  // The App that stopped, when known: "Gmail"
-  app          String?   @db.VarChar(60)
-  // The Brick chat it was asked in, where the answer is said
-  botId        String?   @map("bot_id")
-  timeZone     String?   @map("time_zone") @db.VarChar(64)
-  createdAt    DateTime  @default(now()) @map("created_at")
-  // When the person last asked or wrote and nobody has answered; empty once answered
-  waitingSince DateTime? @map("waiting_since")
-  answeredAt   DateTime? @map("answered_at")
-  answeredById String?   @map("answered_by_id")
-  // The one reminder to admins about this wait was made
-  remindedAt   DateTime? @map("reminded_at")
-
-  person   User                @relation(fields: [personId], references: [id], onDelete: Cascade)
-  messages AssistanceMessage[]
-
-  @@unique([personId, about, ref])
-  @@index([waitingSince])
-  @@index([answeredAt])
-  @@map("assistance_requests")
-}
-
-model AssistanceMessage {
-  id        String   @id @default(uuid())
-  requestId String   @map("request_id")
-  // From the team (an admin's answer), else from the person
-  fromTeam  Boolean  @map("from_team")
-  authorId  String   @map("author_id")
-  text      String   @db.VarChar(1000)
-  createdAt DateTime @default(now()) @map("created_at")
-
-  request AssistanceRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
-
-  @@index([requestId, createdAt])
-  @@map("assistance_messages")
 }

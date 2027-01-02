@@ -62,7 +62,7 @@ const subjectId = Prisma.sql`COALESCE(i."artifact_id", i."brick_template_id")`;
 function searchClause(search: string | undefined, name: Prisma.Sql) {
   if (!search) return Prisma.empty;
   const document = Prisma.sql`concat_ws(' ', l."shown_title", ${name}, sh."label_en", sh."label_ar", array_to_string(sh."aliases", ' '),
-    sh2."label_en", sh2."label_ar", array_to_string(${CHOSEN_TAGS_SQL}, ' '),
+    sh2."label_en", sh2."label_ar", array_to_string(sh2."aliases", ' '), array_to_string(${CHOSEN_TAGS_SQL}, ' '),
     (SELECT string_agg(w."value", ' ') FROM jsonb_each_text(${TAG_WORDS}::jsonb) w WHERE w."key" = ANY(${CHOSEN_TAGS_SQL})),
     (SELECT tv."description" FROM "brick_template_versions" tv WHERE tv."template_id" = t."id" AND tv."number" = l."version_number"))`;
   return Prisma.sql`AND (to_tsvector('simple', ${document}) @@ plainto_tsquery('simple', ${search})

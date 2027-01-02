@@ -41,7 +41,6 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/worlds/[id]/visitors', title: 'Visitors', parent: '/admin/worlds/[id]' },
   { pattern: '/admin/worlds/[id]/members', title: 'Members', parent: '/admin/worlds/[id]' },
   { pattern: '/admin/worlds/[id]/safety', title: 'Safety', parent: '/admin/worlds/[id]' },
-  { pattern: '/admin/worlds/[id]/uploads', title: 'Uploads', parent: '/admin/worlds/[id]' },
   { pattern: '/admin/rooms/new', title: 'New room', parent: '/admin/space' },
   { pattern: '/admin/rooms/[id]', title: 'Room', parent: '/admin/space' },
   { pattern: '/admin/rooms/[id]/visitors', title: 'Visitors', parent: '/admin/rooms/[id]' },
@@ -50,9 +49,9 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/invitations/[id]', title: 'Invitation', parent: '/admin/you' },
 
   // Space: explore
-  { pattern: '/admin/discover/universes', title: 'Universes', parent: '/admin/space' },
-  { pattern: '/admin/discover/worlds', title: 'Worlds', parent: '/admin/space' },
-  { pattern: '/admin/discover/rooms', title: 'Rooms', parent: '/admin/space' },
+  { pattern: '/admin/discover/universes', title: 'Discover Universes', parent: '/admin/space' },
+  { pattern: '/admin/discover/worlds', title: 'Discover Worlds', parent: '/admin/space' },
+  { pattern: '/admin/discover/rooms', title: 'Discover Rooms', parent: '/admin/space' },
   { pattern: '/admin/live', title: 'Live now', parent: '/admin/space' },
   { pattern: '/admin/users', title: 'People', parent: '/admin/space' },
   { pattern: '/admin/users/[id]', title: 'Person', parent: '/admin/users' },
@@ -96,11 +95,7 @@ export const ROUTES: RouteDefinition[] = [
   { pattern: '/admin/discover/cases', title: 'Pages on Discover', parent: '/admin' },
   { pattern: '/admin/library-reports', title: 'Library reports', parent: '/admin' },
   { pattern: '/admin/brick-reports/[id]', title: 'Brick reports', parent: '/admin/brick-reports' },
-  { pattern: '/admin/status', title: 'Status', parent: '/admin' },
   { pattern: '/admin/ai-providers', title: 'Universe AI', parent: '/admin' },
-  { pattern: '/admin/people', title: 'People', parent: '/admin' },
-  { pattern: '/admin/limits', title: 'Limits', parent: '/admin' },
-  { pattern: '/admin/limits/safety', title: 'Safety limits', parent: '/admin/limits' },
   // The one-time setup of Universe's GitHub App (game #2041): a super admin opens it once and presses Create on GitHub
   { pattern: '/admin/github-app', title: 'GitHub for Universe', parent: '/admin' },
   { pattern: '/admin/ai-providers/new', title: 'New provider', parent: '/admin/ai-providers' },

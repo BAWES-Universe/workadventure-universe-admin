@@ -18,8 +18,7 @@ import { prisma } from '@/lib/db';
 export const COMMAND_HEADER = 'x-computer-command';
 export const commandIdSchema = z.string().uuid();
 
-/** `handover` is the runner's, not the person's: one turn hands a job over once (`requestHandoverAs`). */
-export type CommandKind = 'pause' | 'resume' | 'cancel' | 'stop' | 'first' | 'note' | 'handover';
+export type CommandKind = 'pause' | 'resume' | 'cancel' | 'stop' | 'first' | 'note';
 
 /** A command as the library takes it: its id (who gave it and what for are the control's own arguments, hashed into its row). */
 export interface Command {

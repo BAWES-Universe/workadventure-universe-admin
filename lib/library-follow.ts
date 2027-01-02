@@ -49,40 +49,60 @@ export async function followTeamCopy(itemId: string, person: Person, timeZone?: 
   const { item, who } = await loadForMember(itemId, person, now);
   if (item.withdrawnAt) throw notFound();
   if (item.addedById !== who.id) throw new ArtifactError('maker_only', 403, 'Only the person who added it can decide this.');
-  if (await follows(item, who.id, now)) return { follows: true };
+  // A mark already there may be another yes still being acted on (here or on another server), which may yet be refused and taken
+  // back: this one carries the version in itself, or finds it there, before it says the item follows
+  const marking = !(await follows(item, who.id, now));
   const source = item.sourceArtifactId ? await prisma.artifact.findUnique({ where: { id: item.sourceArtifactId } }) : null;
   if (!source || source.ownerId !== who.id) throw new ArtifactError('original_gone', 422, 'The original is not there any more, so there is nothing to update from.');
   const taking = { itemId: item.id, artifactId: source.id, person, timeZone };
-  // The yes is written down first, so that a choice made after it (taken out, added back without following) takes it away again.
-  // Only onto the item as it was when the maker said yes, and only while they are still the member who asked, in the one
-  // statement: after leaving and joining again meanwhile, `follows` would refuse a mark from before
-  const marked = await prisma.libraryItem.updateMany({
-    where: { id: item.id, withdrawnAt: null, updatedAt: item.updatedAt, universe: { OR: [{ ownerId: who.id }, { members: { some: { userId: who.id, joinedAt: { lte: now } } } }] } },
-    data: { followsSince: now },
-  });
-  if (marked.count !== 1) {
-    // Still here to them, so it changed at that moment: asking again starts from what is there now
-    const left = await loadForMember(item.id, person, now);
-    if (!left.item.withdrawnAt) throw new ArtifactError('stale_version', 409, 'This changed at the same moment; try again.');
-    throw notFound();
+  const since = marking ? now : (item.followsSince as Date);
+  if (marking) {
+    // The yes is written down first, so that a choice made after it (taken out, added back without following) takes it away again.
+    // Only onto the item as it was when the maker said yes, and only while they are still the member who asked, in the one
+    // statement: after leaving and joining again meanwhile, `follows` would refuse a mark from before
+    const marked = await prisma.libraryItem.updateMany({
+      where: { id: item.id, withdrawnAt: null, updatedAt: item.updatedAt, universe: { OR: [{ ownerId: who.id }, { members: { some: { userId: who.id, joinedAt: { lte: now } } } }] } },
+      data: { followsSince: now },
+    });
+    if (marked.count !== 1) {
+      // Still here to them, so it changed at that moment: asking again starts from what is there now
+      const left = await loadForMember(item.id, person, now);
+      if (!left.item.withdrawnAt) throw new ArtifactError('stale_version', 409, 'This changed at the same moment; try again.');
+      throw notFound();
+    }
   }
   try {
-    await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: now }, who.id, now));
+    await takeShared(taking, ctx, stillFollowing({ ...item, followsSince: since }, who.id, now));
   } catch (error) {
-    // Refused: nothing follows. Only this yes is taken back, never a later one
-    await prisma.libraryItem.updateMany({ where: { id: item.id, followsSince: now }, data: { followsSince: null } });
-    throw error;
+    // Refused: nothing follows. Only a mark this yes wrote is taken back, never a later one, nor one another yes has relied on
+    if (!marking || !(await takeBack(item.id, source.id, now))) throw error;
   }
   // Taken out, or chosen again, while the version was on its way: the answer does not say it follows
-  if (!(await prisma.libraryItem.findFirst({ where: { id: item.id, withdrawnAt: null, followsSince: now }, select: { id: true } }))) throw notFound();
+  if (!(await prisma.libraryItem.findFirst({ where: { id: item.id, withdrawnAt: null, followsSince: since }, select: { id: true } }))) throw notFound();
   return { follows: true };
 }
 
+/**
+ * Takes back the mark of a yes that was refused. True when it stays instead: the item holds the version after all, carried in
+ * meanwhile by another yes that has answered that it follows. The item's row is held while this is looked at, so such a write
+ * is either seen here or finds the mark gone and is not made.
+ */
+async function takeBack(itemId: string, artifactId: string, since: Date): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "library_items" WHERE "id" = ${itemId} FOR UPDATE`;
+    const source = await tx.artifact.findUnique({ where: { id: artifactId } });
+    const held = await heldBy(itemId, tx);
+    if (source && held?.sourceVersion != null && held.sourceVersion >= versionToShare(source)) return true;
+    await tx.libraryItem.updateMany({ where: { id: itemId, followsSince: since }, data: { followsSince: null } });
+    return false;
+  });
+}
+
 /** Which version of the original an item holds now, and under which of its own numbers. */
-async function heldBy(itemId: string): Promise<{ teamVersion: number; sourceVersion: number | null } | null> {
-  const item = await prisma.libraryItem.findUnique({ where: { id: itemId }, select: { latestVersion: true } });
+async function heldBy(itemId: string, db: Prisma.TransactionClient = prisma): Promise<{ teamVersion: number; sourceVersion: number | null } | null> {
+  const item = await db.libraryItem.findUnique({ where: { id: itemId }, select: { latestVersion: true } });
   if (!item) return null;
-  const version = await prisma.libraryItemVersion.findUnique({ where: { itemId_number: { itemId, number: item.latestVersion } }, select: { sourceVersion: true } });
+  const version = await db.libraryItemVersion.findUnique({ where: { itemId_number: { itemId, number: item.latestVersion } }, select: { sourceVersion: true } });
   return { teamVersion: item.latestVersion, sourceVersion: version?.sourceVersion ?? null };
 }
 

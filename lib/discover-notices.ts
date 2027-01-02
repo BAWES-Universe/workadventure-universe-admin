@@ -48,9 +48,9 @@ export async function claimDiscoverNotice(now: Date = new Date()): Promise<Disco
         AND NOT ${bannedSql(Prisma.sql`a."owner_id"`, now)}
         -- A person already looked at it and kept it off: the maker has their answer
         AND NOT EXISTS (SELECT 1 FROM "discover_events" r WHERE r."item_id" = l."item_id" AND r."listing_id" = l."id" AND r."kind" = 'review')
-        -- The maker already asked a person about this answer (same words as lib/discover refusalRevision)
+        -- The maker already asked a person about this answer (same words as lib/discover refusalForms)
         AND NOT EXISTS (SELECT 1 FROM "discover_cases" c WHERE c."item_id" = l."item_id" AND c."closed_at" IS NULL
-          AND c."review_at" IS NOT NULL AND c."held_rev" = 'check:' || l."id" || ':' || l."epoch" || ':' || l."reason_code")
+          AND c."review_at" IS NOT NULL AND c."held_rev" IN ('check:' || l."id" || ':' || l."epoch" || ':' || l."reason_code", 'check:' || l."id" || ':' || l."epoch"))
     ), candidate AS (
       SELECT e.* FROM eligible e LEFT JOIN "brick_report_notices" h ON h."key" = e."key"
       WHERE h."key" IS NULL OR (h."sent_at" IS NULL AND h."lease" <= ${now})
