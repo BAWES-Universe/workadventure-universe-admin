@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { wokaLayersFor } from '@/lib/woka-avatar';
 import { publicPins } from '@/lib/daily-publishing/read';
-import { activeAccount, displayName, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
+import { activeAccount, GalleryError, id, invalid, signedIn, snapshot, unavailable, type Tx, type Viewer } from './discover-gallery';
 import { entry, listed, withStars } from './discover-selection';
 import { publicCollections } from './discover-collections';
 import { penName } from './discover-credit';
@@ -317,7 +317,7 @@ export async function makers(viewer: Viewer, input: unknown) {
     const userId = await signedIn(tx, viewer);
     if (command.action === 'save') {
       await claimAddress(tx, userId, command.handle);
-      await saveWords(tx, userId, command);
+      await sameWords(tx, userId, command);
     }
     const page = await tx.discoverMaker.findUnique({ where: { userId }, select: { handle: true, name: true, enabled: true } });
     return { profile: page && await shownProfile(tx, userId, page) };
@@ -325,26 +325,17 @@ export async function makers(viewer: Viewer, input: unknown) {
 }
 
 /**
- * The name and bio a game from before one profile saves with the address. Only what was changed in its form is written. The bio is the profile's.
- * A name typed there is the page's and not a rename of the account: it stands as a pen name does, until the profile is next saved.
+ * A game from before one profile sends its whole form back on every save. The name and the line are written in the profile, so a save is taken
+ * only when those two say what the page says now; what is left to this form is the address. Any other save is refused whole.
  */
-async function saveWords(tx: Tx, userId: string, sent: { name?: string; bio?: string }) {
+async function sameWords(tx: Tx, userId: string, sent: { name?: string; bio?: string }) {
   const account = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: PROFILE });
-  const page = await tx.discoverMaker.findUniqueOrThrow({ where: { userId }, select: { name: true, bio: true, enabled: true } });
-  const name = sent.name?.trim();
-  if (name !== undefined && name !== (penName(page, account.name) ?? shownName(account.name) ?? '')) {
-    const parsed = displayName.safeParse(name);
-    if (!parsed.success) invalid();
-    await tx.discoverMaker.update({ where: { userId }, data: { name: parsed.data, enabled: parsed.data !== shownName(account.name)?.slice(0, 100).trim() } });
+  const page = await tx.discoverMaker.findUniqueOrThrow({ where: { userId }, select: { name: true, enabled: true } });
+  const name = penName(page, account.name) ?? shownName(account.name) ?? '';
+  const bio = account.visitCard?.bio ?? '';
+  if ((sent.name !== undefined && sent.name.trim() !== name) || (sent.bio !== undefined && sent.bio.trim() !== bio.trim())) {
+    throw new GalleryError('edit_in_profile', 410);
   }
-  const bio = sent.bio?.trim();
-  const said = (account.visitCard?.bio ?? '').trim();
-  // The line kept on the page, sent over a profile that says something else, is a form an older Orbit filled and not a change
-  if (bio === undefined || bio === said || (bio && said && bio === page.bio.trim())) return;
-  await tx.visitCard.upsert({ where: { userId }, create: { userId, bio: bio || null, links: [] }, update: { bio: bio || null } });
-  // Kept on the page too, where it fits, for an older Orbit and so the next change is told from this one. The profile is written first:
-  // the trigger on this column then finds its words already there
-  await tx.discoverMaker.update({ where: { userId }, data: { bio: [...bio].length <= 280 ? bio : '' } });
 }
 
 /**

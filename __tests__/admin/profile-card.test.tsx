@@ -233,4 +233,18 @@ describe('Your Woka on the profile card', () => {
       (window as unknown as { Image: unknown }).Image = RealImage;
     }
   });
+
+  it('reads and refuses in Arabic for someone whose browser is Arabic', async () => {
+    const language = jest.spyOn(window.navigator, 'language', 'get').mockReturnValue('ar-KW');
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) =>
+      init?.method === 'PUT' ? json({ error: 'Internal server error' }, false) : json({ name: 'Sara', bio: 'أصنع ألعابًا', links: [] }),
+    );
+    render(<ProfileCard user={me} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'تعديل الملف' }));
+    expect(screen.getByText('نبذة عنك').closest('[dir="rtl"]')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'حفظ الملف' }));
+    // Never the server's English words
+    expect((await screen.findByRole('alert')).textContent).toBe('تعذّر حفظ ملفك. حاول مرة أخرى.');
+    language.mockRestore();
+  });
 });
