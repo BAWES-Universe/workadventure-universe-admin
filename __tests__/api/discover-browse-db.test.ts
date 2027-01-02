@@ -266,6 +266,10 @@ run('Discover gallery and private stars', () => {
     expect(await ids('Sara' + token)).toEqual([t.id]); // search never reaches a name that is not shown
     await nameSwitch(true);
     expect(await ids('falcon' + token)).toEqual([a.id, t.id].sort());
+    // A second category is found by its other names too
+    const { id: second } = await createShelf({ slug: 'second-' + token, labelEn: 'Second', labelAr: 'ثانية', aliases: ['otter' + token] }, null);
+    await setOnDiscover({ kind: 'artifact', id: a.id }, { second: { shelfId: second } }, sara.id);
+    expect(await ids('otter' + token)).toEqual([a.id]);
     expect(await ids('ألعاب')).toEqual([a.id, t.id].sort());
     for (const secret of ['PrivateDraft', 'PrivateSummary', 'PrivateBot', '%_']) expect(await ids(secret)).toEqual([]);
     const filtered = await (await page(request({ shelf, limit: 1, format: 'app' }))).json();
